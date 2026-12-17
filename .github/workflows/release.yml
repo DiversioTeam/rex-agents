@@ -36,7 +36,6 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-          registry-url: https://registry.npmjs.org
 
       - name: Verify tag matches package.json version
         env:
@@ -58,30 +57,69 @@ jobs:
           node scripts/check-tarball.mjs
           bash scripts/check-constraints.sh
 
-      - name: Check whether version is already published on npm
-        id: published-version
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.DIVERSIO_TEAM_NPM_TOKEN }}
+      - name: Inspect npm registry state
+        id: npm-state
         run: |
           set -euo pipefail
-          VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
-          if npm view "@diversio/rex-agents@${VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "published=false" >> "$GITHUB_OUTPUT"
-          fi
+          node --input-type=module - <<'JS'
+          import { appendFileSync, readFileSync } from "node:fs";
+          const version = JSON.parse(readFileSync("package.json", "utf8")).version;
+          const res = await fetch("https://registry.npmjs.org/%40diversio%2Frex-agents", {
+            headers: { Accept: "application/vnd.npm.install-v1+json, application/json" },
+          });
+          let packagePublished = false;
+          let versionPublished = false;
+          if (res.status === 404) {
+            packagePublished = false;
+            versionPublished = false;
+          } else if (res.ok) {
+            const meta = await res.json();
+            const versions = Object.keys(meta.versions || {});
+            packagePublished = versions.some((v) => v !== "0.0.0-stage");
+            versionPublished = versions.includes(version);
+          } else {
+            console.error(`Failed to query npm registry state: HTTP ${res.status} ${res.statusText}`);
+            process.exit(1);
+          }
+          appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `package_published=${packagePublished}\nversion_published=${versionPublished}\n`,
+          );
+          JS
 
-      - name: Publish package to public npm registry
-        if: steps.published-version.outputs.published != 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.DIVERSIO_TEAM_NPM_TOKEN }}
-        run: | # zizmor: ignore[use-trusted-publishing]
+      - name: Publish package to public npm via OIDC Trusted Publishing
+        if: steps.npm-state.outputs.package_published == 'true' && steps.npm-state.outputs.version_published != 'true'
+        run: |
           set -euo pipefail
-          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
-            echo "DIVERSIO_TEAM_NPM_TOKEN is not configured; skipping npm publish"
+          npm publish --access public --provenance --ignore-scripts --registry=https://registry.npmjs.org
+
+      - name: Stage initial package version on npm (pre-Trusted-Publishing bootstrap)
+        if: steps.npm-state.outputs.package_published != 'true' && steps.npm-state.outputs.version_published != 'true'
+        env:
+          STAGE_TOKEN: ${{ secrets.DIVERSIO_TEAM_NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${STAGE_TOKEN:-}" ]]; then
+            echo "Initial npm bootstrap requires a stage-only publish credential configured in repository secrets before tagging." >&2
+            exit 1
+          fi
+          TMP_NPMRC="$(mktemp)"
+          chmod 600 "$TMP_NPMRC"
+          trap 'rm -f "$TMP_NPMRC"' EXIT
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$STAGE_TOKEN" > "$TMP_NPMRC"
+          VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          STAGED_JSON="$(NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm stage list "@diversio/rex-agents" --json --registry=https://registry.npmjs.org)"
+          ALREADY_STAGED="$(node -e '
+            const items = JSON.parse(process.argv[1] || "[]");
+            const ver = process.argv[2];
+            const found = Array.isArray(items) && items.some((i) => i && i.packageName === "@diversio/rex-agents" && i.version === ver);
+            console.log(found ? "true" : "false");
+          ' "$STAGED_JSON" "$VERSION")"
+          if [[ "$ALREADY_STAGED" == "true" ]]; then
+            echo "@diversio/rex-agents@${VERSION} is already staged for maintainer approval; skipping duplicate stage publish"
             exit 0
           fi
-          npm publish --access public --provenance --ignore-scripts
+          NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm stage publish --access public --provenance --ignore-scripts --registry=https://registry.npmjs.org
 
       - name: Build release archive and create GitHub Release
         env:
@@ -108,7 +146,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${TAP_TOKEN:-}" ]]; then
-            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update"
+            echo "Homebrew tap automation token not configured; skipping automatic tap update"
             exit 0
           fi
           VERSION="${TAG#v}"
