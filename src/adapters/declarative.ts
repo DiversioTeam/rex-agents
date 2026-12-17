@@ -1,0 +1,177 @@
+import { evaluateProgramStatusTree } from "../rex/osc.js";
+import { isSshForeground, matchProcessInHierarchy, resolveHarnessBinary } from "./helpers.js";
+import type {
+  BlockInspectionSnapshot,
+  DeclarativeAdapterManifest,
+  DetectedHarness,
+  HarnessAdapter,
+  HeadlessExecOptions,
+  HeadlessExecPlan,
+  InteractiveLaunchOptions,
+  InteractiveLaunchPlan,
+  ScreenClassification,
+  TranscriptReadResult,
+  TranscriptRef,
+} from "./types.js";
+
+/**
+ * Compile a pure JSON `DeclarativeAdapterManifest` into a full `HarnessAdapter`
+ * without executing any untrusted JavaScript code.
+ */
+export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): HarnessAdapter {
+  if (manifest.schemaVersion !== 1 || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(manifest.id)) {
+    throw new Error(`Invalid declarative adapter manifest id/version: ${JSON.stringify(manifest.id)}`);
+  }
+  if (!Array.isArray(manifest.binaryNames) || manifest.binaryNames.length === 0) {
+    throw new Error(`Declarative adapter "${manifest.id}" must declare at least one binaryName`);
+  }
+
+  const readyRe = manifest.readyPromptRegex ? new RegExp(manifest.readyPromptRegex, "m") : null;
+  const blockedRe = manifest.dialogBlockedRegex ? new RegExp(manifest.dialogBlockedRegex, "im") : null;
+  const oscApps = new Set(manifest.osc7501AppNames ?? []);
+  const binSet = new Set(manifest.binaryNames.map((b) => b.toLowerCase()));
+
+  const adapter: HarnessAdapter = {
+    id: manifest.id,
+    displayName: manifest.displayName || manifest.id,
+    aliases: manifest.aliases ?? [],
+    testedVersions: "declarative-v1",
+    capabilities: {
+      interactiveTui: true,
+      headlessExec: Boolean(manifest.headless),
+      structuredTranscript: "none",
+      osc7501Support: oscApps.size > 0 ? "native" : "none",
+      sameCwdDisambiguation: "none",
+      enforcesReadOnlyFlags: Boolean(manifest.readOnlyArgs && manifest.readOnlyArgs.length > 0),
+      enforcesSubagentFlags: false,
+      subagents: {
+        supported: Boolean(manifest.supportsSubagents),
+        callerDelegationHint: "Delegate slow `rex-agents` queries to a worker/subagent when supported.",
+        calleeEncourageHint: manifest.supportsSubagents
+          ? "Feel free to use internal subagents and synthesize their output before finishing."
+          : "",
+        calleeForbidHint: manifest.supportsSubagents ? "Do NOT spawn subagents for this request." : "",
+      },
+    },
+
+    detectProcess(snapshot: BlockInspectionSnapshot): DetectedHarness | null {
+      if (isSshForeground(snapshot.process)) {
+        const st = evaluateProgramStatusTree(snapshot.statusRecords);
+        if (st.effectiveApp && oscApps.has(st.effectiveApp)) {
+          return {
+            adapterId: manifest.id,
+            harnessPid: snapshot.process.foreground?.pid ?? 0,
+            isForegroundItself: true,
+            isRemoteSsh: true,
+          };
+        }
+        return null;
+      }
+
+      const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
+        tokens.some((t) => binSet.has(t) || [...binSet].some((b) => t.endsWith(`/${b}`))),
+      );
+      if (!hit) return null;
+      return {
+        adapterId: manifest.id,
+        harnessPid: hit.pid,
+        isForegroundItself: hit.isForegroundItself,
+        foregroundChildName: hit.foregroundChildName,
+      };
+    },
+
+    resolveBinary(env?: NodeJS.ProcessEnv) {
+      return resolveHarnessBinary({
+        binaryNames: manifest.binaryNames,
+        envOverrideVar: manifest.envOverrideVar,
+        env,
+      });
+    },
+
+    resolveTranscript(): TranscriptRef {
+      return {
+        adapterId: manifest.id,
+        status: "unavailable",
+        confidence: "none",
+        evidence: "declarative_adapter_uses_reply_file_contract",
+      };
+    },
+
+    readTranscript(): TranscriptReadResult {
+      return { cursor: {}, turns: [], isIdle: true, hasPendingSubagents: false };
+    },
+
+    classifyScreen(screenText: string): ScreenClassification {
+      const tail = screenText.split(/\r?\n/).slice(-15).join("\n");
+      if (blockedRe && blockedRe.test(tail)) {
+        return { state: "dialog_blocked", hasUnsentDraft: false };
+      }
+      if (readyRe && readyRe.test(tail)) {
+        return { state: "ready", hasUnsentDraft: false };
+      }
+      return { state: tail.trim() ? "ready" : "unknown", hasUnsentDraft: false };
+    },
+
+    buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
+      const bin = this.resolveBinary(opts.env);
+      if (!bin) throw new Error(`${manifest.displayName} binary not found`);
+      const args = [...bin.prefixArgs, ...(manifest.interactiveArgs ?? [])];
+      let readOnlyEnforced = false;
+      if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
+        args.push(...manifest.readOnlyArgs);
+        readOnlyEnforced = true;
+      }
+      return {
+        command: [bin.executable, ...args],
+        readOnlyEnforced,
+        subagentPolicyEnforced: false,
+      };
+    },
+  };
+
+  if (manifest.headless) {
+    const hSpec = manifest.headless;
+    adapter.buildHeadlessExec = (opts: HeadlessExecOptions): HeadlessExecPlan => {
+      const bin = adapter.resolveBinary(opts.env);
+      if (!bin) throw new Error(`${manifest.displayName} binary not found`);
+      const args = [...bin.prefixArgs, ...hSpec.args];
+      let readOnlyEnforced = false;
+      if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
+        args.push(...manifest.readOnlyArgs);
+        readOnlyEnforced = true;
+      }
+      if (hSpec.promptMode === "last_arg") {
+        args.push(opts.prompt);
+      }
+      return {
+        executable: bin.executable,
+        args,
+        stdinPrompt: hSpec.promptMode === "stdin" ? opts.prompt : undefined,
+        cwd: opts.cwd,
+        readOnlyEnforced,
+        subagentPolicyEnforced: false,
+        parseOutput(stdout, stderr, exitCode) {
+          const trimmed = stdout.trim();
+          if (hSpec.outputFormat === "json_field" && hSpec.jsonField) {
+            try {
+              const obj = JSON.parse(trimmed) as Record<string, unknown>;
+              const val = obj[hSpec.jsonField];
+              if (typeof val === "string") {
+                return { ok: exitCode === 0, replyMarkdown: val };
+              }
+            } catch {
+              // Fall back to text.
+            }
+          }
+          return {
+            ok: exitCode === 0 && trimmed.length > 0,
+            replyMarkdown: trimmed,
+            error: exitCode !== 0 ? stderr.trim() || `${manifest.id} exited with ${exitCode}` : undefined,
+          };
+        },
+      };
+    };
+  }
+
+  return adapter;
+}

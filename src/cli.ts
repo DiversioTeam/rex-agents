@@ -1,0 +1,601 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { AdapterRegistry } from "./adapters/registry.js";
+import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
+import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
+import { discoverAgents } from "./core/discovery.js";
+import { fanoutPeers } from "./core/fanout.js";
+import { peekPeer } from "./core/peek.js";
+import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
+import { closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
+import { CliRexClient, RexSandboxError } from "./rex/client.js";
+import { listActiveLeases, registerPaneSession } from "./rex/state.js";
+
+interface ParsedFlags {
+  positionals: string[];
+  booleans: Set<string>;
+  values: Map<string, string>;
+}
+
+const VALUE_FLAGS = new Set([
+  "--session",
+  "-s",
+  "--harness",
+  "--harnesses",
+  "--cwd",
+  "-c",
+  "--turns",
+  "--search",
+  "--prompt-file",
+  "--subagents",
+  "--wait",
+  "--wait-idle",
+  "--for",
+  "--split",
+  "--window",
+  "--ratio",
+  "--model",
+  "--mode",
+  "--max-depth",
+  "--session-id",
+  "--transcript",
+]);
+
+function parseArgs(argv: readonly string[]): ParsedFlags {
+  const positionals: string[] = [];
+  const booleans = new Set<string>();
+  const values = new Map<string, string>();
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === "-" || !arg.startsWith("-")) {
+      positionals.push(arg);
+      continue;
+    }
+    const eqIdx = arg.indexOf("=");
+    if (eqIdx !== -1) {
+      values.set(arg.slice(0, eqIdx), arg.slice(eqIdx + 1));
+      continue;
+    }
+    if (VALUE_FLAGS.has(arg) && i + 1 < argv.length) {
+      values.set(arg, argv[++i]!);
+      continue;
+    }
+    booleans.add(arg);
+  }
+  return { positionals, booleans, values };
+}
+
+function readPromptArg(flags: ParsedFlags, positionalStartIdx: number): string {
+  const promptFile = flags.values.get("--prompt-file");
+  if (promptFile) {
+    return readFileSync(promptFile, "utf8").trim();
+  }
+  const rest = flags.positionals.slice(positionalStartIdx);
+  if (rest.length === 1 && rest[0] === "-") {
+    return readFileSync(0, "utf8").trim();
+  }
+  if (rest.length > 0) {
+    return rest.join(" ").trim();
+  }
+  if (!process.stdin.isTTY) {
+    return readFileSync(0, "utf8").trim();
+  }
+  throw new Error("Missing prompt text (pass inline prompt, --prompt-file <path>, or `-` on stdin)");
+}
+
+function parseSecondsToMs(raw: string | undefined, defaultMs: number): number {
+  if (!raw) return defaultMs;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned.endsWith("ms")) return Math.max(500, Number(cleaned.slice(0, -2)));
+  if (cleaned.endsWith("m")) return Math.max(1000, Number(cleaned.slice(0, -1)) * 60_000);
+  if (cleaned.endsWith("s")) return Math.max(1000, Number(cleaned.slice(0, -1)) * 1000);
+  return Math.max(1000, Number(cleaned) * 1000);
+}
+
+function parseSubagentPolicy(raw: string | undefined): SubagentPolicy {
+  if (!raw) return "allow";
+  if (raw === "allow" || raw === "encourage" || raw === "forbid") return raw;
+  throw new Error(`Invalid --subagents value "${raw}" (expected allow | encourage | forbid)`);
+}
+
+function printHelp(): void {
+  console.log(`rex-agents — Cross-harness peer discovery, messaging, spawning & fan-out for Rex
+
+Usage:
+  rex-agents list [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
+  rex-agents peek <target> [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
+  rex-agents ask <target|new:harness> <prompt|--prompt-file <path>|-> [--read-only|--allow-actions]
+                 [--subagents allow|encourage|forbid] [--wait <sec>] [--no-wait] [--keep] [--headless] [--json]
+  rex-agents wait <request_id> [--for <sec>] [--json]
+  rex-agents result <request_id> [--json]
+  rex-agents spawn <harness> [--window <name> | --split right|below|left|above] [--cwd <dir>]
+                   [--read-only] [--subagents allow|encourage|forbid] [--model <m>] [--prompt <p>] [--json]
+  rex-agents fanout --harnesses claude,codex,agy [--mode pane|headless] [--cwd <dir>]
+                    [--read-only|--allow-actions] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
+  rex-agents close [<block_id...> | --mine] [--json]
+  rex-agents leases [--json]
+  rex-agents adapters [--json]
+  rex-agents setup [--dry-run] [--force] [--json]
+  rex-agents status [--json]
+  rex-agents doctor [--json]
+  rex-agents remove [--dry-run] [--json]
+`);
+}
+
+async function main(): Promise<void> {
+  const argv = process.argv.slice(2);
+  const cmd = argv[0];
+  if (cmd === "-v" || cmd === "--version" || cmd === "version") {
+    const pkg = JSON.parse(readFileSync(join(resolvePackageRoot(), "package.json"), "utf8")) as {
+      version?: string;
+    };
+    console.log(pkg.version ?? "0.0.0");
+    return;
+  }
+  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
+    printHelp();
+    return;
+  }
+
+  const flags = parseArgs(argv.slice(1));
+  const jsonOut = flags.booleans.has("--json");
+  const registry = new AdapterRegistry();
+
+  try {
+    if (cmd === "adapters") {
+      const items = registry.list().map((a) => {
+        const bin = a.resolveBinary();
+        return {
+          id: a.id,
+          displayName: a.displayName,
+          aliases: a.aliases,
+          installed: Boolean(bin),
+          executable: bin ? [bin.executable, ...bin.prefixArgs].join(" ") : null,
+          capabilities: a.capabilities,
+        };
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify({ adapters: items, warnings: registry.warnings }, null, 2));
+      } else {
+        for (const it of items) {
+          console.log(
+            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported}`,
+          );
+        }
+      }
+      return;
+    }
+
+    if (cmd === "setup") {
+      const res = runSetup(registry, {
+        dryRun: flags.booleans.has("--dry-run"),
+        force: flags.booleans.has("--force"),
+        cliLauncherHint: process.argv[1],
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        for (const act of res.actions) console.log(`• ${act}`);
+        if (res.piExtensionStatus.hint) console.log(`• Pi: ${res.piExtensionStatus.hint}`);
+      }
+      return;
+    }
+
+    if (cmd === "status") {
+      const res = inspectSetupStatus(registry);
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        for (const t of res.targets) {
+          console.log(`${t.status.padEnd(24)} ${t.targetDir} (${t.harnesses.join(", ")})`);
+        }
+        console.log(`pi-extension             ${res.piExtensionStatus.status}`);
+      }
+      return;
+    }
+
+    if (cmd === "remove") {
+      const res = runRemove(registry, { dryRun: flags.booleans.has("--dry-run") });
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        for (const r of res.removed) console.log(`removed ${r}`);
+        for (const s of res.skipped) console.log(`skipped ${s}`);
+      }
+      return;
+    }
+
+    if (cmd === "doctor") {
+      const rep = runDoctor(registry);
+      if (jsonOut) {
+        console.log(JSON.stringify(rep, null, 2));
+      } else {
+        console.log(`Rex CLI:        ${rep.rex.found ? rep.rex.binaryPath : "MISSING"}`);
+        console.log(
+          `Rex Server:     ${rep.rex.serverConnected ? `connected (${rep.rex.rexVersion ?? "unknown"}, api_rev=${rep.rex.apiRevision ?? "?"})` : `NOT CONNECTED (${rep.rex.error ?? ""})`}`,
+        );
+        console.log(`Current Pane:   ${rep.rex.currentBlockId ?? "(outside Rex)"}`);
+        console.log(`State Dir:      ${rep.stateDir.path} (mode ${rep.stateDir.modeOctal})`);
+        console.log("\nHarnesses:");
+        for (const h of rep.harnesses) {
+          console.log(
+            `  ${h.installed ? "✓" : "○"} ${h.id.padEnd(10)} ${h.displayName.padEnd(16)} ${h.executable ?? "(not installed)"}`,
+          );
+        }
+        console.log("\nSkill Targets:");
+        for (const t of rep.setup.targets) {
+          console.log(`  ${t.status === "installed" || t.status === "provided_by_marketplace" ? "✓" : "!"} ${t.targetDir} -> ${t.status}`);
+        }
+        if (rep.warnings.length > 0) {
+          console.log("\nWarnings:");
+          for (const w of rep.warnings) console.log(`  ! ${w}`);
+        }
+      }
+      process.exitCode = rep.ok ? 0 : 1;
+      return;
+    }
+
+    if (cmd === "register-session") {
+      const blockId = process.env.REX_BLOCK?.trim();
+      const harness = flags.values.get("--harness");
+      const sessionId = flags.values.get("--session-id");
+      if (blockId && harness && sessionId) {
+        registerPaneSession({
+          blockId,
+          pid: process.ppid,
+          harness,
+          sessionId,
+          transcriptPath: flags.values.get("--transcript"),
+          cwd: flags.values.get("--cwd") || process.cwd(),
+        });
+      }
+      return;
+    }
+
+    if (cmd === "result") {
+      const reqId = flags.positionals[0];
+      if (!reqId) throw new Error("Usage: rex-agents result <request_id>");
+      const out = getPeerRequestResult(reqId, {
+        redact: !flags.booleans.has("--raw-unredacted"),
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(out, null, 2));
+      } else if (out.framedReply) {
+        console.log(out.framedReply);
+      } else {
+        console.log(`Request ${out.requestId}: status=${out.status}${out.error ? ` (${out.error})` : ""}`);
+      }
+      return;
+    }
+
+    const rex = new CliRexClient();
+
+    if (cmd === "leases") {
+      const who = rex.whoami();
+      const leases = listActiveLeases({ serverInstanceId: who.instance_id });
+      if (jsonOut) {
+        console.log(JSON.stringify({ leases }, null, 2));
+      } else if (leases.length === 0) {
+        console.log("No active rex-agents leases.");
+      } else {
+        for (const l of leases) {
+          console.log(
+            `${l.leaseId} | ${l.blockId ?? "(creating)"} | ${l.harness} | status=${l.status} | ephemeral=${l.ephemeral} | cwd=${l.cwd}`,
+          );
+        }
+      }
+      return;
+    }
+
+    if (cmd === "list") {
+      const res = discoverAgents(rex, registry, {
+        sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
+        harnessFilter: flags.values.get("--harness"),
+        cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
+        idleOnly: flags.booleans.has("--idle-only"),
+        allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+        allowSiblingWorktrees: true,
+        includeSelf: true,
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.agents.length === 0) {
+        console.log(
+          "No agent panes found in current repository scope. (Pass --allow-cross-repo to see panes in other repositories.)",
+        );
+      } else {
+        for (const a of res.agents) {
+          const tag = a.isCaller ? " [SELF]" : a.lease ? ` [LEASED:${a.lease.leaseId}]` : "";
+          console.log(
+            `${a.blockId} | ${a.harness.padEnd(8)} | state=${a.state.padEnd(7)} | tab="${a.windowLabel}" | tx=${a.transcript.confidence} | priv=${a.privilege} | cwd=${a.cwd}${tag}`,
+          );
+          if (a.title || a.statusMessage) {
+            console.log(`    ${[a.title, a.statusMessage].filter(Boolean).join(" — ")}`);
+          }
+        }
+      }
+      return;
+    }
+
+    if (cmd === "peek") {
+      const target = flags.positionals[0];
+      if (!target) throw new Error("Usage: rex-agents peek <target> [--turns N] [--search REGEX]");
+      const res = peekPeer(rex, registry, {
+        target,
+        maxTurns: flags.values.get("--turns") ? Number(flags.values.get("--turns")) : 6,
+        searchRegex: flags.values.get("--search"),
+        allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+        allowScreenFallback: flags.booleans.has("--allow-screen"),
+        redact: !flags.booleans.has("--raw-unredacted"),
+        sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(res.framedOutput);
+      }
+      return;
+    }
+
+    if (cmd === "wait") {
+      const reqId = flags.positionals[0];
+      if (!reqId) throw new Error("Usage: rex-agents wait <request_id> [--for <sec>]");
+      const out = await waitForPeerRequest(rex, registry, reqId, {
+        waitMs: parseSecondsToMs(flags.values.get("--for") ?? flags.values.get("--wait"), 180_000),
+        redact: !flags.booleans.has("--raw-unredacted"),
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(out, null, 2));
+      } else if (out.framedReply) {
+        console.log(out.framedReply);
+      } else {
+        console.log(
+          `Request ${out.requestId}: status=${out.status}${out.error ? ` — ${out.error}` : ""}${out.resumeCommand ? `\nResume with: ${out.resumeCommand}` : ""}`,
+        );
+      }
+      if (out.status === "failed" || out.status === "blocked") process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === "ask") {
+      const target = flags.positionals[0];
+      if (!target) throw new Error("Usage: rex-agents ask <target|new:harness> <prompt>");
+      const prompt = readPromptArg(flags, 1);
+      const subagents = parseSubagentPolicy(flags.values.get("--subagents"));
+      const allowActions = flags.booleans.has("--allow-actions");
+      const explicitReadOnly = flags.booleans.has("--read-only");
+      const waitMs = parseSecondsToMs(flags.values.get("--wait"), 240_000);
+      const redact = !flags.booleans.has("--raw-unredacted");
+
+      // Support `ask new:<harness> "<prompt>"` (visible unfocused pane by default, or --headless)!
+      if (target.startsWith("new:")) {
+        const harnessName = target.slice(4).trim();
+        const permissionProfile: PermissionProfile = allowActions && !explicitReadOnly ? "default" : "read-only";
+        if (flags.booleans.has("--headless") || flags.values.get("--mode") === "headless") {
+          const hRes = await runHeadlessPeer(registry, {
+            harness: harnessName,
+            cwd: flags.values.get("--cwd") ?? flags.values.get("-c") ?? process.cwd(),
+            prompt,
+            model: flags.values.get("--model"),
+            permissionProfile,
+            subagentPolicy: subagents,
+            timeoutMs: waitMs,
+            redact,
+          });
+          if (jsonOut) {
+            console.log(JSON.stringify(hRes, null, 2));
+          } else if (hRes.ok) {
+            console.log(hRes.framedReply);
+          } else {
+            console.error(`Headless ${hRes.harness} failed: ${hRes.error ?? "unknown error"}`);
+          }
+          process.exitCode = hRes.ok ? 0 : 1;
+          return;
+        }
+
+        const keep = flags.booleans.has("--keep");
+        const sp = await spawnPeerInRex(rex, registry, {
+          harness: harnessName,
+          cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
+          model: flags.values.get("--model"),
+          permissionProfile,
+          subagentPolicy: subagents,
+          ephemeral: !keep,
+          focus: false,
+          allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+          initialPrompt: prompt,
+          waitReplyMs: waitMs,
+        });
+        const outcome = sp.initialAskOutcome!;
+        if (!keep && outcome.status === "completed") {
+          await closeLeasedPanes(rex, { blockIds: [sp.blockId] });
+        }
+        if (jsonOut) {
+          console.log(JSON.stringify({ spawnedBlockId: sp.blockId, kept: keep || outcome.status !== "completed", ...outcome }, null, 2));
+        } else if (outcome.framedReply) {
+          console.log(outcome.framedReply);
+        } else {
+          console.log(`Request ${outcome.requestId} on ${sp.blockId}: status=${outcome.status} ${outcome.error ?? ""}`);
+        }
+        if (outcome.status === "failed" || outcome.status === "blocked") process.exitCode = 1;
+        return;
+      }
+
+      const out = await askPeer(rex, registry, {
+        target,
+        prompt,
+        readOnly: allowActions ? false : explicitReadOnly ? true : undefined,
+        subagents,
+        allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+        allowPrivilegedTarget: flags.booleans.has("--allow-privileged-target"),
+        forceSend: flags.booleans.has("--force-send"),
+        waitIdleMs: parseSecondsToMs(flags.values.get("--wait-idle"), 120_000),
+        waitReplyMs: waitMs,
+        noWait: flags.booleans.has("--no-wait"),
+        maxDepth: flags.values.get("--max-depth") ? Number(flags.values.get("--max-depth")) : undefined,
+        sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
+        redact,
+      });
+
+      if (jsonOut) {
+        console.log(JSON.stringify(out, null, 2));
+      } else if (out.framedReply) {
+        console.log(out.framedReply);
+      } else {
+        console.log(
+          `Request ${out.requestId} (${out.targetHarness} @ ${out.targetBlockId}): status=${out.status}${out.error ? ` — ${out.error}` : ""}${out.resumeCommand ? `\nResume waiting: ${out.resumeCommand}` : ""}`,
+        );
+      }
+      if (out.status === "failed" || out.status === "blocked") process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === "spawn") {
+      const harnessName = flags.positionals[0];
+      if (!harnessName) throw new Error("Usage: rex-agents spawn <harness> [options]");
+      const splitDir = flags.values.get("--split") as "right" | "left" | "above" | "below" | undefined;
+      const who = rex.whoami();
+      const anchor = process.env.REX_BLOCK?.trim() || who.block_id;
+
+      const placement = splitDir
+        ? (() => {
+            if (!anchor) throw new Error("--split requires running inside an active Rex pane ($REX_BLOCK)");
+            return {
+              kind: "split" as const,
+              anchorBlockId: anchor,
+              direction: splitDir,
+              ratio: flags.values.get("--ratio") ? Number(flags.values.get("--ratio")) : undefined,
+            };
+          })()
+        : {
+            kind: "window" as const,
+            name: flags.values.get("--window") || `Peer: ${harnessName}`,
+            sessionId: flags.values.get("--session") ?? who.session_id,
+          };
+
+      const promptOpt =
+        flags.values.has("--prompt-file") || flags.positionals.length > 1
+          ? readPromptArg(flags, 1)
+          : undefined;
+
+      const res = await spawnPeerInRex(rex, registry, {
+        harness: harnessName,
+        cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
+        placement,
+        model: flags.values.get("--model"),
+        permissionProfile: flags.booleans.has("--read-only") ? "read-only" : "default",
+        subagentPolicy: parseSubagentPolicy(flags.values.get("--subagents")),
+        ephemeral: flags.booleans.has("--ephemeral"),
+        focus: flags.booleans.has("--focus"),
+        allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+        initialPrompt: promptOpt,
+        waitReplyMs: parseSecondsToMs(flags.values.get("--wait"), 240_000),
+      });
+
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `Spawned ${res.harness} in ${res.blockId} (lease=${res.lease.leaseId}, readOnlyEnforced=${res.readOnlyEnforced})`,
+        );
+        if (res.initialAskOutcome?.framedReply) {
+          console.log(res.initialAskOutcome.framedReply);
+        }
+      }
+      return;
+    }
+
+    if (cmd === "fanout") {
+      const harnessesRaw = flags.values.get("--harnesses") ?? flags.values.get("--harness");
+      if (!harnessesRaw) {
+        throw new Error("Usage: rex-agents fanout --harnesses claude,codex,agy <prompt>");
+      }
+      const harnesses = harnessesRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const prompt = readPromptArg(flags, 0);
+      const mode =
+        flags.booleans.has("--headless") || flags.values.get("--mode") === "headless"
+          ? "headless"
+          : "pane";
+      const allowActions = flags.booleans.has("--allow-actions");
+
+      const res = await fanoutPeers(rex, registry, {
+        harnesses,
+        prompt,
+        mode,
+        cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
+        permissionProfile: allowActions ? "default" : "read-only",
+        subagents: parseSubagentPolicy(flags.values.get("--subagents")),
+        keepPanes: flags.booleans.has("--keep"),
+        allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+        timeoutMs: parseSecondsToMs(flags.values.get("--wait"), 240_000),
+        redact: !flags.booleans.has("--raw-unredacted"),
+      });
+
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        for (const r of res.results) {
+          console.log(
+            `\n=== ${r.harness.toUpperCase()} (${r.status}, ${(r.durationMs / 1000).toFixed(1)}s, mode=${r.mode}) ===`,
+          );
+          if (r.ok) {
+            console.log(r.framedReply);
+          } else {
+            console.log(`ERROR: ${r.error ?? "failed"}`);
+          }
+        }
+      }
+      if (res.results.every((r) => !r.ok)) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === "close") {
+      const res = await closeLeasedPanes(rex, {
+        blockIds: flags.positionals.length > 0 ? flags.positionals : undefined,
+        onlyMine: flags.booleans.has("--mine"),
+        includeNeedsHuman: flags.booleans.has("--include-needs-human"),
+      });
+      if (jsonOut) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        for (const c of res.closedBlocks) console.log(`closed ${c}`);
+        for (const s of res.skipped) console.log(`skipped ${s.blockId}: ${s.reason}`);
+        if (res.closedBlocks.length === 0 && res.skipped.length === 0) {
+          console.log("No active leased panes matched.");
+        }
+      }
+      return;
+    }
+
+    throw new Error(`Unknown subcommand "${cmd}". Run \`rex-agents --help\` for usage.`);
+  } catch (err: unknown) {
+    if (err instanceof RexSandboxError) {
+      if (jsonOut) {
+        console.log(JSON.stringify({ ok: false, code: err.code, error: err.message }, null, 2));
+      } else {
+        console.error(`[${err.code}] ${err.message}`);
+      }
+      process.exitCode = 2;
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const code = (err as { code?: string })?.code ?? "ERROR";
+    if (jsonOut) {
+      console.log(JSON.stringify({ ok: false, code, error: msg }, null, 2));
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exitCode = 1;
+  }
+}
+
+void main();

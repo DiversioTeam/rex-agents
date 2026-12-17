@@ -1,0 +1,79 @@
+{
+  "name": "@diversio/rex-agents",
+  "version": "0.1.0",
+  "description": "Cross-harness peer discovery, messaging, spawning, fan-out, and subagent orchestration for AI coding agents running in Rex",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.34.8",
+  "sideEffects": false,
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "bin": {
+    "rex-agents": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/src/sdk.d.ts",
+      "import": "./dist/src/sdk.js"
+    },
+    "./pi-extension": {
+      "types": "./dist/src/pi-extension/index.d.ts",
+      "import": "./dist/src/pi-extension/index.js"
+    }
+  },
+  "pi": {
+    "extensions": [
+      "./dist/src/pi-extension/index.js"
+    ],
+    "skills": [
+      "./skills/rex-agents"
+    ]
+  },
+  "files": [
+    "dist/src",
+    "skills",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "rm -rf dist && tsc && chmod +x dist/src/cli.js",
+    "test:run": "node --test dist/tests/*.test.js",
+    "test": "pnpm run build && pnpm run test:run",
+    "check": "pnpm run typecheck && pnpm test"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "5.8.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DiversioTeam/rex-agents.git"
+  },
+  "homepage": "https://github.com/DiversioTeam/rex-agents#readme",
+  "bugs": {
+    "url": "https://github.com/DiversioTeam/rex-agents/issues"
+  },
+  "keywords": [
+    "rex",
+    "agents",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "pi",
+    "pi-package",
+    "opencode",
+    "aider",
+    "multiplexer",
+    "subagents"
+  ],
+  "author": "Diversio Devs"
+}

@@ -1,0 +1,498 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+export function getStateRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.REX_AGENTS_STATE_DIR?.trim();
+  if (override) return ensurePrivateDir(override);
+  const xdg = env.XDG_STATE_HOME?.trim();
+  const base = xdg ? xdg : join(homedir(), ".local", "state");
+  return ensurePrivateDir(join(base, "rex-agents"));
+}
+
+export function ensurePrivateDir(dirPath: string): string {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dirPath, 0o700);
+  } catch {
+    // Ignore on filesystems without POSIX chmod.
+  }
+  return dirPath;
+}
+
+export function writePrivateJson(filePath: string, data: unknown): void {
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  renameSync(tmp, filePath);
+}
+
+export function readJsonIfExists<T>(filePath: string): T | null {
+  if (!existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, "utf8")) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function getProcessStartSignature(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return null;
+  }
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1000,
+    }).trim();
+  } catch {
+    return "alive";
+  }
+}
+
+export function isProcessInstanceAlive(pid: number, expectedStartSig?: string | null): boolean {
+  const current = getProcessStartSignature(pid);
+  if (!current) return false;
+  if (!expectedStartSig || expectedStartSig === "alive" || current === "alive") return true;
+  return current === expectedStartSig;
+}
+
+/**
+ * Acquire an exclusive atomic lockfile (`O_CREAT | O_EXCL`) with automatic stale-PID eviction.
+ */
+export async function withFileMutex<T>(
+  lockPath: string,
+  fn: () => Promise<T> | T,
+  timeoutMs = 5000,
+): Promise<T> {
+  const start = Date.now();
+  const payload = JSON.stringify({
+    pid: process.pid,
+    startSig: getProcessStartSignature(process.pid),
+    acquiredAt: new Date().toISOString(),
+  });
+
+  while (true) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600);
+      writeFileSync(fd, payload, "utf8");
+      closeSync(fd);
+      break;
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code;
+      if (code !== "EEXIST") throw err;
+
+      // Evict lock if owning process died.
+      const holder = readJsonIfExists<{ pid?: number; startSig?: string | null }>(lockPath);
+      if (holder?.pid && !isProcessInstanceAlive(holder.pid, holder.startSig)) {
+        try {
+          unlinkSync(lockPath);
+          continue;
+        } catch {
+          // Another contender won eviction.
+        }
+      } else {
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > 60_000 && !holder?.pid) {
+            unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          // Lock vanished.
+        }
+      }
+
+      if (Date.now() - start >= timeoutMs) {
+        throw new Error(`Timed out acquiring state mutex ${lockPath} after ${timeoutMs}ms`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // Already cleaned up.
+    }
+  }
+}
+
+// ============================================================================
+// 1. Self-Registration Store (`registry/<safe_host>__<safe_block>.json`)
+// ============================================================================
+
+export interface PaneSessionRegistration {
+  hostId?: string;
+  blockId: string;
+  pid: number;
+  processStartSig: string | null;
+  harness: string;
+  sessionId: string;
+  transcriptPath?: string;
+  cwd: string;
+  updatedAt: string;
+}
+
+function safeFileKey(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9_.-]/g, "_");
+}
+
+export function registerPaneSession(
+  reg: Omit<PaneSessionRegistration, "processStartSig" | "updatedAt"> & {
+    processStartSig?: string | null;
+  },
+  env?: NodeJS.ProcessEnv,
+): void {
+  const dir = ensurePrivateDir(join(getStateRoot(env), "registry"));
+  const filePath = join(dir, `${safeFileKey(reg.blockId)}.json`);
+  const record: PaneSessionRegistration = {
+    ...reg,
+    processStartSig: reg.processStartSig ?? getProcessStartSignature(reg.pid),
+    updatedAt: new Date().toISOString(),
+  };
+  writePrivateJson(filePath, record);
+}
+
+export function readPaneRegistration(
+  blockId: string,
+  expectedPid?: number,
+  env?: NodeJS.ProcessEnv,
+): PaneSessionRegistration | null {
+  const filePath = join(getStateRoot(env), "registry", `${safeFileKey(blockId)}.json`);
+  const rec = readJsonIfExists<PaneSessionRegistration>(filePath);
+  if (!rec) return null;
+  if (!isProcessInstanceAlive(rec.pid, rec.processStartSig)) {
+    return null;
+  }
+  if (expectedPid && rec.pid !== expectedPid) {
+    return null;
+  }
+  return rec;
+}
+
+// ============================================================================
+// 2. Atomic Wait-For Graph & Deadlock Cycle Detector (`wait-graph.json`)
+// ============================================================================
+
+export interface WaitGraphEdge {
+  requestId: string;
+  callerNode: string;
+  targetBlockId: string;
+  waiterPid: number;
+  waiterStartSig: string | null;
+  state: "queued" | "delivering" | "waiting_reply";
+  createdAt: string;
+}
+
+interface WaitGraphFile {
+  edges: WaitGraphEdge[];
+}
+
+export class DeadlockCycleError extends Error {
+  readonly code = "DEADLOCK_CYCLE";
+  readonly cyclePath: string[];
+  constructor(cyclePath: string[]) {
+    super(`Refusing peer request that would create a wait cycle: ${cyclePath.join(" -> ")}`);
+    this.name = "DeadlockCycleError";
+    this.cyclePath = cyclePath;
+  }
+}
+
+function findCycle(edges: readonly WaitGraphEdge[], fromNode: string, toNode: string): string[] | null {
+  if (fromNode === toNode) return [fromNode, toNode];
+  const adj = new Map<string, string[]>();
+  for (const e of edges) {
+    const list = adj.get(e.callerNode) ?? [];
+    list.push(e.targetBlockId);
+    adj.set(e.callerNode, list);
+  }
+  // Check if `fromNode` is reachable starting from `toNode`.
+  const visited = new Set<string>();
+  const stack: Array<{ node: string; path: string[] }> = [{ node: toNode, path: [fromNode, toNode] }];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (cur.node === fromNode) return cur.path;
+    if (visited.has(cur.node)) continue;
+    visited.add(cur.node);
+    for (const next of adj.get(cur.node) ?? []) {
+      stack.push({ node: next, path: [...cur.path, next] });
+    }
+  }
+  return null;
+}
+
+export async function reserveWaitEdge(
+  edge: Omit<WaitGraphEdge, "waiterPid" | "waiterStartSig" | "createdAt">,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ queuePosition: number }> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "graph.lock");
+  const graphPath = join(root, "wait-graph.json");
+
+  return withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<WaitGraphFile>(graphPath) ?? { edges: [] };
+    const liveEdges = raw.edges.filter((e) => isProcessInstanceAlive(e.waiterPid, e.waiterStartSig));
+
+    if (edge.callerNode && !edge.callerNode.startsWith("external:")) {
+      const cycle = findCycle(liveEdges, edge.callerNode, edge.targetBlockId);
+      if (cycle) {
+        writePrivateJson(graphPath, { edges: liveEdges });
+        throw new DeadlockCycleError(cycle);
+      }
+    }
+
+    const existingForTarget = liveEdges.filter((e) => e.targetBlockId === edge.targetBlockId);
+    const newEdge: WaitGraphEdge = {
+      ...edge,
+      waiterPid: process.pid,
+      waiterStartSig: getProcessStartSignature(process.pid),
+      createdAt: new Date().toISOString(),
+    };
+    liveEdges.push(newEdge);
+    writePrivateJson(graphPath, { edges: liveEdges });
+    return { queuePosition: existingForTarget.length };
+  });
+}
+
+export async function waitForTargetTurnOrder(
+  requestId: string,
+  targetBlockId: string,
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv,
+): Promise<void> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "graph.lock");
+  const graphPath = join(root, "wait-graph.json");
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    const isHead = await withFileMutex(lockPath, () => {
+      const raw = readJsonIfExists<WaitGraphFile>(graphPath) ?? { edges: [] };
+      const liveEdges = raw.edges.filter((e) => isProcessInstanceAlive(e.waiterPid, e.waiterStartSig));
+      if (liveEdges.length !== raw.edges.length) {
+        writePrivateJson(graphPath, { edges: liveEdges });
+      }
+      const targetQueue = liveEdges.filter((e) => e.targetBlockId === targetBlockId);
+      return targetQueue[0]?.requestId === requestId;
+    });
+    if (isHead) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting in delivery queue for ${targetBlockId}`);
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+export async function releaseWaitEdge(requestId: string, env?: NodeJS.ProcessEnv): Promise<void> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "graph.lock");
+  const graphPath = join(root, "wait-graph.json");
+
+  await withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<WaitGraphFile>(graphPath) ?? { edges: [] };
+    const next = raw.edges.filter(
+      (e) => e.requestId !== requestId && isProcessInstanceAlive(e.waiterPid, e.waiterStartSig),
+    );
+    writePrivateJson(graphPath, { edges: next });
+  });
+}
+
+// ============================================================================
+// 3. Three-Way Lease Store (`leases.json`)
+// ============================================================================
+
+export type LeaseStatus = "creating" | "active" | "needs_human" | "released";
+
+export interface PaneLease {
+  leaseId: string;
+  labelTag: string;
+  status: LeaseStatus;
+  hostId: string;
+  serverInstanceId: string;
+  sessionId: string;
+  windowId?: string;
+  ownsWindow?: boolean;
+  blockId?: string;
+  harness: string;
+  cwd: string;
+  spawnedPid?: number;
+  spawnedStartSig?: string | null;
+  sessionUuid?: string;
+  ownerBlockId?: string | null;
+  ephemeral: boolean;
+  createdAt: string;
+  expiresAt: string;
+}
+
+interface LeaseStoreFile {
+  leases: PaneLease[];
+}
+
+export async function createPreSpawnLease(
+  init: {
+    hostId: string;
+    serverInstanceId: string;
+    sessionId: string;
+    harness: string;
+    cwd: string;
+    sessionUuid?: string;
+    ownerBlockId?: string | null;
+    ephemeral: boolean;
+    ownsWindow?: boolean;
+    ttlMs?: number;
+  },
+  env?: NodeJS.ProcessEnv,
+): Promise<PaneLease> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "leases.lock");
+  const storePath = join(root, "leases.json");
+  const leaseId = randomBytes(6).toString("hex");
+  const now = Date.now();
+  const lease: PaneLease = {
+    leaseId,
+    labelTag: `rex-agents:${leaseId}`,
+    status: "creating",
+    hostId: init.hostId,
+    serverInstanceId: init.serverInstanceId,
+    sessionId: init.sessionId,
+    ownsWindow: init.ownsWindow ?? false,
+    harness: init.harness,
+    cwd: init.cwd,
+    sessionUuid: init.sessionUuid,
+    ownerBlockId: init.ownerBlockId ?? null,
+    ephemeral: init.ephemeral,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + (init.ttlMs ?? 4 * 60 * 60 * 1000)).toISOString(),
+  };
+
+  await withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<LeaseStoreFile>(storePath) ?? { leases: [] };
+    raw.leases.push(lease);
+    writePrivateJson(storePath, raw);
+  });
+  return lease;
+}
+
+export async function updateLease(
+  leaseId: string,
+  patch: Partial<PaneLease>,
+  env?: NodeJS.ProcessEnv,
+): Promise<PaneLease | null> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "leases.lock");
+  const storePath = join(root, "leases.json");
+
+  return withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<LeaseStoreFile>(storePath) ?? { leases: [] };
+    const idx = raw.leases.findIndex((l) => l.leaseId === leaseId);
+    if (idx === -1) return null;
+    const updated: PaneLease = { ...raw.leases[idx]!, ...patch };
+    raw.leases[idx] = updated;
+    writePrivateJson(storePath, raw);
+    return updated;
+  });
+}
+
+export function listActiveLeases(
+  filter?: { serverInstanceId?: string; blockId?: string; ownerBlockId?: string },
+  env?: NodeJS.ProcessEnv,
+): PaneLease[] {
+  const storePath = join(getStateRoot(env), "leases.json");
+  const raw = readJsonIfExists<LeaseStoreFile>(storePath) ?? { leases: [] };
+  const now = Date.now();
+  return raw.leases.filter((l) => {
+    if (l.status === "released") return false;
+    if (Date.parse(l.expiresAt) <= now) return false;
+    if (filter?.serverInstanceId && l.serverInstanceId !== filter.serverInstanceId) return false;
+    if (filter?.blockId && l.blockId !== filter.blockId) return false;
+    if (filter?.ownerBlockId && l.ownerBlockId !== filter.ownerBlockId) return false;
+    return true;
+  });
+}
+
+// ============================================================================
+// 4. Durable Request Ledger (`requests/<id>.json` & `replies/<id>.md`)
+// ============================================================================
+
+export type RequestLifecycleStatus =
+  | "queued"
+  | "delivered"
+  | "running"
+  | "completed"
+  | "blocked"
+  | "failed"
+  | "timed_out";
+
+export interface PeerRequestRecord {
+  requestId: string;
+  callerBlockId: string | null;
+  callerHarness: string | null;
+  targetBlockId: string;
+  targetHarness: string;
+  targetCwd: string;
+  transcriptPath?: string | null;
+  transcriptConfidence: "exact" | "inferred" | "none";
+  preSendCursor?: Record<string, unknown> | null;
+  replyFilePath: string;
+  status: RequestLifecycleStatus;
+  fidelity?: "file_drop" | "structured_transcript" | "screen_advisory";
+  replyMarkdown?: string;
+  blockedKind?: string | null;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function newRequestId(): string {
+  return randomBytes(16).toString("hex");
+}
+
+export function getReplyFilePath(requestId: string, env?: NodeJS.ProcessEnv): string {
+  const dir = ensurePrivateDir(join(getStateRoot(env), "replies"));
+  return join(dir, `${safeFileKey(requestId)}.md`);
+}
+
+export function saveRequestRecord(rec: PeerRequestRecord, env?: NodeJS.ProcessEnv): void {
+  const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
+  const filePath = join(dir, `${safeFileKey(rec.requestId)}.json`);
+  writePrivateJson(filePath, { ...rec, updatedAt: new Date().toISOString() });
+}
+
+export function readRequestRecord(
+  requestId: string,
+  env?: NodeJS.ProcessEnv,
+): PeerRequestRecord | null {
+  const filePath = join(getStateRoot(env), "requests", `${safeFileKey(requestId)}.json`);
+  return readJsonIfExists<PeerRequestRecord>(filePath);
+}
+
+export function listRequestRecords(env?: NodeJS.ProcessEnv): PeerRequestRecord[] {
+  const dir = join(getStateRoot(env), "requests");
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => f.endsWith(".json"))
+    .map((f) => readJsonIfExists<PeerRequestRecord>(join(dir, f)))
+    .filter((r): r is PeerRequestRecord => Boolean(r))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}

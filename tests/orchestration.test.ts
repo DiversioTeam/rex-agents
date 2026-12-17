@@ -1,0 +1,274 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { AdapterRegistry } from "../src/adapters/registry.js";
+import { askPeer, buildReplySentinel } from "../src/core/ask.js";
+import { AmbiguousTargetError, discoverAgents, resolveTargetPeer } from "../src/core/discovery.js";
+import { peekPeer } from "../src/core/peek.js";
+import { buildScrubbedHeadlessEnv, closeLeasedPanes } from "../src/core/spawn.js";
+import rexAgentsPiExtension from "../src/pi-extension/index.js";
+import type {
+  NewPaneResult,
+  RexBlockModes,
+  RexBlockProcess,
+  RexBlockSummary,
+  RexClient,
+  RexResumeRecord,
+  RexSessionInspect,
+  RexSessionSummary,
+  RexWhoami,
+  RexWindowSummary,
+} from "../src/rex/client.js";
+import type { Osc7501Record } from "../src/rex/osc.js";
+import { createPreSpawnLease, readPaneRegistration, updateLease } from "../src/rex/state.js";
+
+class FakeRexClient implements RexClient {
+  readonly binaryPath = "/fake/rex";
+  who: RexWhoami = {
+    instance_id: "inst-test-1",
+    host_id: "host-local",
+    session_id: "session:1",
+    window_id: "window:caller",
+    block_id: "block:caller",
+  };
+  sessions: RexSessionSummary[] = [{ session_id: "session:1", label: "main" }];
+  windows: RexWindowSummary[] = [
+    { window_id: "window:caller", label: "Caller Tab" },
+    { window_id: "window:belka", label: "Belka Work" },
+    { window_id: "window:other", label: "Other Claude" },
+  ];
+  blocks: RexBlockSummary[] = [];
+  processes = new Map<string, RexBlockProcess>();
+  statuses = new Map<string, Osc7501Record[]>();
+  resumes = new Map<string, RexResumeRecord[]>();
+  titles = new Map<string, string>();
+  screens = new Map<string, string>();
+  closedBlocks: string[] = [];
+  onSubmit?: (blockId: string, text: string) => void;
+
+  whoami(): RexWhoami {
+    return this.who;
+  }
+  listSessions(): RexSessionSummary[] {
+    return this.sessions;
+  }
+  listWindows(): RexWindowSummary[] {
+    return this.windows;
+  }
+  inspectSession(sessionId: string): RexSessionInspect {
+    return { session_id: sessionId, active_window_id: "window:caller", windows: this.windows };
+  }
+  listBlocks(): RexBlockSummary[] {
+    return this.blocks;
+  }
+  getBlockProcess(blockId: string): RexBlockProcess {
+    return this.processes.get(blockId) ?? {};
+  }
+  getBlockProgramStatus(blockId: string): Osc7501Record[] {
+    return this.statuses.get(blockId) ?? [];
+  }
+  getBlockResumeRecords(blockId: string): RexResumeRecord[] {
+    return this.resumes.get(blockId) ?? [];
+  }
+  getBlockTitle(blockId: string): string {
+    return this.titles.get(blockId) ?? "";
+  }
+  getBlockModes(): RexBlockModes {
+    return { screen: "primary" };
+  }
+  captureBlock(blockId: string): string {
+    return this.screens.get(blockId) ?? "";
+  }
+  submitText(blockId: string, text: string): void {
+    this.onSubmit?.(blockId, text);
+  }
+  openWindow(): NewPaneResult {
+    return { window_id: "window:new", block_ids: ["block:new1"] };
+  }
+  openSplit(): NewPaneResult {
+    return { block_ids: ["block:split1"] };
+  }
+  closeBlock(blockId: string): void {
+    this.closedBlocks.push(blockId);
+  }
+  closeWindow(): void {}
+}
+
+test("Discovery excludes self on target resolution, rejects ambiguity cleanly, and supports peek + ask", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rex-agents-orch-"));
+  const stateDir = join(tmp, "state");
+  const claudeTx = join(tmp, "11111111-1111-1111-1111-111111111111.jsonl");
+  writeFileSync(
+    claudeTx,
+    JSON.stringify({ type: "user", message: { role: "user", content: "InitialBelkaQuestion" } }) +
+      "\n" +
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Belka uses PostgreSQL RLS." }] },
+      }) +
+      "\n",
+    "utf8",
+  );
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    REX_AGENTS_STATE_DIR: stateDir,
+    REX_BLOCK: "block:caller",
+    REX_AGENTS_DEPTH: "0",
+  };
+
+  try {
+    const fake = new FakeRexClient();
+    const cwd = process.cwd();
+    fake.blocks = [
+      { block_id: "block:caller", window_id: "window:caller", creator_name: "com.superlogical.terminal" },
+      { block_id: "block:belka-1", window_id: "window:belka", creator_name: "com.superlogical.terminal" },
+      { block_id: "block:claude-2", window_id: "window:other", creator_name: "com.superlogical.terminal" },
+    ];
+    fake.processes.set("block:caller", { foreground: { pid: process.pid, name: "agy", cwd } });
+    fake.statuses.set("block:caller", [{ state: "working", app: "antigravity", owner: { pid: process.pid } }]);
+
+    fake.processes.set("block:belka-1", { foreground: { pid: process.pid, name: "claude", cwd } });
+    fake.statuses.set("block:belka-1", [{ state: "done", app: "claude-code", owner: { pid: process.pid } }]);
+    fake.resumes.set("block:belka-1", [
+      { program: "claude", rule: "claude", command: ["claude", "--resume", "11111111-1111-1111-1111-111111111111"] },
+    ]);
+    fake.screens.set("block:belka-1", '❯ Try "refactor"\n');
+
+    fake.processes.set("block:claude-2", { foreground: { pid: process.pid, name: "claude", cwd } });
+    fake.statuses.set("block:claude-2", [{ state: "idle", app: "claude-code", owner: { pid: process.pid } }]);
+    fake.screens.set("block:claude-2", "❯ unsent human draft here\n");
+
+    const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+
+    // Pre-register belka-1's exact transcript in state registry
+    const { registerPaneSession } = await import("../src/rex/state.js");
+    registerPaneSession(
+      {
+        blockId: "block:belka-1",
+        pid: process.pid,
+        harness: "claude",
+        sessionId: "11111111-1111-1111-1111-111111111111",
+        transcriptPath: claudeTx,
+        cwd,
+      },
+      env,
+    );
+
+    const disc = discoverAgents(fake, registry, { includeSelf: true, env });
+    assert.equal(disc.agents.length, 3);
+
+    // Asking for "claude" when 2 Claude panes share the repo must fail with AmbiguousTargetError!
+    assert.throws(() => resolveTargetPeer(disc, registry, "claude"), AmbiguousTargetError);
+
+    // Selecting by unique window label "Belka Work" resolves unambiguously!
+    const belkaPeer = resolveTargetPeer(disc, registry, "Belka Work");
+    assert.equal(belkaPeer.blockId, "block:belka-1");
+
+    // Zero-contention peek works!
+    const peeked = peekPeer(fake, registry, { target: "Belka Work", env });
+    assert.equal(peeked.verified, true);
+    assert.ok(peeked.framedOutput.includes("Belka uses PostgreSQL RLS."));
+
+    // Unsent human draft on block:claude-2 is protected from clobbering!
+    const draftProtected = await askPeer(fake, registry, {
+      target: "block:claude-2",
+      prompt: "Should refuse",
+      env,
+    });
+    assert.equal(draftProtected.status, "failed");
+    assert.match(draftProtected.error ?? "", /unsent draft/i);
+
+    // Simulate peer answering via reply drop file on block:belka-1!
+    fake.onSubmit = (_bid, envelope) => {
+      const reqId = envelope.match(/request_id=([0-9a-f]+)/)?.[1];
+      const fileMatch = envelope.match(/write your complete markdown answer to `([^`]+)`/);
+      assert.ok(reqId && fileMatch?.[1]);
+      fake.statuses.set("block:belka-1", [{ state: "working", app: "claude-code", owner: { pid: process.pid } }]);
+      setTimeout(() => {
+        writeFileSync(
+          fileMatch[1]!,
+          `Peer answer for ${reqId}!\n${buildReplySentinel(reqId)}\n`,
+          "utf8",
+        );
+        fake.statuses.set("block:belka-1", [{ state: "done", app: "claude-code", owner: { pid: process.pid } }]);
+      }, 100);
+    };
+
+    const askRes = await askPeer(fake, registry, {
+      target: "Belka Work",
+      prompt: "What tenant isolation mechanism is used?",
+      env,
+    });
+    assert.equal(askRes.status, "completed");
+    assert.equal(askRes.fidelity, "file_drop");
+    assert.ok(askRes.replyMarkdown?.startsWith("Peer answer for "));
+
+    // Verify closeLeasedPanes refuses unleased human panes and closes leased panes!
+    const unleasedClose = await closeLeasedPanes(fake, { blockIds: ["block:belka-1"], env });
+    assert.equal(unleasedClose.closedBlocks.length, 0);
+    assert.equal(unleasedClose.skipped.length, 1);
+
+    const lease = await createPreSpawnLease(
+      {
+        hostId: "host-local",
+        serverInstanceId: "inst-test-1",
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      lease.leaseId,
+      { status: "active", blockId: "block:claude-2", spawnedPid: process.pid },
+      env,
+    );
+    const leasedClose = await closeLeasedPanes(fake, { blockIds: ["block:claude-2"], env });
+    assert.deepEqual(leasedClose.closedBlocks, ["block:claude-2"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Headless environment scrubber strips parent harness & Rex token vars and increments depth", () => {
+  const scrubbed = buildScrubbedHeadlessEnv({
+    PATH: "/usr/bin",
+    CLAUDECODE: "1",
+    ANTIGRAVITY_CSRF_TOKEN: "secret",
+    REX_BLOCK: "block:parent",
+    OSC7577_TOKEN: "osc-secret",
+  });
+  assert.equal(scrubbed.CLAUDECODE, undefined);
+  assert.equal(scrubbed.ANTIGRAVITY_CSRF_TOKEN, undefined);
+  assert.equal(scrubbed.REX_BLOCK, undefined);
+  assert.equal(scrubbed.OSC7577_TOKEN, undefined);
+  assert.equal(scrubbed.REX_AGENTS_DEPTH, "1");
+  assert.equal(scrubbed.REX_AGENTS_CHAIN, "block:parent");
+  assert.equal(scrubbed.PI_PROGRAM_STATUS, "0");
+});
+
+test("Pi extension stays silent in RPC mode and is idempotent under dual loading", () => {
+  const events: string[] = [];
+  const fakePi = {
+    on(ev: string) {
+      events.push(ev);
+    },
+  };
+  const prevBlock = process.env.REX_BLOCK;
+  process.env.REX_BLOCK = "block:pi-test";
+  try {
+    rexAgentsPiExtension(fakePi);
+    const countAfterFirst = events.length;
+    rexAgentsPiExtension(fakePi);
+    // Singleton guard prevents duplicate handler registration!
+    assert.equal(events.length, countAfterFirst);
+    assert.equal(readPaneRegistration("block:pi-test"), null);
+  } finally {
+    if (prevBlock === undefined) delete process.env.REX_BLOCK;
+    else process.env.REX_BLOCK = prevBlock;
+  }
+});

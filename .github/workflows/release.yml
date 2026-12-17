@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Publish to npm, GitHub Releases, and Homebrew Tap
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify tag matches package.json version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          if [[ "$TAG" != "v$VERSION" ]]; then
+            echo "Tag $TAG does not match package.json version v$VERSION" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies and run full check suite
+        run: |
+          set -euo pipefail
+          node scripts/check-tarball.mjs --manifest-only
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run check
+          node scripts/check-tarball.mjs
+          bash scripts/check-constraints.sh
+
+      - name: Check whether version is already published on npm
+        id: published-version
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.DIVERSIO_TEAM_NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          if npm view "@diversio/rex-agents@${VERSION}" version --registry=https://registry.npmjs.org >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish package to public npm registry
+        if: steps.published-version.outputs.published != 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.DIVERSIO_TEAM_NPM_TOKEN }}
+        run: | # zizmor: ignore[use-trusted-publishing]
+          set -euo pipefail
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "DIVERSIO_TEAM_NPM_TOKEN is not configured; skipping npm publish"
+            exit 0
+          fi
+          npm publish --access public --provenance --ignore-scripts
+
+      - name: Build release archive and create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          bash scripts/build-release-archive.sh release-dist
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" release-dist/* \
+              --repo "$REPO" \
+              --title "$TAG" \
+              --generate-notes \
+              --verify-tag
+          fi
+
+      - name: Update DiversioTeam/homebrew-tap Formula/rex-agents.rb
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAP_TOKEN:-}" ]]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update"
+            exit 0
+          fi
+          VERSION="${TAG#v}"
+          bash scripts/write-homebrew-formula.sh "$VERSION" release-dist /tmp/rex-agents.rb
+          rm -rf /tmp/tap-repo
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/DiversioTeam/homebrew-tap.git" /tmp/tap-repo
+          mkdir -p /tmp/tap-repo/Formula
+          cp /tmp/rex-agents.rb /tmp/tap-repo/Formula/rex-agents.rb
+          cd /tmp/tap-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/rex-agents.rb
+          if git diff --cached --quiet -- Formula/rex-agents.rb; then
+            echo "Formula/rex-agents.rb already up to date"
+            exit 0
+          fi
+          git commit -m "Update rex-agents to ${TAG}"
+          git push origin HEAD

@@ -1,0 +1,130 @@
+import type { AdapterRegistry } from "../adapters/registry.js";
+import type { NormalizedTurn } from "../adapters/types.js";
+import type { RexClient } from "../rex/client.js";
+import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
+import { discoverAgents, resolveTargetPeer } from "./discovery.js";
+
+export interface PeekOptions {
+  target: string;
+  maxTurns?: number;
+  searchRegex?: string;
+  allowCrossRepo?: boolean;
+  allowScreenFallback?: boolean;
+  redact?: boolean;
+  sessionId?: string | "all";
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface PeekResult {
+  blockId: string;
+  harness: string;
+  windowLabel: string;
+  cwd: string;
+  state: string;
+  transcriptConfidence: "exact" | "inferred" | "none";
+  fidelity: "structured_transcript" | "screen_advisory";
+  verified: boolean;
+  turns: NormalizedTurn[];
+  framedOutput: string;
+}
+
+/**
+ * Zero-contention read-only inspection of a peer agent's recent turns.
+ * Never sends keystrokes or touches the peer's terminal input buffer.
+ */
+export function peekPeer(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opts: PeekOptions,
+): PeekResult {
+  const discovery = discoverAgents(rex, registry, {
+    sessionId: opts.sessionId ?? "all",
+    allowCrossRepo: opts.allowCrossRepo ?? false,
+    allowSiblingWorktrees: true,
+    includeSelf: true,
+    resolveScreenUuid: true,
+    env: opts.env,
+  });
+
+  const peer = resolveTargetPeer(discovery, registry, opts.target);
+  const adapter = registry.get(peer.harness);
+  if (!adapter) {
+    throw new Error(`Unknown harness adapter "${peer.harness}"`);
+  }
+
+  const maxTurns = Math.max(1, Math.min(opts.maxTurns ?? 6, 50));
+  const doRedact = opts.redact !== false;
+  const searchRe = opts.searchRegex ? new RegExp(opts.searchRegex, "i") : null;
+
+  if (peer.transcript.status === "ready" && peer.transcript.confidence !== "none") {
+    const readRes = adapter.readTranscript(peer.transcript, { maxTurns: searchRe ? 200 : maxTurns });
+    let turns = readRes.turns;
+    if (searchRe) {
+      turns = turns.filter((t) => searchRe.test(t.text)).slice(-maxTurns);
+    }
+
+    const cleanedTurns: NormalizedTurn[] = turns.map((t) => {
+      const stripped = stripTerminalControls(t.text);
+      return {
+        ...t,
+        text: doRedact ? redactSecrets(stripped) : stripped,
+      };
+    });
+
+    const formatted = cleanedTurns
+      .map((t) => `[#${t.index} ${t.role.toUpperCase()}${t.timestamp ? ` @ ${t.timestamp}` : ""}]\n${t.text}`)
+      .join("\n\n---\n\n");
+
+    return {
+      blockId: peer.blockId,
+      harness: peer.harness,
+      windowLabel: peer.windowLabel,
+      cwd: peer.cwd,
+      state: peer.state,
+      transcriptConfidence: peer.transcript.confidence,
+      fidelity: "structured_transcript",
+      verified: peer.transcript.confidence === "exact",
+      turns: cleanedTurns,
+      framedOutput: frameUntrustedPeerOutput({
+        harness: peer.harness,
+        blockId: peer.blockId,
+        cwd: peer.cwd,
+        fidelity: "structured_transcript",
+        content: formatted || "(no matching turns)",
+        redact: doRedact,
+      }),
+    };
+  }
+
+  if (!opts.allowScreenFallback) {
+    throw new Error(
+      `Structured transcript is unavailable for ${peer.blockId} (${peer.harness}: ${peer.transcript.evidence}). ` +
+        `Pass --allow-screen to read an advisory terminal viewport excerpt.`,
+    );
+  }
+
+  const rawScreen = rex.captureBlock(peer.blockId, { trim: true, maxChars: 12_000 });
+  const lines = stripTerminalControls(rawScreen).split(/\r?\n/);
+  const filtered = searchRe ? lines.filter((l) => searchRe.test(l)) : lines.slice(-80);
+  const excerpt = doRedact ? redactSecrets(filtered.join("\n")) : filtered.join("\n");
+
+  return {
+    blockId: peer.blockId,
+    harness: peer.harness,
+    windowLabel: peer.windowLabel,
+    cwd: peer.cwd,
+    state: peer.state,
+    transcriptConfidence: "none",
+    fidelity: "screen_advisory",
+    verified: false,
+    turns: [{ index: 0, role: "assistant", text: excerpt }],
+    framedOutput: frameUntrustedPeerOutput({
+      harness: peer.harness,
+      blockId: peer.blockId,
+      cwd: peer.cwd,
+      fidelity: "screen_advisory",
+      content: excerpt || "(empty screen)",
+      redact: doRedact,
+    }),
+  };
+}

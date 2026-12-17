@@ -1,0 +1,445 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { evaluateProgramStatusTree } from "../rex/osc.js";
+import {
+  compareSemverDesc,
+  isSshForeground,
+  listOpenFilesForProcessTree,
+  matchProcessInHierarchy,
+  resolveHarnessBinary,
+} from "./helpers.js";
+import type {
+  BlockInspectionSnapshot,
+  DetectedHarness,
+  HarnessAdapter,
+  HeadlessExecOptions,
+  HeadlessExecPlan,
+  InteractiveLaunchOptions,
+  InteractiveLaunchPlan,
+  NormalizedTurn,
+  ScreenClassification,
+  TranscriptReadResult,
+  TranscriptRef,
+} from "./types.js";
+
+const SKILL_TAG_RE = /^<skill\s+name="[^"]+"[\s\S]*?<\/skill>\s*/m;
+
+function discoverPiStandalones(): string[] {
+  const shareDir = join(homedir(), ".local", "share");
+  if (!existsSync(shareDir)) return [];
+  try {
+    return readdirSync(shareDir)
+      .filter((d) => /^pi-\d+\.\d+\.\d+/.test(d))
+      .sort(compareSemverDesc)
+      .map((d) => join(shareDir, d, "node_modules", ".bin", "pi"));
+  } catch {
+    return [];
+  }
+}
+
+function getPiSessionsRoot(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.PI_CODING_AGENT_SESSION_DIR?.trim()) return env.PI_CODING_AGENT_SESSION_DIR.trim();
+  const agentDir = env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  return join(agentDir, "sessions");
+}
+
+function findPiSessionFileById(sessionId: string, env?: NodeJS.ProcessEnv): string | undefined {
+  if (sessionId.startsWith("/") && existsSync(sessionId)) return sessionId;
+  const root = getPiSessionsRoot(env);
+  if (!existsSync(root)) return undefined;
+  try {
+    for (const sub of readdirSync(root)) {
+      const subDir = join(root, sub);
+      if (!statSync(subDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+      for (const fn of readdirSync(subDir)) {
+        if (fn.endsWith(".jsonl") && fn.includes(sessionId)) {
+          return join(subDir, fn);
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable directories.
+  }
+  return undefined;
+}
+
+function extractPiSessionArg(cmd?: readonly string[]): string | undefined {
+  if (!cmd) return undefined;
+  for (let i = 0; i < cmd.length; i++) {
+    const arg = cmd[i] ?? "";
+    if ((arg === "--session" || arg === "--session-id") && i + 1 < cmd.length) {
+      return cmd[i + 1];
+    }
+    const eq = arg.match(/^--(?:session|session-id)=(.+)$/);
+    if (eq?.[1]) return eq[1];
+  }
+  return undefined;
+}
+
+function extractPiText(content: unknown): string {
+  if (typeof content === "string") return content.replace(SKILL_TAG_RE, "").trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const b of content) {
+    if (!b || typeof b !== "object") continue;
+    const blk = b as { type?: string; text?: string };
+    if (blk.type === "text" && typeof blk.text === "string") {
+      const cleaned = blk.text.replace(SKILL_TAG_RE, "").trim();
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+  return parts.join("\n\n").trim();
+}
+
+export const piAdapter: HarnessAdapter = {
+  id: "pi",
+  displayName: "Pi",
+  aliases: ["pi-coding-agent", "earendil-pi"],
+  testedVersions: "1.7.0 - 1.10.x",
+  capabilities: {
+    interactiveTui: true,
+    headlessExec: true,
+    structuredTranscript: "tree_jsonl",
+    osc7501Support: "native",
+    sameCwdDisambiguation: "exact",
+    enforcesReadOnlyFlags: true,
+    enforcesSubagentFlags: true,
+    subagents: {
+      supported: true,
+      callerDelegationHint:
+        "If `pi-subagents` is installed, use the `subagent` tool to run `rex-agents ask` or `rex-agents fanout` in an isolated child session; otherwise use `rex-agents ask --wait 120s`.",
+      calleeEncourageHint:
+        "If `pi-subagents` (`subagent` tool) is available, feel free to fan out read-only subagents and synthesize their results before finishing.",
+      calleeForbidHint:
+        "Do NOT invoke the `subagent` tool during this request.",
+    },
+  },
+
+  detectProcess(snapshot: BlockInspectionSnapshot): DetectedHarness | null {
+    if (isSshForeground(snapshot.process)) {
+      const st = evaluateProgramStatusTree(snapshot.statusRecords);
+      if (st.effectiveApp === "pi") {
+        return {
+          adapterId: "pi",
+          harnessPid: snapshot.process.foreground?.pid ?? 0,
+          isForegroundItself: true,
+          isRemoteSsh: true,
+        };
+      }
+      return null;
+    }
+
+    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
+      tokens.some(
+        (t) =>
+          t === "pi" ||
+          t.endsWith("/pi") ||
+          t.includes("pi-coding-agent") ||
+          /\/pi-\d+\.\d+\.\d+\//.test(t),
+      ),
+    );
+    if (!hit) return null;
+
+    const resumeRec = snapshot.resumeRecords.find(
+      (r) => (!r.owner?.pid || r.owner.pid === hit.pid) && (r.program === "pi" || r.rule?.startsWith("pi")),
+    );
+    const sessionUuid =
+      snapshot.registration?.harness === "pi"
+        ? snapshot.registration.sessionId
+        : extractPiSessionArg(resumeRec?.command);
+
+    return {
+      adapterId: "pi",
+      harnessPid: hit.pid,
+      isForegroundItself: hit.isForegroundItself,
+      foregroundChildName: hit.foregroundChildName,
+      sessionUuid,
+    };
+  },
+
+  resolveBinary(env?: NodeJS.ProcessEnv) {
+    return resolveHarnessBinary({
+      binaryNames: ["pi"],
+      envOverrideVar: "PI_CLI_PATH",
+      extraCandidates: discoverPiStandalones(),
+      env,
+    });
+  },
+
+  resolveTranscript(snapshot, detected, opts): TranscriptRef {
+    if (detected.isRemoteSsh) {
+      return {
+        adapterId: "pi",
+        status: "unavailable",
+        confidence: "none",
+        evidence: "remote_ssh_pane",
+      };
+    }
+
+    if (snapshot.registration?.harness === "pi") {
+      const p =
+        snapshot.registration.transcriptPath ??
+        findPiSessionFileById(snapshot.registration.sessionId, opts?.env);
+      return {
+        adapterId: "pi",
+        status: p && existsSync(p) ? "ready" : "pending_first_turn",
+        confidence: "exact",
+        evidence: "pi_extension_registry",
+        sessionId: snapshot.registration.sessionId,
+        path: p,
+      };
+    }
+
+    if (detected.sessionUuid) {
+      const found = findPiSessionFileById(detected.sessionUuid, opts?.env);
+      return {
+        adapterId: "pi",
+        status: found ? "ready" : "pending_first_turn",
+        confidence: "exact",
+        evidence: "osc7577_resume_uuid",
+        sessionId: detected.sessionUuid,
+        path: found,
+      };
+    }
+
+    const openFiles = listOpenFilesForProcessTree(detected.harnessPid).filter(
+      (f) => f.includes("/sessions/") && f.endsWith(".jsonl"),
+    );
+    if (openFiles.length === 1 && openFiles[0]) {
+      return {
+        adapterId: "pi",
+        status: "ready",
+        confidence: "exact",
+        evidence: "open_fd_session",
+        path: openFiles[0],
+      };
+    }
+
+    return {
+      adapterId: "pi",
+      status: "pending_first_turn",
+      confidence: "none",
+      evidence: "unmapped_pi_session",
+    };
+  },
+
+  readTranscript(ref, opts): TranscriptReadResult {
+    let resolvedPath = ref.path;
+    if (!resolvedPath && ref.sessionId) {
+      resolvedPath = findPiSessionFileById(ref.sessionId);
+    }
+    if (!resolvedPath || !existsSync(resolvedPath)) {
+      return {
+        cursor: { entryCount: 0, leafId: null },
+        turns: [],
+        isIdle: true,
+        hasPendingSubagents: false,
+        matchedRequestTurnSeen: false,
+      };
+    }
+
+    const raw = readFileSync(resolvedPath, "utf8");
+    const st = statSync(resolvedPath);
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const prevEntryCount = Number(opts?.sinceCursor?.entryCount ?? 0);
+
+    interface PiEntry {
+      lineIdx: number;
+      id?: string;
+      parentId?: string | null;
+      type?: string;
+      timestamp?: string;
+      message?: {
+        role?: string;
+        stopReason?: string;
+        content?: unknown;
+      };
+    }
+
+    const entries: PiEntry[] = [];
+    const byId = new Map<string, PiEntry>();
+    let newestWithId: PiEntry | null = null;
+
+    lines.forEach((line, lineIdx) => {
+      try {
+        const parsed = JSON.parse(line) as Omit<PiEntry, "lineIdx">;
+        if (parsed.type === "session") return;
+        const entry: PiEntry = { ...parsed, lineIdx };
+        entries.push(entry);
+        if (entry.id) {
+          byId.set(entry.id, entry);
+          newestWithId = entry;
+        }
+      } catch {
+        // Ignore partial line.
+      }
+    });
+
+    // Reconstruct the active branch path from newest leaf back to root via parentId!
+    let activeBranch: PiEntry[] = entries;
+    if (newestWithId) {
+      const chain: PiEntry[] = [];
+      const visited = new Set<string>();
+      let cur: PiEntry | undefined = newestWithId;
+      while (cur && cur.id && !visited.has(cur.id)) {
+        visited.add(cur.id);
+        chain.push(cur);
+        cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+      }
+      activeBranch = chain.reverse();
+    }
+
+    const turns: NormalizedTurn[] = [];
+    let turnIdx = 0;
+    let isIdle = true;
+    let matchedRequestTurnSeen = false;
+    let collectingForRequest = false;
+    let latestFinalReply: string | undefined;
+
+    for (const entry of activeBranch) {
+      if (entry.type !== "message" || !entry.message) continue;
+      const role = entry.message.role;
+      if (role === "user") {
+        const text = extractPiText(entry.message.content);
+        if (!text) continue;
+        isIdle = false;
+        turns.push({
+          index: turnIdx++,
+          role: "user",
+          text,
+          timestamp: entry.timestamp,
+        });
+        if (opts?.requestId && entry.lineIdx >= prevEntryCount && text.includes(opts.requestId)) {
+          matchedRequestTurnSeen = true;
+          collectingForRequest = true;
+          latestFinalReply = undefined;
+        } else if (collectingForRequest) {
+          collectingForRequest = false;
+        }
+      } else if (role === "assistant") {
+        const stopReason = entry.message.stopReason;
+        const isTerminal = stopReason !== "toolUse";
+        isIdle = isTerminal;
+        const text = extractPiText(entry.message.content);
+        if (text) {
+          turns.push({
+            index: turnIdx++,
+            role: "assistant",
+            text,
+            timestamp: entry.timestamp,
+            isFinalAnswer: isTerminal,
+          });
+          if (collectingForRequest && isTerminal) {
+            latestFinalReply = text;
+          }
+        }
+      } else if (role === "toolResult") {
+        isIdle = false;
+      }
+    }
+
+    const maxTurns = opts?.maxTurns ?? 20;
+    return {
+      cursor: {
+        entryCount: lines.length,
+        byteSize: st.size,
+        leafId: (newestWithId as PiEntry | null)?.id ?? null,
+      },
+      turns: turns.length > maxTurns ? turns.slice(-maxTurns) : turns,
+      isIdle,
+      hasPendingSubagents: false,
+      matchedRequestTurnSeen,
+      matchedReplyMarkdown:
+        matchedRequestTurnSeen && isIdle ? latestFinalReply : undefined,
+    };
+  },
+
+  classifyScreen(screenText: string): ScreenClassification {
+    const tail = screenText.split(/\r?\n/).slice(-18).join("\n");
+    if (/Approve tool|Allow command|\[y\/n\]/i.test(tail)) {
+      return { state: "dialog_blocked", hasUnsentDraft: false, reason: "approval_prompt" };
+    }
+    if (/Thinking|Working|esc to cancel|esc to interrupt/i.test(tail)) {
+      return { state: "working", hasUnsentDraft: false };
+    }
+    if (tail.trim().length > 0) {
+      return { state: "ready", hasUnsentDraft: false };
+    }
+    return { state: "unknown", hasUnsentDraft: false };
+  },
+
+  buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
+    const bin = this.resolveBinary(opts.env);
+    if (!bin) throw new Error("Pi (`pi`) binary not found");
+    const sessionUuid = opts.sessionUuid ?? randomUUID();
+    const args: string[] = [...bin.prefixArgs, "--session-id", sessionUuid];
+    if (opts.model) args.push("--model", opts.model);
+
+    let readOnlyEnforced = false;
+    let subagentPolicyEnforced = false;
+    const excluded: string[] = [];
+
+    if (opts.permissionProfile === "read-only") {
+      args.push("--tools", "read,grep,find,ls");
+      excluded.push("edit", "write", "bash");
+      readOnlyEnforced = true;
+    }
+    if (opts.subagentPolicy === "forbid") {
+      excluded.push("subagent");
+      subagentPolicyEnforced = true;
+    }
+    if (excluded.length > 0) {
+      args.push("--exclude-tools", excluded.join(","));
+    }
+
+    return {
+      command: [bin.executable, ...args],
+      sessionUuid,
+      readOnlyEnforced,
+      subagentPolicyEnforced,
+    };
+  },
+
+  buildHeadlessExec(opts: HeadlessExecOptions): HeadlessExecPlan {
+    const bin = this.resolveBinary(opts.env);
+    if (!bin) throw new Error("Pi (`pi`) binary not found");
+    const args: string[] = [...bin.prefixArgs, "-p", "--no-session"];
+    if (opts.model) args.push("--model", opts.model);
+
+    let readOnlyEnforced = false;
+    let subagentPolicyEnforced = false;
+    const excluded: string[] = [];
+
+    if (opts.permissionProfile === "read-only") {
+      args.push("--tools", "read,grep,find,ls");
+      excluded.push("edit", "write", "bash");
+      readOnlyEnforced = true;
+    }
+    if (opts.subagentPolicy === "forbid") {
+      excluded.push("subagent");
+      subagentPolicyEnforced = true;
+    }
+    if (excluded.length > 0) {
+      args.push("--exclude-tools", excluded.join(","));
+    }
+    args.push("--", opts.prompt);
+
+    return {
+      executable: bin.executable,
+      args,
+      cwd: opts.cwd,
+      readOnlyEnforced,
+      subagentPolicyEnforced,
+      parseOutput(stdout, stderr, exitCode) {
+        const reply = stdout.trim();
+        return {
+          ok: exitCode === 0 && reply.length > 0,
+          replyMarkdown: reply,
+          error: exitCode !== 0 ? stderr.trim() || `pi exited with ${exitCode}` : undefined,
+        };
+      },
+    };
+  },
+};

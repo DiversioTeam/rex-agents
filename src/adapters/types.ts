@@ -1,0 +1,174 @@
+import type { Osc7501Record } from "../rex/osc.js";
+import type { RexBlockModes, RexBlockProcess, RexResumeRecord } from "../rex/client.js";
+import type { PaneSessionRegistration } from "../rex/state.js";
+
+export type SubagentPolicy = "allow" | "encourage" | "forbid";
+export type PermissionProfile = "read-only" | "default";
+
+export interface HarnessCapabilities {
+  interactiveTui: boolean;
+  headlessExec: boolean;
+  structuredTranscript: "jsonl" | "tree_jsonl" | "dual_jsonl" | "shared_markdown" | "none";
+  osc7501Support: "native" | "extension" | "none";
+  sameCwdDisambiguation: "exact" | "heuristic" | "none";
+  enforcesReadOnlyFlags: boolean;
+  enforcesSubagentFlags: boolean;
+  subagents: {
+    supported: boolean;
+    callerDelegationHint: string;
+    calleeEncourageHint: string;
+    calleeForbidHint: string;
+  };
+}
+
+export interface BlockInspectionSnapshot {
+  blockId: string;
+  hostId?: string;
+  windowLabel?: string;
+  title: string;
+  process: RexBlockProcess;
+  statusRecords: Osc7501Record[];
+  resumeRecords: RexResumeRecord[];
+  registration?: PaneSessionRegistration | null;
+}
+
+export interface DetectedHarness {
+  adapterId: string;
+  harnessPid: number;
+  isForegroundItself: boolean;
+  foregroundChildName?: string;
+  sessionUuid?: string;
+  isRemoteSsh?: boolean;
+}
+
+export interface ResolvedBinary {
+  executable: string;
+  prefixArgs: string[];
+  source: "env_override" | "sibling_node" | "path" | "standard_location";
+}
+
+export interface TranscriptRef {
+  adapterId: string;
+  status: "ready" | "pending_first_turn" | "unavailable";
+  confidence: "exact" | "inferred" | "none";
+  evidence: string;
+  sessionId?: string;
+  path?: string;
+  secondaryPath?: string;
+}
+
+export interface NormalizedTurn {
+  index: number;
+  role: "user" | "assistant";
+  text: string;
+  timestamp?: string;
+  isFinalAnswer?: boolean;
+}
+
+export interface TranscriptReadResult {
+  cursor: Record<string, unknown>;
+  turns: NormalizedTurn[];
+  isIdle: boolean;
+  hasPendingSubagents: boolean;
+  matchedRequestTurnSeen?: boolean;
+  matchedReplyMarkdown?: string;
+}
+
+export interface ScreenClassification {
+  state: "ready" | "working" | "dialog_blocked" | "shell" | "unknown";
+  hasUnsentDraft: boolean;
+  reason?: string;
+}
+
+export interface InteractiveLaunchOptions {
+  cwd: string;
+  sessionUuid?: string;
+  model?: string;
+  permissionProfile: PermissionProfile;
+  subagentPolicy: SubagentPolicy;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface InteractiveLaunchPlan {
+  command: string[];
+  sessionUuid?: string;
+  readOnlyEnforced: boolean;
+  subagentPolicyEnforced: boolean;
+}
+
+export interface HeadlessExecOptions {
+  cwd: string;
+  prompt: string;
+  sessionUuid?: string;
+  model?: string;
+  permissionProfile: PermissionProfile;
+  subagentPolicy: SubagentPolicy;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface HeadlessExecPlan {
+  executable: string;
+  args: string[];
+  stdinPrompt?: string;
+  cwd: string;
+  readOnlyEnforced: boolean;
+  subagentPolicyEnforced: boolean;
+  parseOutput(stdout: string, stderr: string, exitCode: number): {
+    ok: boolean;
+    replyMarkdown: string;
+    sessionId?: string;
+    error?: string;
+  };
+}
+
+export interface HarnessAdapter {
+  readonly id: string;
+  readonly displayName: string;
+  readonly aliases: readonly string[];
+  readonly testedVersions: string;
+  readonly capabilities: HarnessCapabilities;
+
+  detectProcess(snapshot: BlockInspectionSnapshot): DetectedHarness | null;
+  resolveBinary(env?: NodeJS.ProcessEnv): ResolvedBinary | null;
+  resolveTranscript(
+    snapshot: BlockInspectionSnapshot,
+    detected: DetectedHarness,
+    opts?: { captureScreen?: () => string; env?: NodeJS.ProcessEnv },
+  ): TranscriptRef;
+  readTranscript(
+    ref: TranscriptRef,
+    opts?: {
+      sinceCursor?: Record<string, unknown> | null;
+      requestId?: string;
+      maxTurns?: number;
+    },
+  ): TranscriptReadResult;
+  classifyScreen(screenText: string, modes?: RexBlockModes): ScreenClassification;
+  buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan;
+  buildHeadlessExec?(opts: HeadlessExecOptions): HeadlessExecPlan;
+}
+
+/**
+ * Safe, zero-code declarative adapter manifest (`~/.config/rex-agents/adapters/*.json`)
+ * so users can register custom internal CLIs without executing arbitrary code.
+ */
+export interface DeclarativeAdapterManifest {
+  schemaVersion: 1;
+  id: string;
+  displayName: string;
+  aliases?: string[];
+  binaryNames: string[];
+  envOverrideVar?: string;
+  osc7501AppNames?: string[];
+  interactiveArgs?: string[];
+  readOnlyArgs?: string[];
+  headless?: {
+    args: string[];
+    promptMode: "last_arg" | "stdin";
+    outputFormat: "text" | "json_field";
+    jsonField?: string;
+  };
+  readyPromptRegex?: string;
+  dialogBlockedRegex?: string;
+  supportsSubagents?: boolean;
+}

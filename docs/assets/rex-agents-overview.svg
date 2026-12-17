@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 340" role="img" aria-labelledby="title desc">
+  <title id="title">rex-agents cross-harness architecture in Rex</title>
+  <desc id="desc">Any coding agent running in Rex discovers, peeks, messages, or fans out across peer harnesses through rex-agents with OSC 7501 barriers, wait-graph cycle checks, 3-way pane leases, and secret redaction.</desc>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --accent: #0f172a;
+      --accent-soft: #e2e8f0;
+      --blue: #2563eb;
+      --blue-bg: #eff6ff;
+      --teal: #0d9488;
+      --teal-bg: #f0fdfa;
+      --text: #0f172a;
+      --muted: #475569;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --card: #111827;
+        --border: #334155;
+        --accent: #f8fafc;
+        --accent-soft: #1e293b;
+        --blue: #60a5fa;
+        --blue-bg: #172554;
+        --teal: #2dd4bf;
+        --teal-bg: #134e4a;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+      }
+    }
+    .bg { fill: var(--bg); rx: 14; }
+    .card { fill: var(--card); stroke: var(--border); stroke-width: 1.5; rx: 10; }
+    .hub { fill: var(--blue-bg); stroke: var(--blue); stroke-width: 2; rx: 12; }
+    .pill { fill: var(--teal-bg); stroke: var(--teal); stroke-width: 1.25; rx: 6; }
+    .soft { fill: var(--accent-soft); rx: 6; }
+    .h1 { font: 700 15px ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--text); }
+    .h2 { font: 600 13px ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--text); }
+    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--text); }
+    .sub { font: 400 11.5px ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--muted); }
+    .arrow { stroke: var(--muted); stroke-width: 1.75; fill: none; marker-end: url(#head); }
+  </style>
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" x="0" y="0" width="980" height="340"/>
+
+  <!-- Left: Caller Pane -->
+  <rect class="card" x="24" y="34" width="248" height="272"/>
+  <text class="h1" x="42" y="62">Your Active Rex Pane</text>
+  <text class="sub" x="42" y="82">Any installed harness (or its subagent)</text>
+  <rect class="soft" x="42" y="98" width="212" height="34"/>
+  <text class="mono" x="54" y="120">claude · codex · agy · pi</text>
+  <rect class="pill" x="42" y="148" width="212" height="58"/>
+  <text class="h2" x="54" y="170">Out-of-the-box Skill</text>
+  <text class="sub" x="54" y="190">~/.agents/skills &amp; ~/.claude/skills</text>
+  <text class="sub" x="42" y="232">"Ask the Belka tab what schema</text>
+  <text class="sub" x="42" y="249">it picked, or fan out to 3 peers</text>
+  <text class="sub" x="42" y="266">and close their panes when done."</text>
+
+  <!-- Center: rex-agents Coordinator -->
+  <rect class="hub" x="336" y="26" width="308" height="288"/>
+  <text class="h1" x="358" y="56">@diversio/rex-agents CLI &amp; SDK</text>
+  <text class="mono" x="358" y="78">list · peek · ask · spawn · fanout · close</text>
+
+  <rect class="card" x="356" y="94" width="268" height="44"/>
+  <text class="h2" x="370" y="113">1. Exact Identity &amp; Transcript Map</text>
+  <text class="sub" x="370" y="129">OSC 7577 · open FDs · TUI UUIDv7 · registry</text>
+
+  <rect class="card" x="356" y="146" width="268" height="44"/>
+  <text class="h2" x="370" y="165">2. 4-Part Sendable &amp; Cycle Guard</text>
+  <text class="sub" x="370" y="181">Live PID · OSC 7501 tree · draft &amp; DAG check</text>
+
+  <rect class="card" x="356" y="198" width="268" height="44"/>
+  <text class="h2" x="370" y="217">3. Enforced Policy &amp; 3-Way Leases</text>
+  <text class="sub" x="370" y="233">--shell=none · --read-only · never closes human tabs</text>
+
+  <rect class="card" x="356" y="250" width="268" height="44"/>
+  <text class="h2" x="370" y="269">4. Untrusted Framing &amp; Redaction</text>
+  <text class="sub" x="370" y="285">Strips ANSI/OSC · redacts tokens · same-repo scope</text>
+
+  <!-- Right: Target Rex Panes / Tabs -->
+  <rect class="card" x="708" y="34" width="248" height="126"/>
+  <text class="h1" x="726" y="60">Existing Peer Tabs &amp; Splits</text>
+  <text class="sub" x="726" y="80">Same repo scope by default</text>
+  <rect class="soft" x="726" y="94" width="212" height="24"/>
+  <text class="mono" x="736" y="110">peek → zero-touch JSONL read</text>
+  <rect class="soft" x="726" y="124" width="212" height="24"/>
+  <text class="mono" x="736" y="140">ask  → idle wait + clean reply</text>
+
+  <rect class="card" x="708" y="180" width="248" height="126"/>
+  <text class="h1" x="726" y="206">Ephemeral Fan-Out Tab</text>
+  <text class="sub" x="726" y="226">Unfocused (--focus=false) or --headless</text>
+  <rect class="pill" x="726" y="240" width="98" height="24"/>
+  <text class="mono" x="738" y="256">claude</text>
+  <rect class="pill" x="840" y="240" width="98" height="24"/>
+  <text class="mono" x="854" y="256">codex</text>
+  <rect class="pill" x="726" y="270" width="98" height="24"/>
+  <text class="mono" x="744" y="286">agy</text>
+  <rect class="pill" x="840" y="270" width="98" height="24"/>
+  <text class="mono" x="868" y="286">pi</text>
+
+  <!-- Arrows -->
+  <path class="arrow" d="M 272 155 L 332 155"/>
+  <path class="arrow" d="M 332 185 L 272 185"/>
+  <path class="arrow" d="M 644 105 L 704 105"/>
+  <path class="arrow" d="M 704 125 L 644 125"/>
+  <path class="arrow" d="M 644 235 L 704 235"/>
+  <path class="arrow" d="M 704 255 L 644 255"/>
+</svg>

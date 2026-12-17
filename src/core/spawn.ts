@@ -1,0 +1,573 @@
+import { spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import type { AdapterRegistry } from "../adapters/registry.js";
+import { isShellProcessName } from "../adapters/helpers.js";
+import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
+import type { RexClient } from "../rex/client.js";
+import { evaluateProgramStatusTree } from "../rex/osc.js";
+import {
+  createPreSpawnLease,
+  getProcessStartSignature,
+  isProcessInstanceAlive,
+  listActiveLeases,
+  registerPaneSession,
+  updateLease,
+  type PaneLease,
+} from "../rex/state.js";
+import { isWithinRepoScope, resolveRepoScope, safeRealpath } from "../security/policy.js";
+import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
+import { askPeer, type AskOutcome } from "./ask.js";
+
+export interface SpawnOptions {
+  harness: string;
+  cwd?: string;
+  placement?:
+    | { kind: "window"; name?: string; sessionId?: string }
+    | { kind: "split"; anchorBlockId: string; direction: "right" | "left" | "above" | "below"; ratio?: number };
+  model?: string;
+  permissionProfile?: PermissionProfile;
+  subagentPolicy?: SubagentPolicy;
+  ephemeral?: boolean;
+  focus?: boolean;
+  bootTimeoutMs?: number;
+  allowCrossRepo?: boolean;
+  initialPrompt?: string;
+  waitReplyMs?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface SpawnResult {
+  lease: PaneLease;
+  blockId: string;
+  windowId?: string;
+  harness: string;
+  cwd: string;
+  readOnlyEnforced: boolean;
+  subagentPolicyEnforced: boolean;
+  initialAskOutcome?: AskOutcome;
+}
+
+/**
+ * Scrub caller-harness environment variables before launching a headless child process
+ * so `claude -p`, `agy -p`, `codex exec`, and `pi -p` never collide with the parent's
+ * TUI state, embedded language server, or Rex pane OSC records.
+ */
+export function buildScrubbedHeadlessEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  depthIncrement = 1,
+): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, val] of Object.entries(baseEnv)) {
+    if (val === undefined) continue;
+    if (
+      key === "CLAUDECODE" ||
+      key.startsWith("CLAUDE_CODE_") ||
+      key.startsWith("ANTIGRAVITY_") ||
+      key.startsWith("CODEX_SANDBOX") ||
+      key === "REX_BLOCK" ||
+      key === "OSC7577_TOKEN"
+    ) {
+      continue;
+    }
+    clean[key] = val;
+  }
+  const curDepth = Number(baseEnv.REX_AGENTS_DEPTH ?? 0) || 0;
+  clean.REX_AGENTS_DEPTH = String(curDepth + depthIncrement);
+  clean.REX_AGENTS_MAX_DEPTH = baseEnv.REX_AGENTS_MAX_DEPTH || "1";
+  const prevChain = (baseEnv.REX_AGENTS_CHAIN || "").trim();
+  const callerBlock = (baseEnv.REX_BLOCK || "").trim();
+  clean.REX_AGENTS_CHAIN = [prevChain, callerBlock].filter(Boolean).join(",");
+  clean.PI_PROGRAM_STATUS = "0";
+  return clean;
+}
+
+export async function spawnPeerInRex(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opts: SpawnOptions,
+): Promise<SpawnResult> {
+  const env = opts.env ?? process.env;
+  const adapter = registry.get(opts.harness);
+  if (!adapter) {
+    throw new Error(
+      `Unknown harness "${opts.harness}". Available adapters: ${registry
+        .list()
+        .map((a) => a.id)
+        .join(", ")}`,
+    );
+  }
+
+  const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
+    throw new Error(`Spawn working directory does not exist: ${targetCwd}`);
+  }
+
+  const callerRepo = resolveRepoScope(process.cwd());
+  const targetRepo = resolveRepoScope(targetCwd);
+  if (
+    !isWithinRepoScope(callerRepo, targetRepo, {
+      allowCrossRepo: opts.allowCrossRepo ?? false,
+      allowSiblingWorktrees: true,
+    })
+  ) {
+    throw new Error(
+      `Refusing to spawn ${adapter.id} in outside-repository directory "${targetCwd}" without --allow-cross-repo.`,
+    );
+  }
+
+  const who = rex.whoami();
+  const callerBlockId = env.REX_BLOCK?.trim() || who.block_id || null;
+  const sessionId =
+    (opts.placement?.kind === "window" ? opts.placement.sessionId : undefined) ||
+    who.session_id ||
+    rex.listSessions()[0]?.session_id;
+  if (!sessionId) {
+    throw new Error("No active Rex session found to spawn peer pane into.");
+  }
+
+  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "default";
+  const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
+  const plan = adapter.buildInteractiveLaunch({
+    cwd: targetCwd,
+    model: opts.model,
+    permissionProfile,
+    subagentPolicy,
+    env,
+  });
+
+  const placement = opts.placement ?? {
+    kind: "window",
+    name: `Peer: ${adapter.displayName}`,
+    sessionId,
+  };
+  const ownsWindow = placement.kind === "window";
+
+  // 1. Journal lease BEFORE calling Rex so crashes never orphan untracked blocks.
+  let lease = await createPreSpawnLease(
+    {
+      hostId: who.host_id,
+      serverInstanceId: who.instance_id,
+      sessionId,
+      harness: adapter.id,
+      cwd: targetCwd,
+      sessionUuid: plan.sessionUuid,
+      ownerBlockId: callerBlockId,
+      ephemeral: opts.ephemeral ?? false,
+      ownsWindow,
+    },
+    env,
+  );
+
+  // 2. Open pane with direct `--shell=none` argv (zero shell aliases, zero prompt secrets on argv).
+  const created =
+    placement.kind === "split"
+      ? rex.openSplit({
+          anchorBlockId: placement.anchorBlockId,
+          direction: placement.direction,
+          ratio: placement.ratio,
+          cwd: targetCwd,
+          label: lease.labelTag,
+          focus: opts.focus ?? false,
+          keepOpen: true,
+          command: plan.command,
+        })
+      : rex.openWindow({
+          sessionId,
+          name: placement.name || `Peer: ${adapter.displayName}`,
+          cwd: targetCwd,
+          label: lease.labelTag,
+          focus: opts.focus ?? false,
+          keepOpen: true,
+          command: plan.command,
+        });
+
+  const blockId = created.block_ids[0];
+  if (!blockId) {
+    await updateLease(lease.leaseId, { status: "released" }, env);
+    throw new Error(`Rex did not return a block_id when spawning ${adapter.id}`);
+  }
+
+  lease =
+    (await updateLease(
+      lease.leaseId,
+      {
+        blockId,
+        windowId: created.window_id,
+      },
+      env,
+    )) ?? lease;
+
+  // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
+  const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
+  let spawnedPid: number | undefined;
+
+  while (Date.now() < bootDeadline) {
+    await new Promise((r) => setTimeout(r, 450));
+    const proc = rex.getBlockProcess(blockId);
+    if (proc.last_exit !== null && proc.last_exit !== undefined) {
+      const screen = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 4000 }));
+      await updateLease(lease.leaseId, { status: "needs_human" }, env);
+      throw new Error(
+        `Spawned ${adapter.displayName} pane (${blockId}) exited immediately with status ${proc.last_exit}:\n${screen}`,
+      );
+    }
+
+    const statusRecords = rex.getBlockProgramStatus(blockId);
+    const resumeRecords = rex.getBlockResumeRecords(blockId);
+    const detected = adapter.detectProcess({
+      blockId,
+      title: "",
+      process: proc,
+      statusRecords,
+      resumeRecords,
+    });
+
+    if (detected) {
+      spawnedPid = detected.harnessPid;
+      const st = evaluateProgramStatusTree(statusRecords, detected.harnessPid);
+      if (st.isBlocked) {
+        await updateLease(
+          lease.leaseId,
+          {
+            status: "needs_human",
+            spawnedPid,
+            spawnedStartSig: getProcessStartSignature(spawnedPid),
+          },
+          env,
+        );
+        throw new Error(
+          `Spawned ${adapter.displayName} pane (${blockId}) stopped on a startup prompt (${st.blockedKind}: ${st.blockedMessage}). Leaving pane open for user inspection.`,
+        );
+      }
+
+      const screen = rex.captureBlock(blockId, { trim: true, maxChars: 4000 });
+      const classified = adapter.classifyScreen(screen);
+      if (classified.state === "dialog_blocked") {
+        await updateLease(
+          lease.leaseId,
+          {
+            status: "needs_human",
+            spawnedPid,
+            spawnedStartSig: getProcessStartSignature(spawnedPid),
+          },
+          env,
+        );
+        throw new Error(
+          `Spawned ${adapter.displayName} pane (${blockId}) requires human confirmation (${classified.reason ?? "dialog"}). Leaving pane open.`,
+        );
+      }
+
+      const readyByOsc = adapter.capabilities.osc7501Support !== "none" && st.isResting;
+      const readyByScreen =
+        adapter.capabilities.osc7501Support === "none" && classified.state === "ready";
+      if (readyByOsc || readyByScreen) {
+        break;
+      }
+    } else if (proc.foreground && isShellProcessName(proc.foreground.name)) {
+      const screen = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 4000 }));
+      await updateLease(lease.leaseId, { status: "needs_human" }, env);
+      throw new Error(
+        `Spawned ${adapter.displayName} pane (${blockId}) dropped back to shell before starting:\n${screen}`,
+      );
+    }
+  }
+
+  if (!spawnedPid) {
+    await updateLease(lease.leaseId, { status: "needs_human" }, env);
+    throw new Error(
+      `Timed out waiting for ${adapter.displayName} (${blockId}) to reach ready state. Leaving pane open for inspection.`,
+    );
+  }
+
+  lease =
+    (await updateLease(
+      lease.leaseId,
+      {
+        status: "active",
+        spawnedPid,
+        spawnedStartSig: getProcessStartSignature(spawnedPid),
+      },
+      env,
+    )) ?? lease;
+
+  if (plan.sessionUuid) {
+    registerPaneSession(
+      {
+        hostId: who.host_id,
+        blockId,
+        pid: spawnedPid,
+        harness: adapter.id,
+        sessionId: plan.sessionUuid,
+        cwd: targetCwd,
+      },
+      env,
+    );
+  }
+
+  let initialAskOutcome: AskOutcome | undefined;
+  if (opts.initialPrompt) {
+    initialAskOutcome = await askPeer(rex, registry, {
+      target: blockId,
+      prompt: opts.initialPrompt,
+      readOnly: permissionProfile === "read-only",
+      subagents: subagentPolicy,
+      allowCrossRepo: opts.allowCrossRepo,
+      waitReplyMs: opts.waitReplyMs,
+      env,
+    });
+  }
+
+  return {
+    lease,
+    blockId,
+    windowId: created.window_id,
+    harness: adapter.id,
+    cwd: targetCwd,
+    readOnlyEnforced: plan.readOnlyEnforced,
+    subagentPolicyEnforced: plan.subagentPolicyEnforced,
+    initialAskOutcome,
+  };
+}
+
+export interface HeadlessRunResult {
+  harness: string;
+  ok: boolean;
+  durationMs: number;
+  readOnlyEnforced: boolean;
+  subagentPolicyEnforced: boolean;
+  sessionId?: string;
+  replyMarkdown: string;
+  framedReply: string;
+  error?: string;
+}
+
+/**
+ * Run a one-shot headless peer consultation in an isolated detached POSIX process group,
+ * reaping `-pgid` cleanly on timeout or cancellation.
+ */
+export async function runHeadlessPeer(
+  registry: AdapterRegistry,
+  opts: {
+    harness: string;
+    cwd: string;
+    prompt: string;
+    model?: string;
+    permissionProfile?: PermissionProfile;
+    subagentPolicy?: SubagentPolicy;
+    timeoutMs?: number;
+    redact?: boolean;
+    env?: NodeJS.ProcessEnv;
+  },
+): Promise<HeadlessRunResult> {
+  const env = opts.env ?? process.env;
+  const curDepth = Number(env.REX_AGENTS_DEPTH ?? 0) || 0;
+  const maxDepth = Number(env.REX_AGENTS_MAX_DEPTH ?? 1) || 1;
+  if (curDepth >= maxDepth) {
+    throw new Error(`Refusing nested headless peer run at REX_AGENTS_DEPTH=${curDepth} (max=${maxDepth})`);
+  }
+
+  const adapter = registry.get(opts.harness);
+  if (!adapter || !adapter.buildHeadlessExec) {
+    throw new Error(`Harness "${opts.harness}" does not support --headless execution`);
+  }
+
+  const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  const plan = adapter.buildHeadlessExec({
+    cwd: targetCwd,
+    prompt: opts.prompt,
+    model: opts.model,
+    permissionProfile: opts.permissionProfile ?? "read-only",
+    subagentPolicy: opts.subagentPolicy ?? "allow",
+    env,
+  });
+
+  const childEnv = buildScrubbedHeadlessEnv(env, 1);
+  const timeoutMs = opts.timeoutMs ?? 240_000;
+  const t0 = Date.now();
+
+  return new Promise<HeadlessRunResult>((resolvePromise) => {
+    const child = spawn(plan.executable, plan.args, {
+      cwd: plan.cwd,
+      env: childEnv,
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const MAX_BYTES = 4 * 1024 * 1024;
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    const killGroup = (sig: NodeJS.Signals) => {
+      if (!child.pid) return;
+      try {
+        process.kill(-child.pid, sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          // Already exited.
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup("SIGTERM");
+      setTimeout(() => killGroup("SIGKILL"), 2000).unref();
+    }, timeoutMs);
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (stdout.length < MAX_BYTES) stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < MAX_BYTES) stderr += chunk;
+    });
+
+    if (plan.stdinPrompt !== undefined) {
+      child.stdin.write(plan.stdinPrompt, "utf8");
+    }
+    child.stdin.end();
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolvePromise({
+        harness: adapter.id,
+        ok: false,
+        durationMs: Date.now() - t0,
+        readOnlyEnforced: plan.readOnlyEnforced,
+        subagentPolicyEnforced: plan.subagentPolicyEnforced,
+        replyMarkdown: "",
+        framedReply: "",
+        error: err.message,
+      });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      const durationMs = Date.now() - t0;
+      if (timedOut) {
+        resolvePromise({
+          harness: adapter.id,
+          ok: false,
+          durationMs,
+          readOnlyEnforced: plan.readOnlyEnforced,
+          subagentPolicyEnforced: plan.subagentPolicyEnforced,
+          replyMarkdown: "",
+          framedReply: "",
+          error: `Timed out after ${Math.round(timeoutMs / 1000)}s`,
+        });
+        return;
+      }
+
+      const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
+      const doRedact = opts.redact !== false;
+      const clean = stripTerminalControls(parsed.replyMarkdown || "");
+      const safeBody = doRedact ? redactSecrets(clean) : clean;
+
+      resolvePromise({
+        harness: adapter.id,
+        ok: parsed.ok,
+        durationMs,
+        readOnlyEnforced: plan.readOnlyEnforced,
+        subagentPolicyEnforced: plan.subagentPolicyEnforced,
+        sessionId: parsed.sessionId,
+        replyMarkdown: safeBody,
+        framedReply: frameUntrustedPeerOutput({
+          harness: adapter.id,
+          blockId: "headless",
+          cwd: targetCwd,
+          fidelity: "structured_transcript",
+          content: safeBody,
+          redact: doRedact,
+        }),
+        error: parsed.error,
+      });
+    });
+  });
+}
+
+/**
+ * Safely close leased panes with 3-way verification:
+ * 1. Active lease exists for `(serverInstanceId, blockId)`.
+ * 2. Spawned PID + start signature still match (a human hasn't exited & reused the shell).
+ * 3. Never closes a window unless every remaining block in that window holds an active lease.
+ */
+export async function closeLeasedPanes(
+  rex: RexClient,
+  opts: {
+    blockIds?: readonly string[];
+    onlyMine?: boolean;
+    includeNeedsHuman?: boolean;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<{ closedBlocks: string[]; skipped: Array<{ blockId: string; reason: string }> }> {
+  const env = opts.env ?? process.env;
+  const who = rex.whoami();
+  const callerBlockId = env.REX_BLOCK?.trim() || who.block_id || null;
+
+  const active = listActiveLeases(
+    {
+      serverInstanceId: who.instance_id,
+      ownerBlockId: opts.onlyMine && callerBlockId ? callerBlockId : undefined,
+    },
+    env,
+  );
+
+  const targets = opts.blockIds?.length
+    ? opts.blockIds.map((bid) => ({
+        blockId: bid,
+        lease: active.find((l) => l.blockId === bid) ?? null,
+      }))
+    : active
+        .filter((l) => Boolean(l.blockId))
+        .map((l) => ({ blockId: l.blockId!, lease: l }));
+
+  const closedBlocks: string[] = [];
+  const skipped: Array<{ blockId: string; reason: string }> = [];
+
+  for (const item of targets) {
+    const { blockId, lease } = item;
+    if (!lease) {
+      skipped.push({
+        blockId,
+        reason: "Refusing to close unleased pane (not spawned by rex-agents in this server instance)",
+      });
+      continue;
+    }
+    if (lease.status === "needs_human" && !opts.includeNeedsHuman) {
+      skipped.push({
+        blockId,
+        reason: "Pane is marked needs_human for inspection; close manually in Rex or pass --include-needs-human",
+      });
+      continue;
+    }
+
+    try {
+      const proc = rex.getBlockProcess(blockId);
+      if (
+        lease.spawnedPid &&
+        proc.foreground?.pid &&
+        proc.foreground.pid !== lease.spawnedPid &&
+        !isProcessInstanceAlive(lease.spawnedPid, lease.spawnedStartSig)
+      ) {
+        skipped.push({
+          blockId,
+          reason: `Original spawned process (PID ${lease.spawnedPid}) was replaced by PID ${proc.foreground.pid}; preserving pane`,
+        });
+        continue;
+      }
+      rex.closeBlock(blockId);
+      closedBlocks.push(blockId);
+      await updateLease(lease.leaseId, { status: "released" }, env);
+    } catch (err: unknown) {
+      // Block may already have been closed by the user.
+      await updateLease(lease.leaseId, { status: "released" }, env);
+      skipped.push({ blockId, reason: `Already closed or unreachable: ${(err as Error).message}` });
+    }
+  }
+
+  return { closedBlocks, skipped };
+}

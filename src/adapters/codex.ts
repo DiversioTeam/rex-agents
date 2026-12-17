@@ -1,0 +1,459 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { evaluateProgramStatusTree } from "../rex/osc.js";
+import {
+  isSshForeground,
+  listOpenFilesForProcessTree,
+  matchProcessInHierarchy,
+  resolveHarnessBinary,
+} from "./helpers.js";
+import type {
+  BlockInspectionSnapshot,
+  DetectedHarness,
+  HarnessAdapter,
+  HeadlessExecOptions,
+  HeadlessExecPlan,
+  InteractiveLaunchOptions,
+  InteractiveLaunchPlan,
+  NormalizedTurn,
+  ScreenClassification,
+  TranscriptReadResult,
+  TranscriptRef,
+} from "./types.js";
+
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const CONTEXT_WRAPPER_RE =
+  /^\s*<(environment_context|user_instructions|permissions_instructions|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|app-context|app_context|subagent_notification)\b[^>]*>[\s\S]*<\/\1>\s*$/;
+
+function getCodexSessionsDir(env: NodeJS.ProcessEnv = process.env): string {
+  const base = env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  return join(base, "sessions");
+}
+
+function isRootRolloutFile(filePath: string): { isRoot: boolean; threadId?: string; cwd?: string } {
+  try {
+    const firstNewline = readFileSync(filePath, "utf8").split(/\r?\n/, 1)[0] ?? "";
+    if (!firstNewline) return { isRoot: true };
+    const rec = JSON.parse(firstNewline) as {
+      type?: string;
+      payload?: {
+        id?: string;
+        cwd?: string;
+        parent_thread_id?: string | null;
+        source?: { subagent?: { thread_spawn?: { parent_thread_id?: string } } };
+      };
+    };
+    if (rec.type === "session_meta" && rec.payload) {
+      const parentId =
+        rec.payload.parent_thread_id ?? rec.payload.source?.subagent?.thread_spawn?.parent_thread_id;
+      return {
+        isRoot: !parentId,
+        threadId: rec.payload.id,
+        cwd: rec.payload.cwd,
+      };
+    }
+  } catch {
+    // Ignore parse errors on partial write.
+  }
+  return { isRoot: true };
+}
+
+function findRolloutByThreadId(threadId: string, env?: NodeJS.ProcessEnv): string | undefined {
+  const root = getCodexSessionsDir(env);
+  if (!existsSync(root)) return undefined;
+  const years = readdirSync(root).sort().reverse();
+  for (const y of years) {
+    const yDir = join(root, y);
+    if (!statSync(yDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+    for (const m of readdirSync(yDir).sort().reverse()) {
+      const mDir = join(yDir, m);
+      if (!statSync(mDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+      for (const d of readdirSync(mDir).sort().reverse()) {
+        const dDir = join(mDir, d);
+        if (!statSync(dDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+        for (const fn of readdirSync(dDir)) {
+          if (fn.endsWith(`${threadId}.jsonl`) && fn.startsWith("rollout-")) {
+            const candidate = join(dDir, fn);
+            if (isRootRolloutFile(candidate).isRoot) return candidate;
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractResumeUuidFromCommand(cmd?: readonly string[]): string | undefined {
+  if (!cmd) return undefined;
+  for (let i = 0; i < cmd.length; i++) {
+    const arg = cmd[i] ?? "";
+    if (arg === "resume" && i + 1 < cmd.length && UUID_RE.test(cmd[i + 1] ?? "")) {
+      return cmd[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function extractCodexMessageText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== "object") continue;
+    const blk = item as { type?: string; text?: string };
+    if ((blk.type === "input_text" || blk.type === "output_text" || blk.type === "text") && blk.text) {
+      const t = blk.text.trim();
+      if (t && !CONTEXT_WRAPPER_RE.test(t)) {
+        parts.push(t);
+      }
+    }
+  }
+  return parts.join("\n\n").trim();
+}
+
+export const codexAdapter: HarnessAdapter = {
+  id: "codex",
+  displayName: "Codex",
+  aliases: ["openai-codex"],
+  testedVersions: "0.177+",
+  capabilities: {
+    interactiveTui: true,
+    headlessExec: true,
+    structuredTranscript: "jsonl",
+    osc7501Support: "native",
+    sameCwdDisambiguation: "exact",
+    enforcesReadOnlyFlags: true,
+    enforcesSubagentFlags: false,
+    subagents: {
+      supported: true,
+      callerDelegationHint:
+        "Delegate slow `rex-agents ask` or `rex-agents fanout` consultations to a Codex subagent when parallel delegation is permitted, or use `--wait` / `rex-agents wait <request_id>`.",
+      calleeEncourageHint:
+        "If helpful, spawn read-only subagents to verify multiple angles in parallel and synthesize their findings before finishing your turn.",
+      calleeForbidHint:
+        "Do NOT spawn subagents; answer directly in this thread.",
+    },
+  },
+
+  detectProcess(snapshot: BlockInspectionSnapshot): DetectedHarness | null {
+    if (isSshForeground(snapshot.process)) {
+      const st = evaluateProgramStatusTree(snapshot.statusRecords);
+      if (st.effectiveApp === "codex") {
+        return {
+          adapterId: "codex",
+          harnessPid: snapshot.process.foreground?.pid ?? 0,
+          isForegroundItself: true,
+          isRemoteSsh: true,
+        };
+      }
+      return null;
+    }
+
+    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
+      tokens.some((t) => t === "codex" || t.endsWith("/codex")),
+    );
+    if (!hit) return null;
+
+    const resumeRec = snapshot.resumeRecords.find(
+      (r) => (!r.owner?.pid || r.owner.pid === hit.pid) && (r.program === "codex" || r.rule?.startsWith("codex")),
+    );
+    const sessionUuid =
+      snapshot.registration?.harness === "codex"
+        ? snapshot.registration.sessionId
+        : extractResumeUuidFromCommand(resumeRec?.command);
+
+    return {
+      adapterId: "codex",
+      harnessPid: hit.pid,
+      isForegroundItself: hit.isForegroundItself,
+      foregroundChildName: hit.foregroundChildName,
+      sessionUuid,
+    };
+  },
+
+  resolveBinary(env?: NodeJS.ProcessEnv) {
+    return resolveHarnessBinary({
+      binaryNames: ["codex"],
+      envOverrideVar: "CODEX_CLI_PATH",
+      env,
+    });
+  },
+
+  resolveTranscript(snapshot, detected, opts): TranscriptRef {
+    if (detected.isRemoteSsh) {
+      return {
+        adapterId: "codex",
+        status: "unavailable",
+        confidence: "none",
+        evidence: "remote_ssh_pane",
+      };
+    }
+
+    // 1. Explicit registration from hook / coordinator.
+    if (snapshot.registration?.harness === "codex" && snapshot.registration.transcriptPath) {
+      return {
+        adapterId: "codex",
+        status: existsSync(snapshot.registration.transcriptPath) ? "ready" : "pending_first_turn",
+        confidence: "exact",
+        evidence: "session_registry",
+        sessionId: snapshot.registration.sessionId,
+        path: snapshot.registration.transcriptPath,
+      };
+    }
+
+    // 2. Explicit resume UUID on argv.
+    if (detected.sessionUuid) {
+      const found = findRolloutByThreadId(detected.sessionUuid, opts?.env);
+      if (found) {
+        return {
+          adapterId: "codex",
+          status: "ready",
+          confidence: "exact",
+          evidence: "resume_argv_uuid",
+          sessionId: detected.sessionUuid,
+          path: found,
+        };
+      }
+    }
+
+    // 3. Open file descriptor on rollout-*.jsonl (excluding subagent child rollouts!).
+    const openFiles = listOpenFilesForProcessTree(detected.harnessPid).filter(
+      (f) => f.includes("/sessions/") && /rollout-.*\.jsonl$/.test(f),
+    );
+    const rootOpen = openFiles.filter((f) => isRootRolloutFile(f).isRoot);
+    if (rootOpen.length === 1 && rootOpen[0]) {
+      const meta = isRootRolloutFile(rootOpen[0]);
+      return {
+        adapterId: "codex",
+        status: "ready",
+        confidence: "exact",
+        evidence: "open_fd_rollout",
+        sessionId: meta.threadId,
+        path: rootOpen[0],
+      };
+    }
+
+    // 4. Verified Codex TUI footer UUIDv7 (Codex prints its exact thread UUID in the TUI status footer).
+    if (opts?.captureScreen) {
+      try {
+        const footer = opts.captureScreen().split(/\r?\n/).slice(-12).join("\n");
+        const m = footer.match(/\b(01[0-9a-f]{6}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12})\b/i);
+        if (m?.[1]) {
+          const threadId = m[1];
+          const found = findRolloutByThreadId(threadId, opts.env);
+          return {
+            adapterId: "codex",
+            status: found ? "ready" : "pending_first_turn",
+            confidence: "exact",
+            evidence: "tui_footer_thread_uuid",
+            sessionId: threadId,
+            path: found,
+          };
+        }
+      } catch {
+        // Ignore capture failure during passive discovery.
+      }
+    }
+
+    return {
+      adapterId: "codex",
+      status: "pending_first_turn",
+      confidence: "none",
+      evidence: "unmapped_fresh_or_closed_fd",
+    };
+  },
+
+  readTranscript(ref, opts): TranscriptReadResult {
+    let resolvedPath = ref.path;
+    if (!resolvedPath && ref.sessionId) {
+      resolvedPath = findRolloutByThreadId(ref.sessionId);
+    }
+    if (!resolvedPath || !existsSync(resolvedPath)) {
+      return {
+        cursor: { lineCount: 0, byteSize: 0 },
+        turns: [],
+        isIdle: true,
+        hasPendingSubagents: false,
+        matchedRequestTurnSeen: false,
+      };
+    }
+
+    const raw = readFileSync(resolvedPath, "utf8");
+    const st = statSync(resolvedPath);
+    const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
+    const prevLineCount = Number(opts?.sinceCursor?.lineCount ?? 0);
+
+    const turns: NormalizedTurn[] = [];
+    let turnIdx = 0;
+    let isIdle = true;
+    let matchedRequestTurnSeen = false;
+    let collectingForRequest = false;
+    let latestAssistantAfterRequest: string | undefined;
+    let taskCompletedAfterRequest = false;
+
+    lines.forEach((line, idx) => {
+      let rec: Record<string, unknown>;
+      try {
+        rec = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      const rtype = rec.type;
+      const payload = (rec.payload && typeof rec.payload === "object" ? rec.payload : {}) as Record<
+        string,
+        unknown
+      >;
+
+      if (rtype === "response_item" && payload.type === "message") {
+        const role = payload.role;
+        const text = extractCodexMessageText(payload.content);
+        if (!text) return;
+
+        if (role === "user") {
+          isIdle = false;
+          turns.push({
+            index: turnIdx++,
+            role: "user",
+            text,
+            timestamp: typeof rec.timestamp === "string" ? rec.timestamp : undefined,
+          });
+          if (opts?.requestId && idx >= prevLineCount && text.includes(opts.requestId)) {
+            matchedRequestTurnSeen = true;
+            collectingForRequest = true;
+            latestAssistantAfterRequest = undefined;
+            taskCompletedAfterRequest = false;
+          } else if (collectingForRequest) {
+            collectingForRequest = false;
+          }
+        } else if (role === "assistant") {
+          const isFinal = payload.phase === "final_answer" || payload.phase === undefined;
+          turns.push({
+            index: turnIdx++,
+            role: "assistant",
+            text,
+            timestamp: typeof rec.timestamp === "string" ? rec.timestamp : undefined,
+            isFinalAnswer: isFinal,
+          });
+          if (collectingForRequest && isFinal) {
+            latestAssistantAfterRequest = text;
+          }
+        }
+      } else if (rtype === "event_msg" && payload.type === "task_complete") {
+        isIdle = true;
+        if (collectingForRequest) {
+          taskCompletedAfterRequest = true;
+        }
+      } else if (rtype === "event_msg" && payload.type === "task_started") {
+        isIdle = false;
+      }
+    });
+
+    const maxTurns = opts?.maxTurns ?? 20;
+    return {
+      cursor: { lineCount: lines.length, byteSize: st.size, path: resolvedPath },
+      turns: turns.length > maxTurns ? turns.slice(-maxTurns) : turns,
+      isIdle,
+      hasPendingSubagents: false,
+      matchedRequestTurnSeen,
+      matchedReplyMarkdown:
+        matchedRequestTurnSeen && taskCompletedAfterRequest && latestAssistantAfterRequest
+          ? latestAssistantAfterRequest
+          : undefined,
+    };
+  },
+
+  classifyScreen(screenText: string): ScreenClassification {
+    const tail = screenText.split(/\r?\n/).slice(-20).join("\n");
+    if (/Fetching downloads for: codex|Downloading\s+\d/i.test(tail)) {
+      return { state: "working", hasUnsentDraft: false, reason: "self_updating" };
+    }
+    if (/Allow command|Approve|Do you trust|Press enter to confirm/i.test(tail)) {
+      return { state: "dialog_blocked", hasUnsentDraft: false, reason: "approval_dialog" };
+    }
+    if (/• Working\s*\(|esc to interrupt/i.test(tail)) {
+      return { state: "working", hasUnsentDraft: false };
+    }
+    const promptLine = tail.split(/\r?\n/).find((ln) => /^\s*›(?:\s|$)/.test(ln));
+    if (promptLine !== undefined) {
+      const after = promptLine.replace(/^\s*›\s*/, "").trim();
+      const isPlaceholder = /^Ask Codex to do anything/i.test(after);
+      return {
+        state: "ready",
+        hasUnsentDraft: after.length > 0 && !isPlaceholder,
+      };
+    }
+    return { state: "unknown", hasUnsentDraft: false };
+  },
+
+  buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
+    const bin = this.resolveBinary(opts.env);
+    if (!bin) throw new Error("Codex (`codex`) binary not found");
+    const args: string[] = [...bin.prefixArgs, "-C", opts.cwd];
+    if (opts.model) args.push("-m", opts.model);
+    let readOnlyEnforced = false;
+    if (opts.permissionProfile === "read-only") {
+      args.push("-s", "read-only");
+      readOnlyEnforced = true;
+    }
+    return {
+      command: [bin.executable, ...args],
+      readOnlyEnforced,
+      subagentPolicyEnforced: false,
+    };
+  },
+
+  buildHeadlessExec(opts: HeadlessExecOptions): HeadlessExecPlan {
+    const bin = this.resolveBinary(opts.env);
+    if (!bin) throw new Error("Codex (`codex`) binary not found");
+    const args: string[] = [...bin.prefixArgs, "exec", "--json", "-C", opts.cwd];
+    if (opts.model) args.push("-m", opts.model);
+    let readOnlyEnforced = false;
+    if (opts.permissionProfile === "read-only") {
+      args.push("--sandbox", "read-only");
+      readOnlyEnforced = true;
+    }
+    args.push("-");
+
+    return {
+      executable: bin.executable,
+      args,
+      stdinPrompt: opts.prompt,
+      cwd: opts.cwd,
+      readOnlyEnforced,
+      subagentPolicyEnforced: false,
+      parseOutput(stdout, stderr, exitCode) {
+        let lastAgentMessage = "";
+        let threadId: string | undefined;
+        let errorMsg: string | undefined;
+        for (const line of stdout.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          try {
+            const ev = JSON.parse(line) as {
+              type?: string;
+              thread_id?: string;
+              message?: string;
+              item?: { type?: string; text?: string };
+            };
+            if (ev.thread_id) threadId = ev.thread_id;
+            if (ev.type === "item.completed" && ev.item?.type === "agent_message" && ev.item.text) {
+              lastAgentMessage = ev.item.text;
+            } else if (ev.type === "error" && ev.message) {
+              errorMsg = ev.message;
+            }
+          } catch {
+            // Non-JSON line.
+          }
+        }
+        const reply = lastAgentMessage || stdout.trim();
+        return {
+          ok: exitCode === 0 && !errorMsg && reply.length > 0,
+          replyMarkdown: reply,
+          sessionId: threadId,
+          error: errorMsg ?? (exitCode !== 0 ? stderr.trim() || `codex exec exited with ${exitCode}` : undefined),
+        };
+      },
+    };
+  },
+};

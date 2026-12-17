@@ -1,0 +1,237 @@
+import { execFileSync } from "node:child_process";
+import { accessSync, constants, existsSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { homedir, platform } from "node:os";
+import { basename, delimiter, dirname, join } from "node:path";
+import type { RexBlockProcess, RexProcessEntry } from "../rex/client.js";
+import type { ResolvedBinary } from "./types.js";
+
+const SHELL_NAMES = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "login", "-zsh", "-bash", "-fish"]);
+const MULTIPLEXER_NAMES = new Set(["tmux", "zellij", "screen"]);
+
+export function isShellProcessName(name?: string | null): boolean {
+  if (!name) return false;
+  return SHELL_NAMES.has(basename(name).toLowerCase());
+}
+
+export function hasNestedMultiplexer(proc: RexBlockProcess): boolean {
+  const entries = [proc.foreground, ...(proc.ancestors ?? [])].filter(Boolean) as RexProcessEntry[];
+  return entries.some((e) => MULTIPLEXER_NAMES.has(basename(e.name || "").toLowerCase()));
+}
+
+export function isSshForeground(proc: RexBlockProcess): boolean {
+  const fgName = basename(proc.foreground?.name || "").toLowerCase();
+  return fgName === "ssh" || fgName === "mosh-client";
+}
+
+/**
+ * Extract candidate binary tokens for a Rex process entry in priority order:
+ * `[script, invoked_path, path, argv0, name]`.
+ */
+export function extractProcessTokens(entry?: RexProcessEntry | null): string[] {
+  if (!entry) return [];
+  const raw = [entry.script, entry.invoked_path, entry.path, entry.argv0, entry.name].filter(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
+  const out: string[] = [];
+  for (const item of raw) {
+    out.push(item);
+    out.push(basename(item).replace(/^-/, "").toLowerCase());
+  }
+  return out;
+}
+
+/**
+ * Find the harness process in either `foreground` (idle or running built-in tools)
+ * or `ancestors` (when the harness spawned a short-lived foreground subprocess like git/python).
+ */
+export function matchProcessInHierarchy(
+  proc: RexBlockProcess,
+  matcher: (tokens: string[], entry: RexProcessEntry) => boolean,
+): { pid: number; isForegroundItself: boolean; foregroundChildName?: string } | null {
+  if (hasNestedMultiplexer(proc)) return null;
+  if (proc.foreground && matcher(extractProcessTokens(proc.foreground), proc.foreground)) {
+    return { pid: proc.foreground.pid, isForegroundItself: true };
+  }
+  for (const anc of proc.ancestors ?? []) {
+    if (matcher(extractProcessTokens(anc), anc)) {
+      return {
+        pid: anc.pid,
+        isForegroundItself: false,
+        foregroundChildName: proc.foreground?.name ? basename(proc.foreground.name) : undefined,
+      };
+    }
+  }
+  return null;
+}
+
+export function isExecutableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function compareSemverDesc(a: string, b: string): number {
+  const parse = (s: string): number[] => {
+    const m = s.match(/(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 0, 0];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    if ((pb[i] ?? 0) !== (pa[i] ?? 0)) return (pb[i] ?? 0) - (pa[i] ?? 0);
+  }
+  return b.localeCompare(a);
+}
+
+function wrapJsEntryIfNeeded(candidatePath: string): { executable: string; prefixArgs: string[] } {
+  try {
+    const resolved = realpathSync(candidatePath);
+    if (resolved.endsWith(".js") || resolved.endsWith(".mjs") || resolved.endsWith(".cjs")) {
+      return { executable: process.execPath, prefixArgs: [resolved] };
+    }
+  } catch {
+    // Keep candidatePath as-is if realpath fails.
+  }
+  return { executable: candidatePath, prefixArgs: [] };
+}
+
+/**
+ * Resolve a harness CLI executable to an absolute path without invoking an interactive shell
+ * (completely immune to shell aliases like `alias pi='pnpm install'`).
+ */
+export function resolveHarnessBinary(opts: {
+  binaryNames: readonly string[];
+  envOverrideVar?: string;
+  extraCandidates?: readonly string[];
+  env?: NodeJS.ProcessEnv;
+}): ResolvedBinary | null {
+  const env = opts.env ?? process.env;
+  if (opts.envOverrideVar) {
+    const explicit = env[opts.envOverrideVar]?.trim();
+    if (explicit && existsSync(explicit)) {
+      return { ...wrapJsEntryIfNeeded(explicit), source: "env_override" };
+    }
+  }
+
+  // Check sibling of current Node binary first (mirrors @diversio/pi-cmux).
+  const nodeSiblingDir = dirname(process.execPath);
+  for (const name of opts.binaryNames) {
+    const sibling = join(nodeSiblingDir, name);
+    if (existsSync(sibling) && isExecutableFile(sibling)) {
+      return { ...wrapJsEntryIfNeeded(sibling), source: "sibling_node" };
+    }
+  }
+
+  // Check current PATH directories directly (ignores shell aliases and cwd-relative entries).
+  for (const dir of (env.PATH || "").split(delimiter).filter((d) => d.startsWith("/"))) {
+    for (const name of opts.binaryNames) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate) && isExecutableFile(candidate)) {
+        return { ...wrapJsEntryIfNeeded(candidate), source: "path" };
+      }
+    }
+  }
+
+  // Check standard macOS/Linux user & package-manager locations.
+  const home = homedir();
+  const standardDirs = [
+    join(home, ".local", "bin"),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    join(home, ".bun", "bin"),
+    join(home, ".cargo", "bin"),
+    "/usr/bin",
+  ];
+  for (const candidate of opts.extraCandidates ?? []) {
+    if (existsSync(candidate) && isExecutableFile(candidate)) {
+      return { ...wrapJsEntryIfNeeded(candidate), source: "standard_location" };
+    }
+  }
+  for (const dir of standardDirs) {
+    for (const name of opts.binaryNames) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate) && isExecutableFile(candidate)) {
+        return { ...wrapJsEntryIfNeeded(candidate), source: "standard_location" };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Collect PID and all descendant PIDs (children, grandchildren, e.g. embedded language servers).
+ */
+export function collectProcessTreePids(rootPid: number): number[] {
+  const seen = new Set<number>([rootPid]);
+  const queue = [rootPid];
+  while (queue.length > 0 && seen.size < 32) {
+    const cur = queue.shift()!;
+    try {
+      const out = execFileSync("pgrep", ["-P", String(cur)], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 800,
+      }).trim();
+      for (const tok of out.split(/\s+/)) {
+        const childPid = Number(tok);
+        if (Number.isInteger(childPid) && childPid > 0 && !seen.has(childPid)) {
+          seen.add(childPid);
+          queue.push(childPid);
+        }
+      }
+    } catch {
+      // No children for `cur`.
+    }
+  }
+  return [...seen];
+}
+
+/**
+ * List open file paths for a process and its descendants on macOS (`lsof`) and Linux (`/proc/<pid>/fd`).
+ */
+export function listOpenFilesForProcessTree(rootPid: number): string[] {
+  const pids = collectProcessTreePids(rootPid);
+  const files = new Set<string>();
+
+  if (platform() === "linux") {
+    for (const pid of pids) {
+      const fdDir = `/proc/${pid}/fd`;
+      if (!existsSync(fdDir)) continue;
+      try {
+        for (const entry of readdirSync(fdDir)) {
+          try {
+            const target = readlinkSync(join(fdDir, entry));
+            if (target.startsWith("/")) files.add(target);
+          } catch {
+            // FD closed mid-scan.
+          }
+        }
+      } catch {
+        // Permission or exited process.
+      }
+    }
+    if (files.size > 0) return [...files];
+  }
+
+  try {
+    const out = execFileSync("lsof", ["-Fn", "-p", pids.join(",")], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    for (const line of out.split(/\r?\n/)) {
+      if (line.startsWith("n/")) {
+        files.add(line.slice(1));
+      }
+    }
+  } catch {
+    // lsof unavailable or process exited.
+  }
+
+  return [...files];
+}

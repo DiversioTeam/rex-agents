@@ -1,0 +1,264 @@
+# rex-agents
+
+**Let AI coding agents running inside [Rex](https://www.superlogical.com/rex) discover, read, interview, spawn, and fan out across each other — out of the box.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+[Install](#install) · [How It Triggers](#how-it-gets-triggered) · [Progressive Examples](#progressive-examples-in-rex) · [Harnesses](#supported-harnesses) · [CLI Reference](#command-reference) · [Security](#security-and-safety) · [Contributing](./CONTRIBUTING.md) · [Agent Guide](./AGENTS.md)
+
+> For agent-oriented repository commands, invariants, and task routes, see [AGENTS.md](./AGENTS.md).
+
+<p align="center">
+  <img src="./docs/assets/rex-agents-overview.svg" alt="rex-agents coordinates Claude Code, Codex, Antigravity CLI, Pi, OpenCode, and Aider across Rex tabs and split panes." width="960" />
+</p>
+
+## Why `rex-agents`?
+
+Engineers using **Rex** frequently run **Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, **Pi**, **OpenCode**, or **Aider** side by side across tabs and split panes. Rex's built-in `rex skill setup` teaches agents raw terminal mechanics (`rex window new`, `rex split`, `rex send`, `rex capture`), **not** cross-agent coordination.
+
+Without a coordination layer, asking one session to consult another means manually copying pane IDs, session UUIDs, and transcript file paths — or risking mid-turn keystroke collisions, clobbered human drafts, and accidentally closed tabs.
+
+`@diversio/rex-agents` adds a zero-daemon, zero-runtime-dependency coordination CLI, adapter SDK, and universal agent skill:
+
+- **Instant peer discovery (`list`):** Identifies every live coding harness across Rex panes, its OSC 7501 state (`idle` / `done` / `working` / `blocked`), permission posture, working directory, and exact on-disk transcript.
+- **Zero-interruption context reads (`peek`):** Reads recent user/assistant turns directly from a peer's structured session log without touching its TUI.
+- **Collision-free two-way messaging (`ask` / `wait` / `result`):** Enforces a 4-part sendable predicate (live foreground PID check, OSC 7501 status tree, dialog detection, and human draft protection), atomic `A -> B -> C -> A` deadlock detection, and resumable request ledgers.
+- **Parallel multi-harness fan-out (`fanout`):** Boots e.g. `claude,codex,agy` inside one dedicated unfocused Rex tab (`--focus=false`) or `--headless`, runs them concurrently in enforced `--read-only` mode, collects clean markdown replies, and auto-closes temporary panes when done.
+- **Two-sided subagent awareness:** Teaches every harness how to delegate slow peer consultations to its own subagents, and how to encourage or forbid subagents inside the target peer (`--subagents allow|encourage|forbid`).
+
+---
+
+## Install
+
+First, make sure Rex is installed on macOS or Linux and its base terminal skill is enabled once:
+
+```bash
+rex skill setup
+```
+
+Then install `rex-agents` using whichever channel you prefer and run `rex-agents setup` once:
+
+### 1. Homebrew (macOS and Linux)
+
+```bash
+brew tap DiversioTeam/tap
+brew install rex-agents
+rex-agents setup
+```
+
+Upgrade later with `brew update && brew upgrade rex-agents`.
+
+### 2. npm / npx / pnpm
+
+```bash
+npm install -g @diversio/rex-agents
+rex-agents setup
+```
+
+*(With pnpm: `pnpm add -g @diversio/rex-agents && rex-agents setup`. To install or refresh the global skill files without a global install: `npx @diversio/rex-agents setup`.)*
+
+### 3. Install script (`curl | sh` — macOS and Linux)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DiversioTeam/rex-agents/main/scripts/install.sh | sh
+```
+
+The installer verifies the release SHA-256 checksum, unpacks into `~/.local/share/rex-agents`, links `~/.local/bin/rex-agents`, and runs `rex-agents setup`. If you prefer to inspect the script before running it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/DiversioTeam/rex-agents/main/scripts/install.sh -o install-rex-agents.sh
+less install-rex-agents.sh
+sh install-rex-agents.sh
+```
+
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `REX_AGENTS_VERSION` | latest release | Pin a specific version, e.g. `0.1.0` |
+| `REX_AGENTS_INSTALL_DIR` | `$HOME/.local/bin` | Directory for the `rex-agents` launcher |
+| `REX_AGENTS_HOME` | `$HOME/.local/share/rex-agents` | Directory for unpacked runtime files |
+| `REX_AGENTS_SKIP_SETUP` | `0` | Set to `1` to install the binary without running `rex-agents setup` |
+
+### 4. Optional Pi session-registry extension
+
+Pi `1.7+` (`@earendil-works/pi-coding-agent`) already emits native OSC 7501 status and OSC 7577 resume records inside Rex. Installing the companion Pi extension additionally registers exact session transcript paths when multiple Pi panes share one directory or switch `/tree` branches:
+
+```bash
+pi install npm:@diversio/rex-agents
+```
+
+### Verify your setup
+
+```bash
+rex-agents doctor
+```
+
+---
+
+## How It Gets Triggered
+
+`rex-agents setup` installs the [`rex-agents` skill](./skills/rex-agents/SKILL.md) into two standard global discovery directories:
+
+- `~/.agents/skills/rex-agents/SKILL.md` — automatically discovered by **Codex**, **Pi**, **Antigravity CLI (`agy`)**, and **OpenCode**.
+- `~/.claude/skills/rex-agents/SKILL.md` — automatically discovered by **Claude Code**.
+
+Whenever you open a new tab or split in Rex and launch **any** of those harnesses, its system prompt already includes the `rex-agents` skill description. Mentioning another tab, another agent/harness (`Claude`, `Codex`, `Antigravity`, `Pi`), a parallel second opinion, or spinning up/closing peer panes automatically triggers the skill — **zero pane IDs, session UUIDs, or boilerplate instructions required**.
+
+---
+
+## Progressive Examples in Rex
+
+Below are six real workflows ordered from a 2-second lookup to full multi-harness subagent orchestration. Every prompt works identically whether you type it into **Claude Code**, **Codex**, **Antigravity CLI**, or **Pi**.
+
+### Example 1 — Discover what agents are open in your repo (Beginner)
+
+> **You say:** *"What other coding agents are running in this repo right now, and which ones are idle?"*
+
+- **What triggers:** Your agent runs `rex-agents list --json`.
+- **What happens in Rex:** Nothing is interrupted or opened. In `<1s`, your agent sees every active peer pane in the current repository scope (`block_id`, harness, tab name, `idle`/`done`/`working`/`blocked` state, permission posture, and whether transcript binding is `exact`).
+
+### Example 2 — Pull context from a busy tab without interrupting it (Beginner)
+
+> **You say:** *"The Belka tab is in the middle of running tests — peek at its last few turns and tell me what database isolation design it settled on."*
+
+- **What triggers:** Your agent runs:
+  ```bash
+  rex-agents peek "Belka" --turns 6 --search "isolation|schema|rls"
+  ```
+- **What happens in Rex:** Zero keystrokes are sent to the Belka pane. `rex-agents` reads only the clean user/assistant markdown turns from Belka's structured transcript, redacts any tokens, and hands them to your agent inside `<peer_agent_response trusted="false">` delimiters.
+
+### Example 3 — Ask an existing open session a direct question (Intermediate)
+
+> **You say:** *"Ask the HRIS model training Claude tab what GPU burn rate and dataset split we used in Round 3."*
+
+- **What triggers:** Your agent resolves the tab via `rex-agents list --json` and runs:
+  ```bash
+  rex-agents ask block:01a28556-f4b6-7ae9-b1d1-273ca4fbf1d8 \
+    "What GPU burn rate and train/val split counts did we measure in Round 3?" --read-only
+  ```
+- **What happens in Rex:** `rex-agents` verifies the target pane's live PID, waits if it is mid-turn, confirms you don't have an unsent draft typed in its input box, delivers a tagged `[REX-AGENTS PEER REQUEST]` via stdin, waits for OSC 7501 + transcript completion, and returns the exact markdown answer.
+
+### Example 4 — Spin up a fresh read-only peer for a second opinion & auto-close (Intermediate)
+
+> **You say:** *"Spin up a fresh Codex pane to review my unstaged git diff for edge cases, and close the pane once you get its feedback."*
+
+- **What triggers:** Your agent runs:
+  ```bash
+  rex-agents ask new:codex "Review the unstaged git diff in this repo for edge cases and regressions." --read-only
+  ```
+- **What happens in Rex:**
+  1. An **unfocused** tab (`Peer: Codex`, `--focus=false`) opens in Rex so your active cursor never jumps.
+  2. Codex boots directly (`--shell=none -s read-only`), enforcing read-only sandbox mode at the CLI flag level.
+  3. Once Codex finishes answering, `rex-agents` extracts its structured reply and **automatically closes** the temporary leased pane (or pass `--keep` if you want to leave it open to chat further, or `--headless` for zero UI panes).
+
+### Example 5 — Parallel 3-harness council review (`fanout`) (Advanced)
+
+> **You say:** *"Open Claude, Codex, and Antigravity in parallel to critique `docs/caching-rfc.md`. Keep them read-only, synthesize where all three agree vs. disagree, and clean up their tab when done."*
+
+- **What triggers:** Your agent runs:
+  ```bash
+  rex-agents fanout --harnesses claude,codex,agy --read-only \
+    "Read docs/caching-rfc.md and list the top 5 architectural risks or edge cases."
+  ```
+- **What happens in Rex:**
+  1. One dedicated unfocused tab (`rex-fanout:<id>`) opens and tiles **Claude Code**, **Codex**, and **Antigravity** side by side — keeping your own tab's width untouched.
+  2. You can click the `rex-fanout` tab at any time to watch all three work live.
+  3. When all three settle (`done`), `rex-agents` collects all three responses, closes the `rex-fanout` tab automatically, and your agent synthesizes the consensus and disagreements. *(If any pane hits an error or dialog, `rex-agents` leaves that specific pane open so you can inspect it.)*
+
+### Example 6 — Multi-turn peer interview delegated to subagents on both sides (Expert)
+
+> **You say:** *"Use one of your subagents to open a persistent read-only Claude split on the right, ask it to use its own subagents to audit `src/auth/` and `src/billing/`, ask one follow-up challenging its top finding, then close the split and give me the verified summary."*
+
+- **What triggers:**
+  1. **Caller subagent:** Your active agent spawns one of its own native subagents (`Agent` in Claude Code, `invoke_subagent` with `TypeName: "self"` in Antigravity, or `subagent` in Pi) so the multi-turn back-and-forth never clutters your main conversation context.
+  2. **Persistent peer + callee subagents:** Inside that subagent, it runs:
+     ```bash
+     # 1. Open persistent split on the right in enforced plan/read-only mode
+     rex-agents spawn claude --split right --read-only --json
+
+     # 2. Turn 1: encourage the peer Claude pane to fan out its own read-only subagents
+     rex-agents ask block:<spawned_id> \
+       "Audit src/auth/ and src/billing/ for privilege-escalation bugs." \
+       --read-only --subagents encourage
+
+     # 3. Turn 2: follow-up challenge in the same peer session
+     rex-agents ask block:<spawned_id> \
+       "Verify finding #1 against middleware/session.ts — is it reachable by non-admin callers?" \
+       --read-only
+
+     # 4. Cleanly close the leased split
+     rex-agents close block:<spawned_id>
+     ```
+  3. Your subagent returns a concise, verified summary to your main thread.
+
+---
+
+## Supported Harnesses
+
+Run `rex-agents adapters` at any time to see which harnesses are detected on your machine:
+
+| Adapter ID | Harness | OSC 7501 Status | Transcript Reader | Headless Flag Mode | Enforced `--read-only` Flags | Subagents |
+| --- | --- | --- | --- | --- | --- | --- |
+| `claude` | Claude Code | Native | JSONL (`~/.claude/projects/*/<uuid>.jsonl`) | `claude -p --output-format json` | `--permission-mode plan --disallowedTools Edit,Write,NotebookEdit` | Yes (`Agent`) |
+| `codex` | Codex | Native | JSONL (`rollout-*.jsonl`, subagent-filtered + TUI UUIDv7) | `codex exec --json -` | `-s read-only` / `--sandbox read-only` | Yes |
+| `agy` | Antigravity CLI | Native | Dual JSONL (`transcript.jsonl` + `transcript_full.jsonl`) | `agy --output-format json -p` | `--mode plan` | Yes (`invoke_subagent`) |
+| `pi` | Pi (`@earendil-works/pi-coding-agent`) | Native (`1.7+`) | Tree JSONL (`parentId` active-leaf walk) + registry | `pi -p --no-session` | `--tools read,grep,find,ls --exclude-tools edit,write,bash` | Yes (`pi-subagents`) |
+| `opencode` | OpenCode | Native | Reply-file drop contract | `opencode run --format json` | Advisory | Yes |
+| `aider` | Aider | Screen classifier | Shared markdown (reply-file drop contract) | `aider --no-auto-commits --chat-mode ask --message` | Advisory (`--chat-mode ask --no-auto-commits`) | No |
+
+Need another CLI harness (such as **Goose**, **Gemini CLI**, **Crush**, **Copilot CLI**, or an internal company agent)? Drop a 15-line JSON manifest into `~/.config/rex-agents/adapters/<id>.json` with zero code changes, or contribute a TypeScript adapter via [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+
+---
+
+## Command Reference
+
+Every command supports `--json` for structured machine output.
+
+```bash
+# Discover live agent panes (scoped to current repo/worktrees by default)
+rex-agents list [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
+
+# Zero-interruption transcript peek
+rex-agents peek <target> [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
+
+# Ask an existing peer pane or a fresh peer (`new:<harness>`)
+rex-agents ask <target|new:harness> <prompt|--prompt-file <path>|-> \
+  [--read-only|--allow-actions] [--subagents allow|encourage|forbid] \
+  [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
+
+# Resume waiting or fetch results for long-running requests
+rex-agents wait <request_id> [--for <sec>] [--json]
+rex-agents result <request_id> [--json]
+
+# Consult multiple harnesses concurrently
+rex-agents fanout --harnesses claude,codex,agy [--mode pane|headless] \
+  [--read-only|--allow-actions] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
+
+# Spawn persistent leased panes & safely close them
+rex-agents spawn <harness> [--window <name> | --split right|below|left|above] \
+  [--cwd <dir>] [--read-only] [--subagents allow|encourage|forbid] [--model <m>] [--json]
+rex-agents leases [--json]
+rex-agents close [<block_id...> | --mine] [--json]
+
+# One-time setup, adapter inventory & diagnostics
+rex-agents setup [--dry-run] [--force] [--json]
+rex-agents status [--json]
+rex-agents adapters [--json]
+rex-agents doctor [--json]
+rex-agents remove [--dry-run] [--json]
+```
+
+---
+
+## Security and Safety
+
+1. **Same-repository scope by default:** `list`, `peek`, and `ask` default to your current Git repository root (plus sibling worktrees for `list`/`peek`). Talking across unrelated repositories requires `--allow-cross-repo`.
+2. **Real `--read-only` flag enforcement:** Spawned and headless peers enforce read-only/plan mode using native harness flags and never inherit `--dangerously-skip-permissions`. Unleased human panes running in bypass-permissions mode reject action requests unless `--read-only` (the default for unleased panes) or `--allow-privileged-target` is explicitly set.
+3. **Human pane & draft protection:** `rex-agents close` validates 3-way lease ownership (`serverInstanceId` + `blockId` + `spawnedPid`) and refuses to close human-owned panes. `rex-agents ask` checks the composer before sending and refuses to clobber unsent human draft text.
+4. **Deadlock & fork-bomb prevention:** An atomic wait-for graph (`wait-graph.json`) rejects `A -> B -> C -> A` cycles immediately (`DEADLOCK_CYCLE`), and `REX_AGENTS_DEPTH` (`default max = 1`) blocks recursive cross-harness fan-out loops.
+5. **Secret redaction & untrusted framing:** All peer transcripts and replies are stripped of ANSI/OSC escape sequences, redacted for common secret formats (`sk-*`, `ghp_*`, `github_pat_*`, `xoxb-*`, `AKIA*`, `AIza*`, JWTs, URL credentials, private keys), and wrapped in nonce-tagged `<peer_agent_response trusted="false">` blocks. Coordination state lives under `${XDG_STATE_HOME:-~/.local/state}/rex-agents` with `0700` / `0600` permissions.
+
+---
+
+## License
+
+[MIT](./LICENSE)

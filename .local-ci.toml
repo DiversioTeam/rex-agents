@@ -1,0 +1,55 @@
+version = 1
+max_parallel = 3
+
+[snapshot]
+seed = ["node_modules"]
+allow_plain_copy = true
+
+[github]
+enabled = true
+aggregate_context = "local/verify"
+
+[[steps]]
+id = "typecheck"
+name = "TypeScript typecheck"
+command = ["pnpm", "run", "typecheck"]
+github_context = "local/typecheck"
+
+[[steps]]
+id = "build"
+name = "Build"
+command = ["pnpm", "run", "build"]
+github_context = "local/build"
+
+[[steps]]
+id = "test"
+name = "Unit and conformance tests"
+needs = ["build"]
+command = ["pnpm", "run", "test:run"]
+github_context = "local/test"
+
+[[steps]]
+id = "tarball"
+name = "Packed package check (zero install scripts, zero runtime deps)"
+needs = ["build"]
+command = ["node", "scripts/check-tarball.mjs"]
+github_context = "local/tarball"
+
+[[steps]]
+id = "scripts"
+name = "Shell and helper script checks"
+command = ["sh", "-c", "sh -n scripts/install.sh && for f in scripts/*.sh; do bash -n \"$f\" || exit 1; done && shellcheck scripts/*.sh && node --check scripts/check-tarball.mjs"]
+github_context = "local/scripts"
+
+[[steps]]
+id = "workflow"
+name = "Workflow security (pinact and zizmor)"
+command = ["sh", "-c", "pinact run --check && zizmor --persona regular .github/workflows"]
+github_context = "local/workflow"
+
+[[steps]]
+id = "constraints"
+name = "Repository constraints and offline install/Homebrew rehearsal"
+needs = ["build"]
+command = ["bash", "scripts/check-constraints.sh"]
+github_context = "local/constraints"

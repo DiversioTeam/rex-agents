@@ -1,0 +1,289 @@
+import { randomBytes } from "node:crypto";
+import type { AdapterRegistry } from "../adapters/registry.js";
+import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
+import type { RexClient } from "../rex/client.js";
+import { safeRealpath } from "../security/policy.js";
+import { askPeer } from "./ask.js";
+import { closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./spawn.js";
+
+export interface FanoutOptions {
+  harnesses: readonly string[];
+  prompt: string;
+  mode?: "pane" | "headless";
+  cwd?: string;
+  permissionProfile?: PermissionProfile;
+  subagents?: SubagentPolicy;
+  keepPanes?: boolean;
+  allowCrossRepo?: boolean;
+  timeoutMs?: number;
+  redact?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface FanoutPeerOutcome {
+  harness: string;
+  mode: "pane" | "headless";
+  ok: boolean;
+  status: string;
+  blockId?: string;
+  durationMs: number;
+  readOnlyEnforced: boolean;
+  replyMarkdown: string;
+  framedReply: string;
+  error?: string;
+}
+
+export interface FanoutResult {
+  fanoutId: string;
+  mode: "pane" | "headless";
+  windowId?: string;
+  keptPanes: string[];
+  closedPanes: string[];
+  results: FanoutPeerOutcome[];
+}
+
+/**
+ * Consult multiple harnesses in parallel and return structured per-harness outcomes.
+ *
+ * - Default `mode: "pane"`: creates ONE dedicated unfocused Rex tab (`--focus=false`),
+ *   tiles the requested harnesses inside it so the caller's tab layout is untouched,
+ *   asks all peers concurrently, and auto-closes clean panes unless `--keep` is set.
+ * - `mode: "headless"`: runs isolated detached headless processes concurrently.
+ */
+export async function fanoutPeers(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opts: FanoutOptions,
+): Promise<FanoutResult> {
+  const env = opts.env ?? process.env;
+  const fanoutId = randomBytes(4).toString("hex");
+  const mode = opts.mode ?? "pane";
+  const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
+  const subagents: SubagentPolicy = opts.subagents ?? "allow";
+  const timeoutMs = opts.timeoutMs ?? 240_000;
+
+  if (opts.harnesses.length === 0) {
+    throw new Error("fanout requires at least one harness (e.g. --harnesses claude,codex,agy)");
+  }
+  for (const h of opts.harnesses) {
+    const ad = registry.get(h);
+    if (!ad) {
+      throw new Error(`Unknown harness "${h}" in fanout`);
+    }
+    const bin = ad.resolveBinary(env);
+    if (!bin) {
+      throw new Error(`Harness "${ad.id}" (${ad.displayName}) is not installed on this machine`);
+    }
+  }
+
+  if (mode === "headless") {
+    const runs = await Promise.all(
+      opts.harnesses.map(async (h): Promise<FanoutPeerOutcome> => {
+        const res = await runHeadlessPeer(registry, {
+          harness: h,
+          cwd: targetCwd,
+          prompt: opts.prompt,
+          permissionProfile,
+          subagentPolicy: subagents,
+          timeoutMs,
+          redact: opts.redact,
+          env,
+        });
+        return {
+          harness: res.harness,
+          mode: "headless",
+          ok: res.ok,
+          status: res.ok ? "completed" : "failed",
+          durationMs: res.durationMs,
+          readOnlyEnforced: res.readOnlyEnforced,
+          replyMarkdown: res.replyMarkdown,
+          framedReply: res.framedReply,
+          error: res.error,
+        };
+      }),
+    );
+
+    return {
+      fanoutId,
+      mode: "headless",
+      keptPanes: [],
+      closedPanes: [],
+      results: runs,
+    };
+  }
+
+  // `mode === "pane"`: Open first peer in a dedicated unfocused window, then tile siblings inside it!
+  const spawned: Array<{
+    harness: string;
+    blockId?: string;
+    windowId?: string;
+    readOnlyEnforced: boolean;
+    bootError?: string;
+  }> = [];
+
+  let sharedWindowId: string | undefined;
+  let firstBlockId: string | undefined;
+  let secondBlockId: string | undefined;
+
+  for (let idx = 0; idx < opts.harnesses.length; idx++) {
+    const h = opts.harnesses[idx]!;
+    try {
+      const placement =
+        idx === 0 || !firstBlockId
+          ? ({
+              kind: "window",
+              name: `rex-fanout:${fanoutId}`,
+            } as const)
+          : idx === 1
+            ? ({
+                kind: "split",
+                anchorBlockId: firstBlockId,
+                direction: "right",
+                ratio: opts.harnesses.length === 3 ? 66 : 50,
+              } as const)
+            : idx === 2 && opts.harnesses.length === 3 && secondBlockId
+              ? ({
+                  kind: "split",
+                  anchorBlockId: secondBlockId,
+                  direction: "right",
+                  ratio: 50,
+                } as const)
+              : idx === 2
+                ? ({
+                    kind: "split",
+                    anchorBlockId: firstBlockId,
+                    direction: "below",
+                    ratio: 50,
+                  } as const)
+                : ({
+                    kind: "split",
+                    anchorBlockId: secondBlockId ?? firstBlockId,
+                    direction: "below",
+                    ratio: 50,
+                  } as const);
+
+      const sp = await spawnPeerInRex(rex, registry, {
+        harness: h,
+        cwd: targetCwd,
+        placement,
+        permissionProfile,
+        subagentPolicy: subagents,
+        ephemeral: !opts.keepPanes,
+        focus: false,
+        allowCrossRepo: opts.allowCrossRepo,
+        env,
+      });
+
+      if (idx === 0) {
+        sharedWindowId = sp.windowId;
+        firstBlockId = sp.blockId;
+      } else if (idx === 1) {
+        secondBlockId = sp.blockId;
+      }
+
+      spawned.push({
+        harness: sp.harness,
+        blockId: sp.blockId,
+        windowId: sp.windowId ?? sharedWindowId,
+        readOnlyEnforced: sp.readOnlyEnforced,
+      });
+    } catch (err: unknown) {
+      spawned.push({
+        harness: h,
+        readOnlyEnforced: false,
+        bootError: (err as Error).message,
+      });
+    }
+  }
+
+  // Ask all successfully booted panes in parallel!
+  const results = await Promise.all(
+    spawned.map(async (entry): Promise<FanoutPeerOutcome> => {
+      const t0 = Date.now();
+      if (!entry.blockId || entry.bootError) {
+        return {
+          harness: entry.harness,
+          mode: "pane",
+          ok: false,
+          status: "spawn_failed",
+          durationMs: Date.now() - t0,
+          readOnlyEnforced: entry.readOnlyEnforced,
+          replyMarkdown: "",
+          framedReply: "",
+          error: entry.bootError || "Failed to spawn pane",
+        };
+      }
+
+      try {
+        const askRes = await askPeer(rex, registry, {
+          target: entry.blockId,
+          prompt: opts.prompt,
+          readOnly: permissionProfile === "read-only",
+          subagents,
+          allowCrossRepo: opts.allowCrossRepo,
+          waitReplyMs: timeoutMs,
+          redact: opts.redact,
+          env,
+        });
+        return {
+          harness: entry.harness,
+          mode: "pane",
+          ok: askRes.status === "completed",
+          status: askRes.status,
+          blockId: entry.blockId,
+          durationMs: Date.now() - t0,
+          readOnlyEnforced: entry.readOnlyEnforced,
+          replyMarkdown: askRes.replyMarkdown ?? "",
+          framedReply: askRes.framedReply ?? "",
+          error: askRes.error,
+        };
+      } catch (err: unknown) {
+        return {
+          harness: entry.harness,
+          mode: "pane",
+          ok: false,
+          status: "failed",
+          blockId: entry.blockId,
+          durationMs: Date.now() - t0,
+          readOnlyEnforced: entry.readOnlyEnforced,
+          replyMarkdown: "",
+          framedReply: "",
+          error: (err as Error).message,
+        };
+      }
+    }),
+  );
+
+  const closedPanes: string[] = [];
+  const keptPanes: string[] = [];
+
+  if (opts.keepPanes) {
+    for (const r of results) {
+      if (r.blockId) keptPanes.push(r.blockId);
+    }
+  } else {
+    const cleanCompletedBlocks = results
+      .filter((r) => r.ok && Boolean(r.blockId))
+      .map((r) => r.blockId!);
+    const failedBlocks = results
+      .filter((r) => !r.ok && Boolean(r.blockId))
+      .map((r) => r.blockId!);
+    keptPanes.push(...failedBlocks);
+
+    if (cleanCompletedBlocks.length > 0) {
+      const closed = await closeLeasedPanes(rex, { blockIds: cleanCompletedBlocks, env });
+      closedPanes.push(...closed.closedBlocks);
+      for (const sk of closed.skipped) keptPanes.push(sk.blockId);
+    }
+  }
+
+  return {
+    fanoutId,
+    mode: "pane",
+    windowId: sharedWindowId,
+    keptPanes,
+    closedPanes,
+    results,
+  };
+}
