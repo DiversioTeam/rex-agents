@@ -94,6 +94,18 @@ jobs:
           chmod 600 "$TMP_NPMRC"
           trap 'rm -f "$TMP_NPMRC"' EXIT
           printf '//registry.npmjs.org/:_authToken=%s\n' "$STAGE_TOKEN" > "$TMP_NPMRC"
+          VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          STAGED_JSON="$(NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm stage list "@diversio/rex-agents" --json --registry=https://registry.npmjs.org || echo '[]')"
+          ALREADY_STAGED="$(node -e '
+            const items = JSON.parse(process.argv[1] || "[]");
+            const ver = process.argv[2];
+            const found = Array.isArray(items) && items.some((i) => i && i.packageName === "@diversio/rex-agents" && i.version === ver);
+            console.log(found ? "true" : "false");
+          ' "$STAGED_JSON" "$VERSION")"
+          if [[ "$ALREADY_STAGED" == "true" ]]; then
+            echo "@diversio/rex-agents@${VERSION} is already staged for maintainer approval; skipping duplicate stage publish"
+            exit 0
+          fi
           NPM_CONFIG_USERCONFIG="$TMP_NPMRC" npm stage publish --access public --provenance --ignore-scripts --registry=https://registry.npmjs.org
 
       - name: Build release archive and create GitHub Release

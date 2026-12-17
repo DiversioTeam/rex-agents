@@ -16,3 +16,11 @@
    git push origin v0.1.0
    ```
 4. If the Homebrew formula is updated manually instead of via CI automation, generate and commit `Formula/rex-agents.rb` in `DiversioTeam/homebrew-tap` using `scripts/write-homebrew-formula.sh`.
+
+## Initial npm Bootstrap (First Public Release Only)
+
+Because npm Trusted Publishing can only be linked after a package exists on `npmjs.com`:
+
+1. On the first release tag (before any non-placeholder version is live on npm), `release.yml` runs `npm stage publish` instead of publishing directly.
+2. A package maintainer reviews and approves the staged version with 2FA on `npmjs.com` so the initial release becomes publicly installable.
+3. Once the package page exists on `npmjs.com`, open its package access settings and add **Trusted Publishing** for GitHub Actions (`DiversioTeam/rex-agents`, workflow filename `release.yml`, allowing direct `npm publish`). All subsequent releases publish automatically via OIDC with provenance.
