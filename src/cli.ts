@@ -11,7 +11,7 @@ import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
 import { closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
 import { buildMcpClientConfigSnippet, runMcpStdioServer } from "./mcp/server.js";
-import { CliRexClient, RexSandboxError } from "./rex/client.js";
+import { CliRexClient, isRexClientSameAsLocal, RexSandboxError } from "./rex/client.js";
 import {
   listActiveLeases,
   listPaneAliases,
@@ -473,7 +473,7 @@ async function main(): Promise<void> {
         let blockId: string;
         let harness: string | undefined;
         if (target === "self") {
-          if (rex.server) {
+          if (!isRexClientSameAsLocal(rex, who)) {
             throw new Error("Cannot alias `self` on a remote host; pass an explicit target block_id or window label.");
           }
           const selfBlock = process.env.REX_BLOCK?.trim() || who.block_id;
@@ -763,7 +763,8 @@ async function main(): Promise<void> {
       const spawnAlias = flags.values.get("--as") ?? flags.values.get("--alias");
       const rex = getRex();
       const who = rex.whoami();
-      const anchor = rex.server ? undefined : process.env.REX_BLOCK?.trim() || who.block_id;
+      const isSameLocal = isRexClientSameAsLocal(rex, who);
+      const anchor = isSameLocal ? process.env.REX_BLOCK?.trim() || who.block_id : undefined;
 
       const placement = splitDir
         ? (() => {
@@ -778,7 +779,7 @@ async function main(): Promise<void> {
         : {
             kind: "window" as const,
             name: flags.values.get("--window") || (spawnAlias ? `@${normalizeAliasName(spawnAlias)}` : `Peer: ${harnessName}`),
-            sessionId: flags.values.get("--session") ?? (rex.server ? undefined : who.session_id),
+            sessionId: flags.values.get("--session") ?? (isSameLocal ? who.session_id : undefined),
           };
 
       const promptOpt =

@@ -1974,6 +1974,120 @@ if (args.includes("whoami")) {
       "host '__local__' must pass --server __local__ instead of reusing the local cache slot",
     );
 
+    // 5h. Two separate Node processes calling `saveRequestRecordAtomic` concurrently MUST retain
+    //     the `completed` reply even when a competing process races to write `failed`!
+    const stateModUrl = new URL("../src/rex/state.js", import.meta.url).href;
+    const completedBase = readRequestRecord(overlapAsk.requestId, env)!;
+    const twoProcId = "req-two-proc-atomic";
+    saveRequestRecord({ ...completedBase, requestId: twoProcId, status: "running", replyMarkdown: undefined }, env);
+    const runChildWriter = (payload: Record<string, unknown>) =>
+      new Promise<void>((resolvePromise, rejectPromise) => {
+        const script = `
+          const { saveRequestRecordAtomic } = await import(${JSON.stringify(stateModUrl)});
+          const rec = ${JSON.stringify(payload)};
+          for (let i = 0; i < 6; i++) {
+            await saveRequestRecordAtomic(rec);
+          }
+        `;
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+          env,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let errOut = "";
+        child.stderr.on("data", (d: Buffer) => {
+          errOut += d.toString("utf8");
+        });
+        child.on("error", rejectPromise);
+        child.on("close", (code) => {
+          if (code !== 0) rejectPromise(new Error(`writer child exited ${code}: ${errOut}`));
+          else resolvePromise();
+        });
+      });
+    await Promise.all([
+      runChildWriter({
+        ...completedBase,
+        requestId: twoProcId,
+        status: "completed",
+        replyMarkdown: "Two-process reply preserved",
+      }),
+      runChildWriter({
+        ...completedBase,
+        requestId: twoProcId,
+        status: "failed",
+        replyMarkdown: undefined,
+        error: "pane closed",
+      }),
+    ]);
+    const twoProcAfter = getPeerRequestResult(twoProcId, { env });
+    assert.equal(twoProcAfter.status, "completed");
+    assert.equal(twoProcAfter.replyMarkdown, "Two-process reply preserved");
+
+    // 5i. MCP `spawn_agent` with `split: "right"` preserves the local split anchor when a host label
+    //     resolves to the local Rex instance, while a genuinely remote host still refuses local split!
+    const localAliasSplitRex = new MockRexServer({
+      server: "local-alias",
+      instanceId: localRex.who.instance_id,
+      hostId: localRex.who.host_id,
+    });
+    localAliasSplitRex.who.block_id = "block:caller-A";
+    localAliasSplitRex.onOpenSplit = () => {
+      attachClaudePane(localAliasSplitRex, {
+        blockId: "block:split-alias-1",
+        windowId: "window:caller",
+        pid: process.pid,
+        cwd,
+        state: "idle",
+        screen: "❯ ",
+      });
+      return { block_ids: ["block:split-alias-1"] };
+    };
+    const genuineRemoteSplitRex = new MockRexServer({ server: "remote-box" });
+    localRex.onOpenSplit = () => {
+      attachClaudePane(localRex, {
+        blockId: "block:split-local-1",
+        windowId: "window:caller",
+        pid: process.pid,
+        cwd,
+        state: "idle",
+        screen: "❯ ",
+      });
+      return { block_ids: ["block:split-local-1"] };
+    };
+    const splitDispatch = createMcpDispatcher({
+      registry: ephemReg,
+      getRex: (srv) => {
+        if (!srv) return localRex;
+        if (srv === "local-alias") return localAliasSplitRex;
+        return genuineRemoteSplitRex;
+      },
+      version: "0.3.0-test",
+      env,
+    });
+    const splitUnlabeled = await splitDispatch({
+      jsonrpc: "2.0",
+      id: 80,
+      method: "tools/call",
+      params: { name: "spawn_agent", arguments: { harness: "claude", split: "right" } },
+    });
+    assert.equal((splitUnlabeled?.result as { isError: boolean }).isError, false);
+    const splitLabeledLocal = await splitDispatch({
+      jsonrpc: "2.0",
+      id: 81,
+      method: "tools/call",
+      params: { name: "spawn_agent", arguments: { harness: "claude", split: "right", host: "local-alias" } },
+    });
+    assert.equal((splitLabeledLocal?.result as { isError: boolean }).isError, false);
+    assert.equal(localRex.openedSplits[0]?.anchorBlockId, "block:caller-A");
+    assert.equal(localAliasSplitRex.openedSplits[0]?.anchorBlockId, "block:caller-A");
+    const splitRemoteRefused = await splitDispatch({
+      jsonrpc: "2.0",
+      id: 82,
+      method: "tools/call",
+      params: { name: "spawn_agent", arguments: { harness: "claude", split: "right", host: "remote-box" } },
+    });
+    assert.equal((splitRemoteRefused?.result as { isError: boolean }).isError, true);
+    assert.equal(genuineRemoteSplitRex.openedSplits.length, 0);
+
     // 6. Rejects host="all" on single-host tools.
     const badHost = await dispatch({
       jsonrpc: "2.0",

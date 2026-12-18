@@ -11,7 +11,7 @@ import {
   registerPaneSession,
   releaseWaitEdge,
   reserveWaitEdge,
-  saveRequestRecord,
+  saveRequestRecordAtomic,
   waitForTargetTurnOrder,
   type PeerRequestRecord,
 } from "../rex/state.js";
@@ -383,7 +383,7 @@ export async function askPeer(
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
-  saveRequestRecord(record, env);
+  record = await saveRequestRecordAtomic(record, env);
 
   const waitIdleMs = opts.waitIdleMs ?? 120_000;
   let holdEdgeAfterReturn = false;
@@ -408,7 +408,7 @@ export async function askPeer(
           blockedKind: check.blockedKind ?? null,
           error: safeReason,
         };
-        saveRequestRecord(record, env);
+        record = await saveRequestRecordAtomic(record, env);
         return {
           requestId,
           status: record.status,
@@ -430,7 +430,7 @@ export async function askPeer(
           status: "timed_out",
           error: safeTimeout,
         };
-        saveRequestRecord(record, env);
+        record = await saveRequestRecordAtomic(record, env);
         return {
           requestId,
           status: "timed_out",
@@ -486,7 +486,7 @@ export async function askPeer(
       status: "delivered",
       preSendCursor: preRead?.cursor ?? null,
     };
-    saveRequestRecord(record, env);
+    record = await saveRequestRecordAtomic(record, env);
 
     if (opts.noWait) {
       return {
@@ -654,13 +654,16 @@ async function pollRequestUntilSettled(
         status: "failed",
         error: safeErr,
       };
-      saveRequestRecord(record, opts.env);
+      const winning = await saveRequestRecordAtomic(record, opts.env);
+      if (winning.status === "completed" && winning.replyMarkdown !== undefined) {
+        return formatCompletedOutcome(winning, opts.readOnlyMode, opts.redact);
+      }
       return {
-        requestId: record.requestId,
+        requestId: winning.requestId,
         status: "failed",
-        targetBlockId: record.targetBlockId,
-        targetHarness: record.targetHarness,
-        targetCwd: record.targetCwd,
+        targetBlockId: winning.targetBlockId,
+        targetHarness: winning.targetHarness,
+        targetCwd: winning.targetCwd,
         readOnlyMode: opts.readOnlyMode,
         error: safeErr,
       };
@@ -671,21 +674,28 @@ async function pollRequestUntilSettled(
       sawWorkingTransition = true;
       restingStreak = 0;
       if (record.status !== "running") {
-        record = { ...record, status: "running" };
-        saveRequestRecord(record, opts.env);
+        record = await saveRequestRecordAtomic({ ...record, status: "running" }, opts.env);
+        if (record.status === "completed" && record.replyMarkdown !== undefined) {
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
       }
     } else if (st.isBlocked) {
       const safeBlocked = sanitizeDiagnostic(
         `Target ${record.targetBlockId} blocked mid-turn on user input (kind=${st.blockedKind ?? "unknown"}: ${st.blockedMessage})`,
         opts.redact,
       );
-      record = {
-        ...record,
-        status: "blocked",
-        blockedKind: st.blockedKind,
-        error: safeBlocked,
-      };
-      saveRequestRecord(record, opts.env);
+      record = await saveRequestRecordAtomic(
+        {
+          ...record,
+          status: "blocked",
+          blockedKind: st.blockedKind,
+          error: safeBlocked,
+        },
+        opts.env,
+      );
+      if (record.status === "completed" && record.replyMarkdown !== undefined) {
+        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+      }
       return {
         requestId: record.requestId,
         status: "blocked",
@@ -720,7 +730,7 @@ async function pollRequestUntilSettled(
           status: "failed",
           error: safeOscErr,
         };
-        saveRequestRecord(record, opts.env);
+        record = await saveRequestRecordAtomic(record, opts.env);
         return {
           requestId: record.requestId,
           status: "failed",
@@ -761,7 +771,7 @@ async function pollRequestUntilSettled(
               fidelity: "screen_advisory",
               error: safeTruncErr,
             };
-            saveRequestRecord(record, opts.env);
+            record = await saveRequestRecordAtomic(record, opts.env);
             return {
               requestId: record.requestId,
               status: "failed",
@@ -780,7 +790,7 @@ async function pollRequestUntilSettled(
             fidelity: "screen_advisory",
             replyMarkdown: extracted.trim(),
           };
-          saveRequestRecord(record, opts.env);
+          record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
         }
       }
@@ -805,7 +815,7 @@ async function pollRequestUntilSettled(
         fidelity: "file_drop",
         replyMarkdown: fileReply,
       };
-      saveRequestRecord(record, opts.env);
+      record = await saveRequestRecordAtomic(record, opts.env);
       return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
     }
 
@@ -841,7 +851,7 @@ async function pollRequestUntilSettled(
           txPath = refreshed.path;
           txConfidence = refreshed.confidence;
           record = { ...record, transcriptPath: txPath, transcriptConfidence: txConfidence };
-          saveRequestRecord(record, opts.env);
+          record = await saveRequestRecordAtomic(record, opts.env);
         }
       }
     }
@@ -893,7 +903,7 @@ async function pollRequestUntilSettled(
           fidelity: "structured_transcript",
           replyMarkdown: txState.matchedReplyMarkdown,
         };
-        saveRequestRecord(record, opts.env);
+        record = await saveRequestRecordAtomic(record, opts.env);
         return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
       }
     }
@@ -908,7 +918,10 @@ async function pollRequestUntilSettled(
         status: "failed",
         error: safeOscErr,
       };
-      saveRequestRecord(record, opts.env);
+      record = await saveRequestRecordAtomic(record, opts.env);
+      if (record.status === "completed" && record.replyMarkdown !== undefined) {
+        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+      }
       return {
         requestId: record.requestId,
         status: "failed",
@@ -923,24 +936,19 @@ async function pollRequestUntilSettled(
     await new Promise((r) => setTimeout(r, 450));
   }
 
-  // Bounded wait window expired while peer is still working — preserve any terminal result
-  // recorded concurrently by another waiter before falling back to a resumable handle!
-  const latestSaved = readRequestRecord(record.requestId, opts.env);
-  if (latestSaved?.status === "completed" && latestSaved.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(latestSaved, opts.readOnlyMode, opts.redact);
+  // Bounded wait window expired while peer is still working — atomically preserve any
+  // terminal result recorded concurrently by another waiter or process!
+  const winning = await saveRequestRecordAtomic({ ...record, status: "running" }, opts.env);
+  if (winning.status === "completed" && winning.replyMarkdown !== undefined) {
+    return formatCompletedOutcome(winning, opts.readOnlyMode, opts.redact);
   }
-  record = {
-    ...record,
-    status: "running",
-  };
-  saveRequestRecord(record, opts.env);
   return {
-    requestId: record.requestId,
+    requestId: winning.requestId,
     status: "running",
-    targetBlockId: record.targetBlockId,
-    targetHarness: record.targetHarness,
-    targetCwd: record.targetCwd,
+    targetBlockId: winning.targetBlockId,
+    targetHarness: winning.targetHarness,
+    targetCwd: winning.targetCwd,
     readOnlyMode: opts.readOnlyMode,
-    resumeCommand: `rex-agents wait ${record.requestId} --for 180`,
+    resumeCommand: `rex-agents wait ${winning.requestId} --for 180`,
   };
 }

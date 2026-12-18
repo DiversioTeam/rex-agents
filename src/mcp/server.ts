@@ -13,7 +13,7 @@ import {
   runHeadlessPeer,
   spawnPeerInRex,
 } from "../core/spawn.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import {
   listPaneAliases,
   normalizeAliasName,
@@ -579,7 +579,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         throw new Error(`Invalid split direction "${splitDir}"`);
       }
       const who = rex.whoami();
-      const anchor = host ? undefined : env.REX_BLOCK?.trim() || who.block_id;
+      const isSameLocal = isRexClientSameAsLocal(rex, who);
+      const anchor = isSameLocal ? env.REX_BLOCK?.trim() || who.block_id : undefined;
       const placement = splitDir
         ? (() => {
             if (!anchor) throw new Error("split requires running inside an active local Rex pane ($REX_BLOCK)");
@@ -588,7 +589,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         : {
             kind: "window" as const,
             name: asString(args.window_name),
-            sessionId: host ? undefined : who.session_id,
+            sessionId: isSameLocal ? who.session_id : undefined,
           };
 
       return spawnPeerInRex(rex, deps.registry, {
@@ -651,7 +652,9 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         let blockId: string;
         let harness: string | undefined;
         if (target === "self") {
-          if (host) throw new Error("Cannot bind 'self' on a remote host; pass an explicit target block_id or window label.");
+          if (!isRexClientSameAsLocal(rex, who)) {
+            throw new Error("Cannot bind 'self' on a remote host; pass an explicit target block_id or window label.");
+          }
           const selfBlock = env.REX_BLOCK?.trim() || who.block_id;
           if (!selfBlock) throw new Error("Not running inside an active Rex pane ($REX_BLOCK); pass an explicit target.");
           blockId = selfBlock;

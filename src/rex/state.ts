@@ -484,24 +484,44 @@ export function getReplyFilePath(requestId: string, env?: NodeJS.ProcessEnv): st
 
 const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", "failed", "blocked"]);
 
-export function saveRequestRecord(rec: PeerRequestRecord, env?: NodeJS.ProcessEnv): void {
-  const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
-  const filePath = join(dir, `${safeFileKey(rec.requestId)}.json`);
+function applyRequestRecordTransition(
+  filePath: string,
+  rec: PeerRequestRecord,
+): PeerRequestRecord {
   // Never let a stale update (running timeout, or an overlapping waiter observing pane closure
   // as "failed") overwrite an already-persisted completed reply, nor let a non-terminal status
   // regress an already-terminal record.
   const existing = readJsonIfExists<PeerRequestRecord>(filePath);
   if (existing?.status === "completed" && rec.status !== "completed") {
-    return;
+    return existing;
   }
   if (
     !TERMINAL_REQUEST_STATUSES.has(rec.status) &&
     existing &&
     TERMINAL_REQUEST_STATUSES.has(existing.status)
   ) {
-    return;
+    return existing;
   }
-  writePrivateJson(filePath, { ...rec, updatedAt: new Date().toISOString() });
+  const saved: PeerRequestRecord = { ...rec, updatedAt: new Date().toISOString() };
+  writePrivateJson(filePath, saved);
+  return saved;
+}
+
+export function saveRequestRecord(rec: PeerRequestRecord, env?: NodeJS.ProcessEnv): PeerRequestRecord {
+  const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
+  const filePath = join(dir, `${safeFileKey(rec.requestId)}.json`);
+  return applyRequestRecordTransition(filePath, rec);
+}
+
+export async function saveRequestRecordAtomic(
+  rec: PeerRequestRecord,
+  env?: NodeJS.ProcessEnv,
+): Promise<PeerRequestRecord> {
+  const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
+  const key = safeFileKey(rec.requestId);
+  const lockPath = join(dir, `${key}.lock`);
+  const filePath = join(dir, `${key}.json`);
+  return withFileMutex(lockPath, () => applyRequestRecordTransition(filePath, rec));
 }
 
 export function readRequestRecord(
