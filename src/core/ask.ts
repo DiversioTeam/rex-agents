@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { SubagentPolicy } from "../adapters/types.js";
-import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
@@ -663,6 +663,12 @@ async function pollRequestUntilSettled(
       if (latestSaved?.status === "completed" && latestSaved.replyMarkdown !== undefined) {
         return formatCompletedOutcome(latestSaved, opts.readOnlyMode, opts.redact);
       }
+      // Keep delivered requests resumable across transient Rex socket/network read failures;
+      // only mark terminal `failed` when Rex confirms the block itself no longer exists.
+      if (!isConfirmedBlockMissingError(err)) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
       const safeErr = sanitizeDiagnostic(
         `Target pane ${record.targetBlockId} closed or became unreachable: ${err instanceof Error ? err.message : String(err)}`,
         opts.redact,
@@ -744,30 +750,6 @@ async function pollRequestUntilSettled(
           (record.preSendStatus.rootState !== "error" ||
             st.rootMessage !== record.preSendStatus.rootMessage ||
             (Boolean(st.rootUpdatedAt) && st.rootUpdatedAt !== record.preSendStatus.updatedAt)));
-      if (st.rootState === "error" && isFreshOscError && isQuiescent) {
-        const safeOscErr = sanitizeDiagnostic(
-          `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
-          opts.redact,
-        );
-        record = {
-          ...record,
-          status: "failed",
-          error: safeOscErr,
-        };
-        record = await saveRequestRecordAtomic(record, opts.env);
-        if (record.status === "completed" && record.replyMarkdown !== undefined) {
-          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-        }
-        return {
-          requestId: record.requestId,
-          status: "failed",
-          targetBlockId: record.targetBlockId,
-          targetHarness: record.targetHarness,
-          targetCwd: record.targetCwd,
-          readOnlyMode: opts.readOnlyMode,
-          error: safeOscErr,
-        };
-      }
       if ((isQuiescent || isNonOsc) && st.activeChildTasks.length === 0) {
         let rawScreen: string;
         try {
@@ -794,9 +776,8 @@ async function pollRequestUntilSettled(
         const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
 
         // Remote completion strictly requires BOTH the current request's post-prompt start boundary
-        // AND its standalone reply sentinel. If the sentinel appears without the start boundary,
-        // the capture window truncated the beginning of the answer: fail cleanly so ephemeral panes
-        // stay open for operator inspection rather than discarding the full reply.
+        // AND its standalone reply sentinel. Checking request-specific markers BEFORE attributing a
+        // pane-wide OSC error ensures a later turn's error never hides an earlier turn's complete reply.
         if (sentinelIdx !== -1) {
           if (endMarkerMatch === null) {
             const safeTruncErr = sanitizeDiagnostic(
@@ -833,6 +814,31 @@ async function pollRequestUntilSettled(
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+
+        if (st.rootState === "error" && isFreshOscError && isQuiescent) {
+          const safeOscErr = sanitizeDiagnostic(
+            `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+            opts.redact,
+          );
+          record = {
+            ...record,
+            status: "failed",
+            error: safeOscErr,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          if (record.status === "completed" && record.replyMarkdown !== undefined) {
+            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+          }
+          return {
+            requestId: record.requestId,
+            status: "failed",
+            targetBlockId: record.targetBlockId,
+            targetHarness: record.targetHarness,
+            targetCwd: record.targetCwd,
+            readOnlyMode: opts.readOnlyMode,
+            error: safeOscErr,
+          };
         }
       }
       await new Promise((r) => setTimeout(r, 450));

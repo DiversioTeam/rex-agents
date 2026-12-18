@@ -170,6 +170,36 @@ export function isRexClientSameAsLocal(rex: RexClient, who?: RexWhoami): boolean
   return false;
 }
 
+function extractRexErrorDetail(err: unknown): string {
+  if (err && typeof err === "object") {
+    const stderrVal = (err as { stderr?: unknown }).stderr;
+    if (typeof stderrVal === "string" && stderrVal.trim().length > 0) {
+      return stderrVal.trim();
+    }
+    if (Buffer.isBuffer(stderrVal)) {
+      const text = stderrVal.toString("utf8").trim();
+      if (text.length > 0) return text;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const stripped = msg.replace(/^Command failed:[^\n]*\n?/, "").trim();
+  return stripped || msg;
+}
+
+export function isConfirmedBlockMissingError(err: unknown): boolean {
+  const detail = extractRexErrorDetail(err);
+  if (
+    /\b(host|server|socket|connection|network|dns|timeout|timed out|refused|unreachable|econnreset|econnrefused|epipe|reset)\b/i.test(
+      detail,
+    )
+  ) {
+    return false;
+  }
+  return /\b(block\b[^\n]*\b(not found|does not exist|already closed)|no such block|unknown block)\b/i.test(
+    detail,
+  );
+}
+
 function isExecutable(filePath: string): boolean {
   try {
     accessSync(filePath, constants.X_OK);

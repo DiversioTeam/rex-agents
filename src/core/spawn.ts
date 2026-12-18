@@ -5,7 +5,7 @@ import { inspect } from "node:util";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
-import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   createPreSpawnLease,
@@ -168,34 +168,6 @@ function buildRemoteDirectCommand(
     }
   }
   return [remoteAbsBin, ...rest];
-}
-
-function extractRexStderrOrMessage(err: unknown): string {
-  if (err && typeof err === "object") {
-    const stderrVal = (err as { stderr?: unknown }).stderr;
-    if (typeof stderrVal === "string" && stderrVal.trim().length > 0) {
-      return stderrVal.trim();
-    }
-    if (Buffer.isBuffer(stderrVal)) {
-      const text = stderrVal.toString("utf8").trim();
-      if (text.length > 0) return text;
-    }
-  }
-  const msg = safeErrorMessage(err);
-  // Strip Node execFileSync's "Command failed: <binary> --server <host> ...\n" header so CLI flags
-  // such as `--server` never mask Rex's actual stderr diagnostic.
-  const stripped = msg.replace(/^Command failed:[^\n]*\n?/, "").trim();
-  return stripped || msg;
-}
-
-function isConfirmedBlockMissingError(err: unknown): boolean {
-  const detail = extractRexStderrOrMessage(err);
-  if (/\b(host|server|socket|connection|network|dns|timeout|timed out|refused|unreachable)\b/i.test(detail)) {
-    return false;
-  }
-  return /\b(block\b[^\n]*\b(not found|does not exist|already closed)|no such block|unknown block)\b/i.test(
-    detail,
-  );
 }
 
 export async function spawnPeerInRex(

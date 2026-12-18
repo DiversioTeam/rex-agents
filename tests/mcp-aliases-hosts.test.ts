@@ -1188,6 +1188,77 @@ console.log("{}");
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
 
+    // 3h. Transient `getBlockProcess` socket reset during wait MUST keep the delivered request resumable
+    // so a subsequent wait recovers the completed reply with a single original submission!
+    let transientReadSubmits = 0;
+    remoteRex.onSubmit = (blockId, text) => {
+      transientReadSubmits++;
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\n\nRecovered after transient socket drop.\n${buildReplySentinel(reqId)}\n❯ `,
+      );
+    };
+    const dropReq = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Survive transient process-read drop",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    assert.equal(dropReq.status, "delivered");
+    remoteRex.onGetBlockProcess = () => {
+      throw new Error("read unix /tmp/rex.sock: connection reset by peer (ECONNRESET)");
+    };
+    const firstDropWait = await waitForPeerRequest(remoteRex, registry, dropReq.requestId, {
+      waitMs: 900,
+      env,
+    });
+    assert.equal(firstDropWait.status, "running");
+    assert.ok(firstDropWait.resumeCommand);
+    remoteRex.onGetBlockProcess = undefined;
+    const recoveredDropWait = await waitForPeerRequest(remoteRex, registry, dropReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(recoveredDropWait.status, "completed");
+    assert.equal(recoveredDropWait.replyMarkdown, "Recovered after transient socket drop.");
+    assert.equal(transientReadSubmits, 1, "must recover with a single original submission");
+
+    // 3i. Two-turn precedence: if request A already completed on screen and later turn B triggers a
+    // pane-wide OSC `error` before anyone waits on A, `wait(A)` and `get_result(A)` MUST return A's answer!
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\n\nTurn A exact answer.\n${buildReplySentinel(reqId)}\n[Turn B started and failed]\n❯ `,
+      );
+    };
+    const turnAReq = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Turn A question",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    assert.equal(turnAReq.status, "delivered");
+    // Later turn B fails with pane-wide OSC error before anyone waits on A.
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "error", msg: "turn B API error" },
+    ]);
+    const turnAWait = await waitForPeerRequest(remoteRex, registry, turnAReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(turnAWait.status, "completed");
+    assert.equal(turnAWait.replyMarkdown, "Turn A exact answer.");
+    const turnAStored = getPeerRequestResult(turnAReq.requestId, { env });
+    assert.equal(turnAStored.status, "completed");
+    assert.equal(turnAStored.replyMarkdown, "Turn A exact answer.");
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
+
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
     let capturedEnvelope = "";
