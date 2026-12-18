@@ -315,6 +315,7 @@ export const codexAdapter: HarnessAdapter = {
     let latestAssistantAfterRequest: string | undefined;
     let taskCompletedAfterRequest = false;
     let matchedReplyError: string | undefined;
+    let pendingTurnError: string | undefined;
 
     lines.forEach((line, idx) => {
       let rec: Record<string, unknown>;
@@ -349,7 +350,11 @@ export const codexAdapter: HarnessAdapter = {
             latestAssistantAfterRequest = undefined;
             taskCompletedAfterRequest = false;
             matchedReplyError = undefined;
+            pendingTurnError = undefined;
           } else if (collectingForRequest) {
+            if (!taskCompletedAfterRequest && pendingTurnError) {
+              matchedReplyError = pendingTurnError;
+            }
             collectingForRequest = false;
           }
         } else if (role === "assistant") {
@@ -379,23 +384,30 @@ export const codexAdapter: HarnessAdapter = {
             ) {
               latestAssistantAfterRequest = payload.last_agent_message.trim();
             }
-            taskCompletedAfterRequest = true;
+            if (latestAssistantAfterRequest) {
+              taskCompletedAfterRequest = true;
+              pendingTurnError = undefined;
+            } else if (pendingTurnError) {
+              matchedReplyError = pendingTurnError;
+            } else {
+              taskCompletedAfterRequest = true;
+            }
           }
           collectingForRequest = false;
         }
       } else if (rtype === "event_msg" && (payload.type === "error" || payload.type === "turn_aborted")) {
-        if (payload.type === "turn_aborted") {
-          isIdle = true;
-        }
-        if (collectingForRequest) {
-          const evErr =
-            extractCodexErrorMessage(payload.error) ??
-            extractCodexErrorMessage(payload.message) ??
-            extractCodexErrorMessage(payload.reason);
-          if (evErr) {
-            matchedReplyError = evErr;
+        const evErr =
+          extractCodexErrorMessage(payload.error) ??
+          extractCodexErrorMessage(payload.message) ??
+          extractCodexErrorMessage(payload.reason);
+        if (payload.type === "error") {
+          if (collectingForRequest && evErr) {
+            pendingTurnError = evErr;
           }
-          if (payload.type === "turn_aborted") {
+        } else {
+          isIdle = true;
+          if (collectingForRequest) {
+            matchedReplyError = evErr ?? pendingTurnError ?? "turn aborted";
             collectingForRequest = false;
           }
         }
@@ -424,7 +436,11 @@ export const codexAdapter: HarnessAdapter = {
     if (/Fetching downloads for: codex|Downloading\s+\d/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false, reason: "self_updating" };
     }
-    if (/Update available|1\.\s*Update now|enter continue\s*·\s*esc skip/i.test(tail)) {
+    if (
+      /(?:^|\n)\s*(?:›\s*)?1\.\s*Update now\b|enter continue\s*·\s*esc skip|Update available[\s\S]*?(?:1\.\s*Update now|Skip until next version|enter continue)/i.test(
+        tail,
+      )
+    ) {
       return { state: "dialog_blocked", hasUnsentDraft: false, reason: "update_modal" };
     }
     if (/Allow command|Approve|Do you trust|Press enter to confirm/i.test(tail)) {

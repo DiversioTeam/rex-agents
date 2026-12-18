@@ -939,6 +939,12 @@ test("Paste-wrapped Claude turns, startup modal classifiers, Codex launch flags,
     assert.equal(codexClass.state, "dialog_blocked");
     assert.equal(codexClass.reason, "update_modal");
     assert.equal(codexAdapter.classifyScreen("› 1. Choose an option").state, "unknown");
+    // Normal conversation text mentioning "Update available" above an idle prompt must remain ready!
+    const codexIdleWithUpdateText = [
+      "I noticed an Update available banner in brew output earlier.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    assert.equal(codexAdapter.classifyScreen(codexIdleWithUpdateText).state, "ready");
 
     // 3. Codex rollout task_complete.error surfaces matchedReplyError instead of stalling.
     const codexTx = join(tmp, "rollout-2026-12-18T15-58-53-01a28af3-59aa-72d0-a4d9-ee8b05e4f114.jsonl");
@@ -973,6 +979,127 @@ test("Paste-wrapped Claude turns, startup modal classifiers, Codex launch flags,
     assert.equal(codexRead.matchedRequestTurnSeen, true);
     assert.equal(codexRead.matchedReplyFinalized, false);
     assert.match(codexRead.matchedReplyError ?? "", /hit your usage limit/);
+
+    // 3b. Transient mid-turn event_msg error stays pending until turn finishes:
+    //     - while still in flight: matchedReplyError is undefined
+    //     - if task_complete succeeds with a reply: clears cleanly
+    //     - if task_complete ends with last_agent_message: null: promotes pending error
+    const codexTransientInFlightTx = join(tmp, "rollout-transient-inflight.jsonl");
+    writeFileSync(
+      codexTransientInFlightTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_retry]\nHi" }],
+          },
+        },
+        {
+          type: "event_msg",
+          payload: { type: "error", message: "Transient stream reconnect" },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const inFlightRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexTransientInFlightTx },
+      { requestId: "req_retry" },
+    );
+    assert.equal(inFlightRead.matchedRequestTurnSeen, true);
+    assert.equal(inFlightRead.matchedReplyFinalized, false);
+    assert.equal(inFlightRead.matchedReplyError, undefined, "in-flight transient error must not abort turn early");
+
+    const codexTransientRecoveredTx = join(tmp, "rollout-transient-recovered.jsonl");
+    writeFileSync(
+      codexTransientRecoveredTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_retry]\nHi" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "error", message: "Transient stream reconnect" } },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            phase: "final_answer",
+            content: [{ type: "output_text", text: "Recovered cleanly." }],
+          },
+        },
+        { type: "event_msg", payload: { type: "task_complete", last_agent_message: "Recovered cleanly." } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const recoveredRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexTransientRecoveredTx },
+      { requestId: "req_retry" },
+    );
+    assert.equal(recoveredRead.matchedReplyFinalized, true);
+    assert.equal(recoveredRead.matchedReplyMarkdown, "Recovered cleanly.");
+    assert.equal(recoveredRead.matchedReplyError, undefined);
+
+    const codexTransientFailedTx = join(tmp, "rollout-transient-failed.jsonl");
+    writeFileSync(
+      codexTransientFailedTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_retry]\nHi" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "error", message: "Fatal backend disconnect" } },
+        { type: "event_msg", payload: { type: "task_complete", last_agent_message: null } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const failedAfterErrRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexTransientFailedTx },
+      { requestId: "req_retry" },
+    );
+    assert.equal(failedAfterErrRead.matchedReplyFinalized, false);
+    assert.match(failedAfterErrRead.matchedReplyError ?? "", /Fatal backend disconnect/);
+
+    // 3c. Bare turn_aborted without reason/message still surfaces a non-empty matchedReplyError.
+    const codexBareAbortTx = join(tmp, "rollout-bare-abort.jsonl");
+    writeFileSync(
+      codexBareAbortTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_abort]\nHi" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "turn_aborted" } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const bareAbortRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexBareAbortTx },
+      { requestId: "req_abort" },
+    );
+    assert.equal(bareAbortRead.matchedReplyFinalized, false);
+    assert.equal(bareAbortRead.matchedReplyError, "turn aborted");
 
     // 4. Antigravity workspace trust prompt is classified as dialog_blocked (NOT ready!).
     const agyTrustModal = [
