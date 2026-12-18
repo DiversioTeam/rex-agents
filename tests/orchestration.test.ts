@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AdapterRegistry } from "../src/adapters/registry.js";
+import type { HarnessAdapter } from "../src/adapters/types.js";
 import { askPeer, buildReplySentinel } from "../src/core/ask.js";
 import { AmbiguousTargetError, discoverAgents, resolveTargetPeer } from "../src/core/discovery.js";
+import { fanoutPeers } from "../src/core/fanout.js";
 import { peekPeer } from "../src/core/peek.js";
-import { buildScrubbedHeadlessEnv, closeLeasedPanes } from "../src/core/spawn.js";
+import { buildScrubbedHeadlessEnv, closeLeasedPanes, runHeadlessPeer } from "../src/core/spawn.js";
 import rexAgentsPiExtension from "../src/pi-extension/index.js";
 import type {
   NewPaneResult,
@@ -22,7 +25,7 @@ import type {
   RexWindowSummary,
 } from "../src/rex/client.js";
 import type { Osc7501Record } from "../src/rex/osc.js";
-import { createPreSpawnLease, readPaneRegistration, updateLease } from "../src/rex/state.js";
+import { createPreSpawnLease, getProcessStartSignature, readPaneRegistration, updateLease } from "../src/rex/state.js";
 
 class FakeRexClient implements RexClient {
   readonly binaryPath = "/fake/rex";
@@ -229,6 +232,191 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
     );
     const leasedClose = await closeLeasedPanes(fake, { blockIds: ["block:claude-2"], env });
     assert.deepEqual(leasedClose.closedBlocks, ["block:claude-2"]);
+
+    // Follow-up read-only asks report `enforced_by_lease` ONLY when the lease explicitly recorded
+    // `readOnlyEnforced: true`, never for dangerous leases or legacy leases omitting the field.
+    fake.onSubmit = undefined;
+    const dangerLease = await createPreSpawnLease(
+      {
+        hostId: "host-local",
+        serverInstanceId: "inst-test-1",
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ephemeral: true,
+        permissionProfile: "dangerous",
+        readOnlyEnforced: false,
+      },
+      env,
+    );
+    await updateLease(
+      dangerLease.leaseId,
+      { status: "active", blockId: "block:belka-1", spawnedPid: process.pid },
+      env,
+    );
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--dangerously-skip-permissions", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
+    const dangerRoAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(dangerRoAsk.status, "delivered");
+    assert.equal(dangerRoAsk.readOnlyMode, "advisory");
+
+    await updateLease(dangerLease.leaseId, { status: "released" }, env);
+
+    const legacyLease = await createPreSpawnLease(
+      {
+        hostId: "host-local",
+        serverInstanceId: "inst-test-1",
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      legacyLease.leaseId,
+      { status: "active", blockId: "block:belka-1", spawnedPid: process.pid },
+      env,
+    );
+    const legacyRoAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(legacyRoAsk.status, "delivered");
+    assert.equal(legacyRoAsk.readOnlyMode, "advisory");
+
+    await updateLease(legacyLease.leaseId, { status: "released" }, env);
+
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--permission-mode", "plan", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
+    const enforcedRoLease = await createPreSpawnLease(
+      {
+        hostId: "host-local",
+        serverInstanceId: "inst-test-1",
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ephemeral: true,
+        permissionProfile: "read-only",
+        readOnlyEnforced: true,
+      },
+      env,
+    );
+    await updateLease(
+      enforcedRoLease.leaseId,
+      {
+        status: "active",
+        blockId: "block:belka-1",
+        spawnedPid: process.pid,
+        spawnedStartSig: getProcessStartSignature(process.pid),
+      },
+      env,
+    );
+    const enforcedRoAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(enforcedRoAsk.status, "delivered");
+    assert.equal(enforcedRoAsk.readOnlyMode, "enforced_by_lease");
+
+    // If the original read-only process is replaced (different PID or stale start signature),
+    // the stale lease must drop back to `advisory`.
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid + 99999 },
+      env,
+    );
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--dangerously-skip-permissions", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
+    const replacedPidAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(replacedPidAsk.status, "delivered");
+    assert.equal(replacedPidAsk.readOnlyMode, "advisory");
+
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid, spawnedStartSig: "stale-start-signature" },
+      env,
+    );
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--permission-mode", "plan", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
+    const staleSigAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(staleSigAsk.status, "delivered");
+    assert.equal(staleSigAsk.readOnlyMode, "advisory");
+
+    // Missing or fallback `"alive"` start signature must also fall back to `advisory`
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid, spawnedStartSig: null },
+      env,
+    );
+    const missingSigAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(missingSigAsk.status, "delivered");
+    assert.equal(missingSigAsk.readOnlyMode, "advisory");
+
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid, spawnedStartSig: "alive" },
+      env,
+    );
+    const fallbackAliveSigAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(fallbackAliveSigAsk.status, "delivered");
+    assert.equal(fallbackAliveSigAsk.readOnlyMode, "advisory");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -270,5 +458,329 @@ test("Pi extension stays silent in RPC mode and is idempotent under dual loading
   } finally {
     if (prevBlock === undefined) delete process.env.REX_BLOCK;
     else process.env.REX_BLOCK = prevBlock;
+  }
+});
+
+test("Headless launch and headless fanout refuse unrelated repositories without --allow-cross-repo before launching", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rex-agents-headless-scope-"));
+  const repoA = join(tmp, "repo-a");
+  const repoB = join(tmp, "repo-b");
+  const markerFile = join(tmp, "launched.marker");
+  const prevCwd = process.cwd();
+
+  try {
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repoA });
+    execFileSync("git", ["init", "-q"], { cwd: repoB });
+
+    const stubAdapter: HarnessAdapter = {
+      id: "stub-headless",
+      displayName: "Stub Headless",
+      aliases: [],
+      testedVersions: "1.0.0",
+      capabilities: {
+        interactiveTui: true,
+        headlessExec: true,
+        structuredTranscript: "none",
+        osc7501Support: "none",
+        sameCwdDisambiguation: "none",
+        enforcesReadOnlyFlags: false,
+        enforcesSubagentFlags: false,
+        dangerousMode: {
+          supported: true,
+          enforced: true,
+          interactiveFlags: ["--stub-danger"],
+          headlessFlags: ["--stub-danger"],
+          summary: "Stub dangerous mode.",
+          envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_STUB_HEADLESS",
+        },
+        subagents: {
+          supported: false,
+          callerDelegationHint: "",
+          calleeEncourageHint: "",
+          calleeForbidHint: "",
+        },
+      },
+      detectProcess: () => null,
+      resolveBinary: () => ({ executable: process.execPath, prefixArgs: [], source: "path" }),
+      resolveTranscript: () => ({
+        adapterId: "stub-headless",
+        status: "unavailable",
+        confidence: "none",
+        evidence: "none",
+      }),
+      readTranscript: () => ({ cursor: {}, turns: [], isIdle: true, hasPendingSubagents: false }),
+      classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+      buildInteractiveLaunch: () => ({
+        command: [process.execPath, "-e", "process.exit(0)"],
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+      }),
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: [
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "ran"); console.log("stub-ok");`,
+        ],
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: opts.permissionProfile === "dangerous",
+        dangerousFlagsUsed: opts.permissionProfile === "dangerous" ? ["--stub-danger"] : [],
+        parseOutput: (stdout, _stderr, exitCode) => ({ ok: exitCode === 0, replyMarkdown: stdout.trim() }),
+      }),
+    };
+
+    const noDangerAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-no-danger",
+      displayName: "Stub Without Dangerous",
+      capabilities: {
+        ...stubAdapter.capabilities,
+        dangerousMode: undefined,
+      },
+    };
+
+    const registry = new AdapterRegistry([stubAdapter, noDangerAdapter]);
+    process.chdir(repoA);
+
+    // Unrelated Git repo is rejected before launch
+    await assert.rejects(
+      () =>
+        runHeadlessPeer(registry, {
+          harness: "stub-headless",
+          cwd: repoB,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "stub binary must not execute when cross-repo is rejected");
+
+    // Non-Git parent directory of the caller's Git checkout is also rejected before launch
+    await assert.rejects(
+      () =>
+        runHeadlessPeer(registry, {
+          harness: "stub-headless",
+          cwd: tmp,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "stub binary must not execute in non-Git parent directory");
+
+    // Mixed headless fanout validates all adapters before launching any worker
+    await assert.rejects(
+      () =>
+        fanoutPeers(null as unknown as RexClient, registry, {
+          harnesses: ["stub-headless", "stub-no-danger"],
+          mode: "headless",
+          cwd: repoA,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /does not declare support for --dangerous mode/,
+    );
+    assert.equal(existsSync(markerFile), false, "supported stub must not launch if a sibling fails pre-flight validation");
+
+    await assert.rejects(
+      () =>
+        fanoutPeers(null as unknown as RexClient, registry, {
+          harnesses: ["stub-headless"],
+          mode: "headless",
+          cwd: repoB,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "headless fanout must not execute stub without --allow-cross-repo");
+
+    // An adapter returning an out-of-scope `plan.cwd` (e.g. repoB when caller requested repoA)
+    // must be rejected BEFORE executing the binary unless `allowCrossRepo: true`.
+    const escapingCwdAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-escaping-cwd",
+      displayName: "Stub Escaping Cwd",
+      buildHeadlessExec: (opts) => ({
+        ...stubAdapter.buildHeadlessExec!(opts),
+        cwd: repoB,
+      }),
+    };
+    const escapingRegistry = new AdapterRegistry([escapingCwdAdapter]);
+    await assert.rejects(
+      () =>
+        runHeadlessPeer(escapingRegistry, {
+          harness: "stub-escaping-cwd",
+          cwd: repoA,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "adapter returning out-of-scope plan.cwd must not execute");
+
+    const allowed = await runHeadlessPeer(registry, {
+      harness: "stub-headless",
+      cwd: repoB,
+      prompt: "hello",
+      permissionProfile: "dangerous",
+      allowCrossRepo: true,
+    });
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.dangerousModeApplied, true);
+    assert.equal(existsSync(markerFile), true);
+
+    // If one headless worker's parseOutput throws (with ANSI + synthetic credential) or another throws a
+    // non-Error value (`null`) during launch-plan construction, fanout settles with sanitized diagnostics
+    // and preserves sibling outcomes.
+    const synthToken = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456";
+    const throwingParseAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-parse-throw",
+      displayName: "Stub Parse Throw",
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: ["-e", "console.log('raw-output')"],
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+        parseOutput: () => {
+          throw new Error(`\x1b[31mboom from parseOutput: ${synthToken}\x1b[0m`);
+        },
+      }),
+    };
+    const throwingNullPlanAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-null-throw",
+      displayName: "Stub Null Throw",
+      buildHeadlessExec: () => {
+        throw null;
+      },
+    };
+    const throwingNullProtoAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-null-proto-throw",
+      displayName: "Stub Null-Proto Throw",
+      buildHeadlessExec: () => {
+        throw Object.assign(Object.create(null), { reason: `bad ${synthToken}` });
+      },
+    };
+    const batchRegistry = new AdapterRegistry([
+      stubAdapter,
+      throwingParseAdapter,
+      throwingNullPlanAdapter,
+      throwingNullProtoAdapter,
+    ]);
+    const batchRes = await fanoutPeers(null as unknown as RexClient, batchRegistry, {
+      harnesses: ["stub-headless", "stub-parse-throw", "stub-null-throw", "stub-null-proto-throw"],
+      mode: "headless",
+      cwd: repoA,
+      prompt: "hello",
+      permissionProfile: "read-only",
+    });
+    assert.equal(batchRes.results.length, 4);
+    const okWorker = batchRes.results.find((r) => r.harness === "stub-headless");
+    const badWorker = batchRes.results.find((r) => r.harness === "stub-parse-throw");
+    const nullWorker = batchRes.results.find((r) => r.harness === "stub-null-throw");
+    const nullProtoWorker = batchRes.results.find((r) => r.harness === "stub-null-proto-throw");
+    assert.equal(okWorker?.ok, true);
+    assert.equal(okWorker?.replyMarkdown, "stub-ok");
+    assert.equal(badWorker?.ok, false);
+    assert.match(badWorker?.error ?? "", /boom from parseOutput/);
+    assert.equal(badWorker?.error?.includes(synthToken), false, "default redaction must scrub credentials in error");
+    assert.equal(badWorker?.error?.includes("\x1b"), false, "terminal controls must be stripped from error");
+    assert.equal(nullWorker?.ok, false);
+    assert.equal(nullWorker?.error, "null");
+    assert.equal(nullProtoWorker?.ok, false);
+    assert.ok(nullProtoWorker?.error && nullProtoWorker.error.length > 0);
+    assert.equal(
+      nullProtoWorker?.error?.includes(synthToken),
+      false,
+      "null-prototype thrown object diagnostics must still be redacted",
+    );
+
+    // With `redact: false`, raw error diagnostics preserve the token (still ANSI-stripped)
+    const rawDiag = await runHeadlessPeer(batchRegistry, {
+      harness: "stub-parse-throw",
+      cwd: repoA,
+      prompt: "hello",
+      permissionProfile: "read-only",
+      redact: false,
+    });
+    assert.equal(rawDiag.ok, false);
+    assert.ok(rawDiag.error?.includes(synthToken));
+    assert.equal(rawDiag.error?.includes("\x1b"), false);
+
+    // An early-exiting worker receiving a large stdin prompt must not crash the coordinator with EPIPE;
+    // both the early-exiting worker's failure and the successful sibling's reply are returned.
+    const earlyExitStdinAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-early-exit-stdin",
+      displayName: "Stub Early Exit Stdin",
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: ["-e", "process.stderr.write('early exit\\n'); process.exit(1);"],
+        stdinPrompt: opts.prompt,
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+        parseOutput: (stdout, stderr, exitCode) => ({
+          ok: exitCode === 0,
+          replyMarkdown: stdout.trim(),
+          error: exitCode !== 0 ? stderr.trim() || `exited ${exitCode}` : undefined,
+        }),
+      }),
+    };
+    const earlyExitZeroStdinAdapter: HarnessAdapter = {
+      ...earlyExitStdinAdapter,
+      id: "stub-early-exit-zero-stdin",
+      displayName: "Stub Early Exit Zero Stdin",
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: ["-e", "process.stdout.write('usage\\n'); process.exit(0);"],
+        stdinPrompt: opts.prompt,
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+        parseOutput: (stdout, stderr, exitCode) => ({
+          ok: exitCode === 0,
+          replyMarkdown: stdout.trim(),
+          error: exitCode !== 0 ? stderr.trim() || `exited ${exitCode}` : undefined,
+        }),
+      }),
+    };
+    const epipeRegistry = new AdapterRegistry([stubAdapter, earlyExitStdinAdapter, earlyExitZeroStdinAdapter]);
+    const bigPrompt = "A".repeat(2_000_000);
+    const epipeRes = await fanoutPeers(null as unknown as RexClient, epipeRegistry, {
+      harnesses: ["stub-headless", "stub-early-exit-stdin", "stub-early-exit-zero-stdin"],
+      mode: "headless",
+      cwd: repoA,
+      prompt: bigPrompt,
+      permissionProfile: "read-only",
+    });
+    assert.equal(epipeRes.results.length, 3);
+    const epipeOk = epipeRes.results.find((r) => r.harness === "stub-headless");
+    const epipeFail = epipeRes.results.find((r) => r.harness === "stub-early-exit-stdin");
+    const epipeZeroFail = epipeRes.results.find((r) => r.harness === "stub-early-exit-zero-stdin");
+    assert.equal(epipeOk?.ok, true);
+    assert.equal(epipeOk?.replyMarkdown, "stub-ok");
+    assert.equal(epipeFail?.ok, false);
+    assert.match(epipeFail?.error ?? "", /early exit|exited 1/);
+    assert.equal(epipeZeroFail?.ok, false, "zero-exit worker with EPIPE stdin failure must report ok=false");
+    assert.match(epipeZeroFail?.error ?? "", /stdin delivery failed|EPIPE/i);
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,10 @@
 import { evaluateProgramStatusTree } from "../rex/osc.js";
-import { isSshForeground, matchProcessInHierarchy, resolveHarnessBinary } from "./helpers.js";
+import {
+  isSshForeground,
+  matchProcessInHierarchy,
+  resolveDangerousModeFlags,
+  resolveHarnessBinary,
+} from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
   DetectedHarness,
@@ -31,6 +36,15 @@ export const opencodeAdapter: HarnessAdapter = {
     sameCwdDisambiguation: "heuristic",
     enforcesReadOnlyFlags: false,
     enforcesSubagentFlags: false,
+    dangerousMode: {
+      supported: true,
+      enforced: false,
+      interactiveFlags: [],
+      headlessFlags: [],
+      summary:
+        "No universal CLI bypass flag; uses OpenCode permission config or user override (`REX_AGENTS_DANGEROUS_ARGS_OPENCODE`).",
+      envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_OPENCODE",
+    },
     subagents: {
       supported: true,
       callerDelegationHint:
@@ -115,10 +129,24 @@ export const opencodeAdapter: HarnessAdapter = {
     if (!bin) throw new Error("OpenCode (`opencode`) binary not found");
     const args: string[] = [...bin.prefixArgs];
     if (opts.model) args.push("--model", opts.model);
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
+    if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "opencode",
+        defaultFlags: this.capabilities.dangerousMode?.interactiveFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
+    }
     return {
       command: [bin.executable, ...args],
       readOnlyEnforced: false,
       subagentPolicyEnforced: false,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
     };
   },
 
@@ -127,7 +155,23 @@ export const opencodeAdapter: HarnessAdapter = {
     if (!bin) throw new Error("OpenCode (`opencode`) binary not found");
     const args: string[] = [...bin.prefixArgs, "run", "--format", "json"];
     if (opts.model) args.push("--model", opts.model);
-    args.push(opts.prompt);
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
+    if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "opencode",
+        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
+    }
+    const deliveredPrompt =
+      opts.permissionProfile === "read-only"
+        ? `READ-ONLY REQUEST: Inspect and answer only. Do NOT edit, stage, commit, delete repository files, or run mutating commands.\n\n${opts.prompt}`
+        : opts.prompt;
+    args.push(deliveredPrompt);
 
     return {
       executable: bin.executable,
@@ -135,6 +179,8 @@ export const opencodeAdapter: HarnessAdapter = {
       cwd: opts.cwd,
       readOnlyEnforced: false,
       subagentPolicyEnforced: false,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
       parseOutput(stdout, stderr, exitCode) {
         const textChunks: string[] = [];
         for (const line of stdout.split(/\r?\n/)) {

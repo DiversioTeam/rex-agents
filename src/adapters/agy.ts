@@ -6,6 +6,7 @@ import {
   isSshForeground,
   listOpenFilesForProcessTree,
   matchProcessInHierarchy,
+  resolveDangerousModeFlags,
   resolveHarnessBinary,
 } from "./helpers.js";
 import type {
@@ -54,6 +55,14 @@ export const agyAdapter: HarnessAdapter = {
     sameCwdDisambiguation: "exact",
     enforcesReadOnlyFlags: true,
     enforcesSubagentFlags: false,
+    dangerousMode: {
+      supported: true,
+      enforced: true,
+      interactiveFlags: ["--dangerously-skip-permissions"],
+      headlessFlags: ["--dangerously-skip-permissions"],
+      summary: "Auto-approves all tool permission requests without prompting (`--dangerously-skip-permissions`).",
+      envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_AGY",
+    },
     subagents: {
       supported: true,
       callerDelegationHint:
@@ -318,15 +327,28 @@ export const agyAdapter: HarnessAdapter = {
     if (opts.sessionUuid) args.push(`--conversation=${opts.sessionUuid}`);
     if (opts.model) args.push("--model", opts.model);
     let readOnlyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     if (opts.permissionProfile === "read-only") {
       args.push("--mode", "plan");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "agy",
+        defaultFlags: this.capabilities.dangerousMode?.interactiveFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     return {
       command: [bin.executable, ...args],
       sessionUuid: opts.sessionUuid,
       readOnlyEnforced,
       subagentPolicyEnforced: false,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
     };
   },
 
@@ -337,9 +359,20 @@ export const agyAdapter: HarnessAdapter = {
     if (opts.sessionUuid) args.push("--conversation", opts.sessionUuid);
     if (opts.model) args.push("--model", opts.model);
     let readOnlyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     if (opts.permissionProfile === "read-only") {
       args.push("--mode", "plan");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "agy",
+        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     args.push("-p", opts.prompt);
 
@@ -349,6 +382,8 @@ export const agyAdapter: HarnessAdapter = {
       cwd: opts.cwd,
       readOnlyEnforced,
       subagentPolicyEnforced: false,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
       parseOutput(stdout, stderr, exitCode) {
         const trimmed = stdout.trim();
         try {

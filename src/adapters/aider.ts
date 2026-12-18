@@ -1,4 +1,4 @@
-import { matchProcessInHierarchy, resolveHarnessBinary } from "./helpers.js";
+import { matchProcessInHierarchy, resolveDangerousModeFlags, resolveHarnessBinary } from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
   DetectedHarness,
@@ -33,6 +33,14 @@ export const aiderAdapter: HarnessAdapter = {
     sameCwdDisambiguation: "none",
     enforcesReadOnlyFlags: false,
     enforcesSubagentFlags: true,
+    dangerousMode: {
+      supported: true,
+      enforced: true,
+      interactiveFlags: ["--yes-always"],
+      headlessFlags: ["--yes-always"],
+      summary: "Auto-confirms all edit, shell, and file prompts (`--yes-always`).",
+      envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_AIDER",
+    },
     subagents: {
       supported: false,
       callerDelegationHint: "Aider does not have native subagents; run `rex-agents` via shell commands.",
@@ -98,13 +106,26 @@ export const aiderAdapter: HarnessAdapter = {
     if (!bin) throw new Error("Aider (`aider`) binary not found");
     const args: string[] = [...bin.prefixArgs, "--no-auto-commits"];
     if (opts.model) args.push("--model", opts.model);
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     if (opts.permissionProfile === "read-only") {
       args.push("--chat-mode", "ask");
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "aider",
+        defaultFlags: this.capabilities.dangerousMode?.interactiveFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     return {
       command: [bin.executable, ...args],
       readOnlyEnforced: false,
       subagentPolicyEnforced: true,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
     };
   },
 
@@ -116,11 +137,22 @@ export const aiderAdapter: HarnessAdapter = {
       "--no-auto-commits",
       "--no-pretty",
       "--no-stream",
-      "--restore-chat-history",
-      "false",
-      "--chat-mode",
-      "ask",
+      "--no-restore-chat-history",
     ];
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
+    if (opts.permissionProfile === "read-only") {
+      args.push("--chat-mode", "ask");
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "aider",
+        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
+    }
     if (opts.model) args.push("--model", opts.model);
     args.push("--message", opts.prompt);
 
@@ -130,6 +162,8 @@ export const aiderAdapter: HarnessAdapter = {
       cwd: opts.cwd,
       readOnlyEnforced: false,
       subagentPolicyEnforced: true,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
       parseOutput(stdout, stderr, exitCode) {
         const reply = stdout.trim();
         return {

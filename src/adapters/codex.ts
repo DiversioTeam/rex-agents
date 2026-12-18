@@ -6,6 +6,7 @@ import {
   isSshForeground,
   listOpenFilesForProcessTree,
   matchProcessInHierarchy,
+  resolveDangerousModeFlags,
   resolveHarnessBinary,
 } from "./helpers.js";
 import type {
@@ -125,6 +126,14 @@ export const codexAdapter: HarnessAdapter = {
     sameCwdDisambiguation: "exact",
     enforcesReadOnlyFlags: true,
     enforcesSubagentFlags: false,
+    dangerousMode: {
+      supported: true,
+      enforced: true,
+      interactiveFlags: ["--dangerously-bypass-approvals-and-sandbox"],
+      headlessFlags: ["--dangerously-bypass-approvals-and-sandbox"],
+      summary: "Skips all confirmation prompts and executes commands without sandboxing (`--dangerously-bypass-approvals-and-sandbox`).",
+      envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_CODEX",
+    },
     subagents: {
       supported: true,
       callerDelegationHint:
@@ -393,14 +402,27 @@ export const codexAdapter: HarnessAdapter = {
     const args: string[] = [...bin.prefixArgs, "-C", opts.cwd];
     if (opts.model) args.push("-m", opts.model);
     let readOnlyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     if (opts.permissionProfile === "read-only") {
       args.push("-s", "read-only");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "codex",
+        defaultFlags: this.capabilities.dangerousMode?.interactiveFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     return {
       command: [bin.executable, ...args],
       readOnlyEnforced,
       subagentPolicyEnforced: false,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
     };
   },
 
@@ -410,9 +432,20 @@ export const codexAdapter: HarnessAdapter = {
     const args: string[] = [...bin.prefixArgs, "exec", "--json", "-C", opts.cwd];
     if (opts.model) args.push("-m", opts.model);
     let readOnlyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     if (opts.permissionProfile === "read-only") {
       args.push("--sandbox", "read-only");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "codex",
+        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     args.push("-");
 
@@ -423,6 +456,8 @@ export const codexAdapter: HarnessAdapter = {
       cwd: opts.cwd,
       readOnlyEnforced,
       subagentPolicyEnforced: false,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
       parseOutput(stdout, stderr, exitCode) {
         let lastAgentMessage = "";
         let threadId: string | undefined;

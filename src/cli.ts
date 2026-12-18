@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/helpers.js";
 import { AdapterRegistry } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
@@ -104,20 +105,35 @@ function parseSubagentPolicy(raw: string | undefined): SubagentPolicy {
   throw new Error(`Invalid --subagents value "${raw}" (expected allow | encourage | forbid)`);
 }
 
+function resolveLaunchPermissionProfile(opts: {
+  readOnly: boolean;
+  allowActions: boolean;
+  dangerous: boolean;
+  defaultProfile: PermissionProfile;
+}): PermissionProfile {
+  if (opts.dangerous && opts.readOnly) {
+    throw new Error("Cannot combine --dangerous with --read-only.");
+  }
+  if (opts.dangerous) return "dangerous";
+  if (opts.readOnly) return "read-only";
+  if (opts.allowActions) return "default";
+  return opts.defaultProfile;
+}
+
 function printHelp(): void {
   console.log(`rex-agents — Cross-harness peer discovery, messaging, spawning & fan-out for Rex
 
 Usage:
   rex-agents list [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
   rex-agents peek <target> [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
-  rex-agents ask <target|new:harness> <prompt|--prompt-file <path>|-> [--read-only|--allow-actions]
+  rex-agents ask <target|new:harness> <prompt|--prompt-file <path>|-> [--read-only|--allow-actions|--dangerous]
                  [--subagents allow|encourage|forbid] [--wait <sec>] [--no-wait] [--keep] [--headless] [--json]
   rex-agents wait <request_id> [--for <sec>] [--json]
   rex-agents result <request_id> [--json]
   rex-agents spawn <harness> [--window <name> | --split right|below|left|above] [--cwd <dir>]
-                   [--read-only] [--subagents allow|encourage|forbid] [--model <m>] [--prompt <p>] [--json]
+                   [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--prompt <p>] [--json]
   rex-agents fanout --harnesses claude,codex,agy [--mode pane|headless] [--cwd <dir>]
-                    [--read-only|--allow-actions] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
+                    [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
   rex-agents close [<block_id...> | --mine] [--json]
   rex-agents leases [--json]
   rex-agents adapters [--json]
@@ -151,21 +167,54 @@ async function main(): Promise<void> {
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
         const bin = a.resolveBinary();
+        const declaredDangerous = a.capabilities.dangerousMode;
+        const effectiveDangerous = declaredDangerous
+          ? (() => {
+              const resolvedInteractive = resolveDangerousModeFlags({
+                adapterId: a.id,
+                defaultFlags: declaredDangerous.interactiveFlags,
+              });
+              const resolvedHeadless = resolveDangerousModeFlags({
+                adapterId: a.id,
+                defaultFlags: declaredDangerous.headlessFlags,
+              });
+              return {
+                ...declaredDangerous,
+                enforced: resolvedInteractive.flags.length > 0 || resolvedHeadless.flags.length > 0,
+                interactiveFlags: resolvedInteractive.flags,
+                headlessFlags: resolvedHeadless.flags,
+                source: resolvedInteractive.source,
+              };
+            })()
+          : {
+              supported: false,
+              enforced: false,
+              interactiveFlags: [] as readonly string[],
+              headlessFlags: [] as readonly string[],
+              summary: "Adapter does not declare --dangerous mode support.",
+              envOverrideVar: getDangerousArgsEnvVar(a.id),
+              source: "unsupported" as const,
+            };
         return {
           id: a.id,
           displayName: a.displayName,
           aliases: a.aliases,
           installed: Boolean(bin),
           executable: bin ? [bin.executable, ...bin.prefixArgs].join(" ") : null,
-          capabilities: a.capabilities,
+          capabilities: {
+            ...a.capabilities,
+            dangerousMode: effectiveDangerous,
+          },
         };
       });
       if (jsonOut) {
         console.log(JSON.stringify({ adapters: items, warnings: registry.warnings }, null, 2));
       } else {
         for (const it of items) {
+          const dm = it.capabilities.dangerousMode;
+          const dmLabel = dm.interactiveFlags.length > 0 ? dm.interactiveFlags.join(" ") : "(none/override)";
           console.log(
-            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported}`,
+            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported} | dangerous=${dmLabel}`,
           );
         }
       }
@@ -274,10 +323,19 @@ async function main(): Promise<void> {
       return;
     }
 
-    const rex = new CliRexClient();
+    const allowReadOnlyConflict = flags.booleans.has("--dangerous") && flags.booleans.has("--read-only");
+    if (allowReadOnlyConflict) {
+      throw new Error("Cannot combine --dangerous with --read-only.");
+    }
+
+    let rexInstance: CliRexClient | null = null;
+    const getRex = (): CliRexClient => {
+      if (!rexInstance) rexInstance = new CliRexClient();
+      return rexInstance;
+    };
 
     if (cmd === "leases") {
-      const who = rex.whoami();
+      const who = getRex().whoami();
       const leases = listActiveLeases({ serverInstanceId: who.instance_id });
       if (jsonOut) {
         console.log(JSON.stringify({ leases }, null, 2));
@@ -294,7 +352,7 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "list") {
-      const res = discoverAgents(rex, registry, {
+      const res = discoverAgents(getRex(), registry, {
         sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
         harnessFilter: flags.values.get("--harness"),
         cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
@@ -326,7 +384,7 @@ async function main(): Promise<void> {
     if (cmd === "peek") {
       const target = flags.positionals[0];
       if (!target) throw new Error("Usage: rex-agents peek <target> [--turns N] [--search REGEX]");
-      const res = peekPeer(rex, registry, {
+      const res = peekPeer(getRex(), registry, {
         target,
         maxTurns: flags.values.get("--turns") ? Number(flags.values.get("--turns")) : 6,
         searchRegex: flags.values.get("--search"),
@@ -346,7 +404,7 @@ async function main(): Promise<void> {
     if (cmd === "wait") {
       const reqId = flags.positionals[0];
       if (!reqId) throw new Error("Usage: rex-agents wait <request_id> [--for <sec>]");
-      const out = await waitForPeerRequest(rex, registry, reqId, {
+      const out = await waitForPeerRequest(getRex(), registry, reqId, {
         waitMs: parseSecondsToMs(flags.values.get("--for") ?? flags.values.get("--wait"), 180_000),
         redact: !flags.booleans.has("--raw-unredacted"),
       });
@@ -370,13 +428,19 @@ async function main(): Promise<void> {
       const subagents = parseSubagentPolicy(flags.values.get("--subagents"));
       const allowActions = flags.booleans.has("--allow-actions");
       const explicitReadOnly = flags.booleans.has("--read-only");
+      const dangerous = flags.booleans.has("--dangerous");
       const waitMs = parseSecondsToMs(flags.values.get("--wait"), 240_000);
       const redact = !flags.booleans.has("--raw-unredacted");
 
       // Support `ask new:<harness> "<prompt>"` (visible unfocused pane by default, or --headless)!
       if (target.startsWith("new:")) {
         const harnessName = target.slice(4).trim();
-        const permissionProfile: PermissionProfile = allowActions && !explicitReadOnly ? "default" : "read-only";
+        const permissionProfile = resolveLaunchPermissionProfile({
+          readOnly: explicitReadOnly,
+          allowActions,
+          dangerous,
+          defaultProfile: "read-only",
+        });
         if (flags.booleans.has("--headless") || flags.values.get("--mode") === "headless") {
           const hRes = await runHeadlessPeer(registry, {
             harness: harnessName,
@@ -385,6 +449,7 @@ async function main(): Promise<void> {
             model: flags.values.get("--model"),
             permissionProfile,
             subagentPolicy: subagents,
+            allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
             timeoutMs: waitMs,
             redact,
           });
@@ -400,7 +465,7 @@ async function main(): Promise<void> {
         }
 
         const keep = flags.booleans.has("--keep");
-        const sp = await spawnPeerInRex(rex, registry, {
+        const sp = await spawnPeerInRex(getRex(), registry, {
           harness: harnessName,
           cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
           model: flags.values.get("--model"),
@@ -414,7 +479,7 @@ async function main(): Promise<void> {
         });
         const outcome = sp.initialAskOutcome!;
         if (!keep && outcome.status === "completed") {
-          await closeLeasedPanes(rex, { blockIds: [sp.blockId] });
+          await closeLeasedPanes(getRex(), { blockIds: [sp.blockId] });
         }
         if (jsonOut) {
           console.log(JSON.stringify({ spawnedBlockId: sp.blockId, kept: keep || outcome.status !== "completed", ...outcome }, null, 2));
@@ -427,7 +492,13 @@ async function main(): Promise<void> {
         return;
       }
 
-      const out = await askPeer(rex, registry, {
+      if (dangerous) {
+        throw new Error(
+          "--dangerous only applies when launching new peers (`rex-agents spawn`, `rex-agents ask new:<harness>`, or `rex-agents fanout`). Already-running panes cannot change CLI permission flags retroactively.",
+        );
+      }
+
+      const out = await askPeer(getRex(), registry, {
         target,
         prompt,
         readOnly: allowActions ? false : explicitReadOnly ? true : undefined,
@@ -460,7 +531,7 @@ async function main(): Promise<void> {
       const harnessName = flags.positionals[0];
       if (!harnessName) throw new Error("Usage: rex-agents spawn <harness> [options]");
       const splitDir = flags.values.get("--split") as "right" | "left" | "above" | "below" | undefined;
-      const who = rex.whoami();
+      const who = getRex().whoami();
       const anchor = process.env.REX_BLOCK?.trim() || who.block_id;
 
       const placement = splitDir
@@ -484,12 +555,19 @@ async function main(): Promise<void> {
           ? readPromptArg(flags, 1)
           : undefined;
 
-      const res = await spawnPeerInRex(rex, registry, {
+      const permissionProfile = resolveLaunchPermissionProfile({
+        readOnly: flags.booleans.has("--read-only"),
+        allowActions: flags.booleans.has("--allow-actions"),
+        dangerous: flags.booleans.has("--dangerous"),
+        defaultProfile: "default",
+      });
+
+      const res = await spawnPeerInRex(getRex(), registry, {
         harness: harnessName,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
         placement,
         model: flags.values.get("--model"),
-        permissionProfile: flags.booleans.has("--read-only") ? "read-only" : "default",
+        permissionProfile,
         subagentPolicy: parseSubagentPolicy(flags.values.get("--subagents")),
         ephemeral: flags.booleans.has("--ephemeral"),
         focus: flags.booleans.has("--focus"),
@@ -501,8 +579,11 @@ async function main(): Promise<void> {
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
       } else {
+        const dangerousInfo = res.dangerousModeApplied
+          ? `, dangerousFlags="${res.dangerousFlagsUsed.join(" ")}"`
+          : "";
         console.log(
-          `Spawned ${res.harness} in ${res.blockId} (lease=${res.lease.leaseId}, readOnlyEnforced=${res.readOnlyEnforced})`,
+          `Spawned ${res.harness} in ${res.blockId} (lease=${res.lease.leaseId}, profile=${res.permissionProfile}, readOnlyEnforced=${res.readOnlyEnforced}${dangerousInfo})`,
         );
         if (res.initialAskOutcome?.framedReply) {
           console.log(res.initialAskOutcome.framedReply);
@@ -525,14 +606,19 @@ async function main(): Promise<void> {
         flags.booleans.has("--headless") || flags.values.get("--mode") === "headless"
           ? "headless"
           : "pane";
-      const allowActions = flags.booleans.has("--allow-actions");
+      const permissionProfile = resolveLaunchPermissionProfile({
+        readOnly: flags.booleans.has("--read-only"),
+        allowActions: flags.booleans.has("--allow-actions"),
+        dangerous: flags.booleans.has("--dangerous"),
+        defaultProfile: "read-only",
+      });
 
-      const res = await fanoutPeers(rex, registry, {
+      const res = await fanoutPeers(mode === "headless" ? (null as unknown as CliRexClient) : getRex(), registry, {
         harnesses,
         prompt,
         mode,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
-        permissionProfile: allowActions ? "default" : "read-only",
+        permissionProfile,
         subagents: parseSubagentPolicy(flags.values.get("--subagents")),
         keepPanes: flags.booleans.has("--keep"),
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
@@ -543,6 +629,9 @@ async function main(): Promise<void> {
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
       } else {
+        if (res.advisory) {
+          console.error(`Note: ${res.advisory}`);
+        }
         for (const r of res.results) {
           console.log(
             `\n=== ${r.harness.toUpperCase()} (${r.status}, ${(r.durationMs / 1000).toFixed(1)}s, mode=${r.mode}) ===`,
@@ -559,7 +648,7 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "close") {
-      const res = await closeLeasedPanes(rex, {
+      const res = await closeLeasedPanes(getRex(), {
         blockIds: flags.positionals.length > 0 ? flags.positionals : undefined,
         onlyMine: flags.booleans.has("--mine"),
         includeNeedsHuman: flags.booleans.has("--include-needs-human"),

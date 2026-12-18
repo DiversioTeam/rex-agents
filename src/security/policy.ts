@@ -70,7 +70,8 @@ export function isWithinRepoScope(
   opts: ScopeCheckOptions = {},
 ): boolean {
   if (opts.allowCrossRepo) return true;
-  if (caller.gitWorktreeRoot && target.gitWorktreeRoot) {
+  if (caller.gitWorktreeRoot || target.gitWorktreeRoot) {
+    if (!caller.gitWorktreeRoot || !target.gitWorktreeRoot) return false;
     if (caller.gitWorktreeRoot === target.gitWorktreeRoot) return true;
     if (
       opts.allowSiblingWorktrees &&
@@ -92,6 +93,7 @@ export function isWithinRepoScope(
 const BYPASS_FLAGS = new Set([
   "--dangerously-skip-permissions",
   "--dangerously-bypass-approvals-and-sandbox",
+  "--yes-always",
   "--yolo",
 ]);
 
@@ -121,7 +123,7 @@ export function detectPrivilegePosture(
     if (arg.startsWith("--permission-mode=plan") || arg.startsWith("--mode=plan") || arg.startsWith("--sandbox=read-only")) {
       return "read-only";
     }
-    if (arg.startsWith("--permission-mode=bypassPermissions")) {
+    if (arg.startsWith("--permission-mode=bypassPermissions") || arg.startsWith("--sandbox=danger-full-access")) {
       return "bypass";
     }
   }

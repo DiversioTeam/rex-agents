@@ -1,5 +1,11 @@
 import { evaluateProgramStatusTree } from "../rex/osc.js";
-import { isSshForeground, matchProcessInHierarchy, resolveHarnessBinary } from "./helpers.js";
+import {
+  getDangerousArgsEnvVar,
+  isSshForeground,
+  matchProcessInHierarchy,
+  resolveDangerousModeFlags,
+  resolveHarnessBinary,
+} from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
   DeclarativeAdapterManifest,
@@ -30,6 +36,9 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
   const blockedRe = manifest.dialogBlockedRegex ? new RegExp(manifest.dialogBlockedRegex, "im") : null;
   const oscApps = new Set(manifest.osc7501AppNames ?? []);
   const binSet = new Set(manifest.binaryNames.map((b) => b.toLowerCase()));
+  const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
+  const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
+  const dangerousEnvVar = getDangerousArgsEnvVar(manifest.id);
 
   const adapter: HarnessAdapter = {
     id: manifest.id,
@@ -44,6 +53,18 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       sameCwdDisambiguation: "none",
       enforcesReadOnlyFlags: Boolean(manifest.readOnlyArgs && manifest.readOnlyArgs.length > 0),
       enforcesSubagentFlags: false,
+      dangerousMode: {
+        supported: true,
+        enforced: defaultDangerousInteractive.length > 0 || defaultDangerousHeadless.length > 0,
+        interactiveFlags: defaultDangerousInteractive,
+        headlessFlags: defaultDangerousHeadless,
+        summary:
+          manifest.dangerousModeSummary ??
+          (defaultDangerousInteractive.length > 0
+            ? `Passes manifest dangerousArgs (${defaultDangerousInteractive.join(" ")}); overridable via ${dangerousEnvVar}.`
+            : `No default dangerousArgs in manifest; configure dangerousArgs in JSON or ${dangerousEnvVar}.`),
+        envOverrideVar: dangerousEnvVar,
+      },
       subagents: {
         supported: Boolean(manifest.supportsSubagents),
         callerDelegationHint: "Delegate slow `rex-agents` queries to a worker/subagent when supported.",
@@ -115,41 +136,136 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
     buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
       const bin = this.resolveBinary(opts.env);
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
-      const args = [...bin.prefixArgs, ...(manifest.interactiveArgs ?? [])];
+      const interactiveArgs = manifest.interactiveArgs ?? [];
+      const extraProfileArgs: string[] = [];
       let readOnlyEnforced = false;
+      let dangerousModeApplied = false;
+      let dangerousFlagsUsed: string[] = [];
       if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
-        args.push(...manifest.readOnlyArgs);
+        extraProfileArgs.push(...manifest.readOnlyArgs);
         readOnlyEnforced = true;
+      } else if (opts.permissionProfile === "dangerous") {
+        const resolved = resolveDangerousModeFlags({
+          adapterId: manifest.id,
+          defaultFlags: defaultDangerousInteractive,
+          env: opts.env,
+        });
+        extraProfileArgs.push(...resolved.flags);
+        dangerousFlagsUsed = resolved.flags;
+        dangerousModeApplied = resolved.flags.length > 0;
       }
+      const doubleDashIdx = interactiveArgs.indexOf("--");
+      const args =
+        doubleDashIdx !== -1
+          ? [
+              ...bin.prefixArgs,
+              ...interactiveArgs.slice(0, doubleDashIdx),
+              ...extraProfileArgs,
+              ...interactiveArgs.slice(doubleDashIdx),
+            ]
+          : [...bin.prefixArgs, ...interactiveArgs, ...extraProfileArgs];
       return {
         command: [bin.executable, ...args],
         readOnlyEnforced,
         subagentPolicyEnforced: false,
+        dangerousModeApplied,
+        dangerousFlagsUsed,
       };
     },
   };
 
   if (manifest.headless) {
     const hSpec = manifest.headless;
+    const OPTION_FLAG_RE = /^-{1,2}[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
     adapter.buildHeadlessExec = (opts: HeadlessExecOptions): HeadlessExecPlan => {
       const bin = adapter.resolveBinary(opts.env);
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
-      const args = [...bin.prefixArgs, ...hSpec.args];
+      const extraProfileArgs: string[] = [];
       let readOnlyEnforced = false;
+      let dangerousModeApplied = false;
+      let dangerousFlagsUsed: string[] = [];
       if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
-        args.push(...manifest.readOnlyArgs);
+        extraProfileArgs.push(...manifest.readOnlyArgs);
         readOnlyEnforced = true;
+      } else if (opts.permissionProfile === "dangerous") {
+        const resolved = resolveDangerousModeFlags({
+          adapterId: manifest.id,
+          defaultFlags: defaultDangerousHeadless,
+          env: opts.env,
+        });
+        extraProfileArgs.push(...resolved.flags);
+        dangerousFlagsUsed = resolved.flags;
+        dangerousModeApplied = resolved.flags.length > 0;
       }
-      if (hSpec.promptMode === "last_arg") {
-        args.push(opts.prompt);
+
+      const deliveredPrompt =
+        opts.permissionProfile === "read-only" && !readOnlyEnforced
+          ? `READ-ONLY REQUEST: Inspect and answer only. Do NOT edit, stage, commit, delete repository files, or run mutating commands.\n\n${opts.prompt}`
+          : opts.prompt;
+
+      const args: string[] = [...bin.prefixArgs];
+      const doubleDashIdx = hSpec.args.indexOf("--");
+      const placeholderIdx = hSpec.args.findIndex((token) => token.includes("{prompt}"));
+
+      if (hSpec.promptMode === "stdin") {
+        if (doubleDashIdx !== -1) {
+          args.push(
+            ...hSpec.args.slice(0, doubleDashIdx),
+            ...extraProfileArgs,
+            ...hSpec.args.slice(doubleDashIdx),
+          );
+        } else {
+          args.push(...hSpec.args, ...extraProfileArgs);
+        }
+      } else if (placeholderIdx !== -1) {
+        // Insert profile flags before any `--` end-of-options delimiter, or right before the
+        // prompt argument (and its paired option flag such as `--text {prompt}`), keeping
+        // option/value pairs and `--` operand boundaries intact.
+        let insertBeforeIdx =
+          !(hSpec.args[placeholderIdx] ?? "").startsWith("-") &&
+          placeholderIdx > 0 &&
+          OPTION_FLAG_RE.test(hSpec.args[placeholderIdx - 1] ?? "")
+            ? placeholderIdx - 1
+            : placeholderIdx;
+        if (doubleDashIdx !== -1 && doubleDashIdx < insertBeforeIdx) {
+          insertBeforeIdx = doubleDashIdx;
+        }
+        const substituted = hSpec.args.map((token) =>
+          token.replaceAll("{prompt}", () => deliveredPrompt),
+        );
+        args.push(
+          ...substituted.slice(0, insertBeforeIdx),
+          ...extraProfileArgs,
+          ...substituted.slice(insertBeforeIdx),
+        );
+      } else {
+        // Legacy `promptMode: "last_arg"` without `{prompt}`: place profile flags before any
+        // `--` end-of-options delimiter or trailing option flag expecting the prompt value.
+        const lastToken = hSpec.args[hSpec.args.length - 1] ?? "";
+        const trailingValueFlag = hSpec.args.length > 0 && OPTION_FLAG_RE.test(lastToken);
+        const insertBeforeIdx =
+          doubleDashIdx !== -1
+            ? doubleDashIdx
+            : trailingValueFlag
+              ? hSpec.args.length - 1
+              : hSpec.args.length;
+        args.push(
+          ...hSpec.args.slice(0, insertBeforeIdx),
+          ...extraProfileArgs,
+          ...hSpec.args.slice(insertBeforeIdx),
+          deliveredPrompt,
+        );
       }
+
       return {
         executable: bin.executable,
         args,
-        stdinPrompt: hSpec.promptMode === "stdin" ? opts.prompt : undefined,
+        stdinPrompt: hSpec.promptMode === "stdin" ? deliveredPrompt : undefined,
         cwd: opts.cwd,
         readOnlyEnforced,
         subagentPolicyEnforced: false,
+        dangerousModeApplied,
+        dangerousFlagsUsed,
         parseOutput(stdout, stderr, exitCode) {
           const trimmed = stdout.trim();
           if (hSpec.outputFormat === "json_field" && hSpec.jsonField) {

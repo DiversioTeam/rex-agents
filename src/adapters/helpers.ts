@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { accessSync, constants, existsSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import type { RexBlockProcess, RexProcessEntry } from "../rex/client.js";
@@ -234,4 +243,137 @@ export function listOpenFilesForProcessTree(rootPid: number): string[] {
   }
 
   return [...files];
+}
+
+export function getUserConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
+  return join(xdgConfig, "rex-agents", "config.json");
+}
+
+export function getDangerousArgsEnvVar(adapterId: string): string {
+  const encoded = Array.from(adapterId.toLowerCase(), (ch) =>
+    /^[a-z0-9]$/.test(ch)
+      ? ch.toUpperCase()
+      : `_${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(2, "0")}_`,
+  ).join("");
+  return `REX_AGENTS_DANGEROUS_ARGS_${encoded}`;
+}
+
+/**
+ * Parse a CLI-flag override string into argv tokens without invoking a shell.
+ * Supports either a JSON array of strings (e.g. `["--permission-mode","bypassPermissions"]`)
+ * or whitespace/quote-delimited flags (e.g. `--permission-mode bypassPermissions`).
+ */
+export function parseArgOverrideString(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+        return [...parsed];
+      }
+    } catch {
+      // Fall through to token parsing.
+    }
+  }
+  const tokens: string[] = [];
+  let current = "";
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < trimmed.length) {
+        current += trimmed[++i]!;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+    } else if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+    } else if (ch === "\\" && i + 1 < trimmed.length) {
+      current += trimmed[++i]!;
+      hasToken = true;
+    } else {
+      current += ch;
+      hasToken = true;
+    }
+  }
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+function readUserConfigDangerousArgs(
+  adapterId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] | null {
+  const configPath = getUserConfigPath(env);
+  if (!existsSync(configPath)) return null;
+  try {
+    const st = statSync(configPath);
+    if ((st.mode & 0o022) !== 0) {
+      return null;
+    }
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as {
+      dangerousArgs?: Record<string, unknown>;
+    };
+    const entry = parsed?.dangerousArgs?.[adapterId];
+    if (Array.isArray(entry) && entry.every((item) => typeof item === "string")) {
+      return [...entry];
+    }
+    if (typeof entry === "string") {
+      return parseArgOverrideString(entry);
+    }
+  } catch {
+    // Ignore unreadable or malformed user config.
+  }
+  return null;
+}
+
+/**
+ * Resolve effective dangerous-mode CLI flags for a harness so users can override flags
+ * immediately via env var (`REX_AGENTS_DANGEROUS_ARGS_<ID>`) or `~/.config/rex-agents/config.json`
+ * if an upstream CLI renames or changes its autonomous-mode flags in the future.
+ */
+export function resolveDangerousModeFlags(opts: {
+  adapterId: string;
+  defaultFlags: readonly string[];
+  env?: NodeJS.ProcessEnv;
+}): {
+  flags: string[];
+  source: "env_override" | "user_config" | "default";
+  envOverrideVar: string;
+} {
+  const env = opts.env ?? process.env;
+  const envOverrideVar = getDangerousArgsEnvVar(opts.adapterId);
+  const envVal = env[envOverrideVar];
+  if (envVal !== undefined && envVal.trim().length > 0) {
+    return {
+      flags: parseArgOverrideString(envVal),
+      source: "env_override",
+      envOverrideVar,
+    };
+  }
+  const userArgs = readUserConfigDangerousArgs(opts.adapterId, env);
+  if (userArgs !== null) {
+    return {
+      flags: userArgs,
+      source: "user_config",
+      envOverrideVar,
+    };
+  }
+  return {
+    flags: [...opts.defaultFlags],
+    source: "default",
+    envOverrideVar,
+  };
 }

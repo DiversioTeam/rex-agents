@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
+import { inspect } from "node:util";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { isShellProcessName } from "../adapters/helpers.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
@@ -42,8 +43,11 @@ export interface SpawnResult {
   windowId?: string;
   harness: string;
   cwd: string;
+  permissionProfile: PermissionProfile;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
+  dangerousModeApplied: boolean;
+  dangerousFlagsUsed: readonly string[];
   initialAskOutcome?: AskOutcome;
 }
 
@@ -81,6 +85,30 @@ export function buildScrubbedHeadlessEnv(
   return clean;
 }
 
+export function assertWithinLaunchScope(
+  targetCwd: string,
+  adapterId: string,
+  allowCrossRepo: boolean | undefined,
+  actionLabel: "spawn" | "run headless",
+): void {
+  if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
+    throw new Error(`Working directory does not exist: ${targetCwd}`);
+  }
+
+  const callerRepo = resolveRepoScope(process.cwd());
+  const targetRepo = resolveRepoScope(targetCwd);
+  if (
+    !isWithinRepoScope(callerRepo, targetRepo, {
+      allowCrossRepo: allowCrossRepo ?? false,
+      allowSiblingWorktrees: true,
+    })
+  ) {
+    throw new Error(
+      `Refusing to ${actionLabel} ${adapterId} in outside-repository directory "${targetCwd}" without --allow-cross-repo.`,
+    );
+  }
+}
+
 export async function spawnPeerInRex(
   rex: RexClient,
   registry: AdapterRegistry,
@@ -98,20 +126,12 @@ export async function spawnPeerInRex(
   }
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
-  if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
-    throw new Error(`Spawn working directory does not exist: ${targetCwd}`);
-  }
+  assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
 
-  const callerRepo = resolveRepoScope(process.cwd());
-  const targetRepo = resolveRepoScope(targetCwd);
-  if (
-    !isWithinRepoScope(callerRepo, targetRepo, {
-      allowCrossRepo: opts.allowCrossRepo ?? false,
-      allowSiblingWorktrees: true,
-    })
-  ) {
+  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "default";
+  if (permissionProfile === "dangerous" && !adapter.capabilities.dangerousMode?.supported) {
     throw new Error(
-      `Refusing to spawn ${adapter.id} in outside-repository directory "${targetCwd}" without --allow-cross-repo.`,
+      `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
     );
   }
 
@@ -125,7 +145,6 @@ export async function spawnPeerInRex(
     throw new Error("No active Rex session found to spawn peer pane into.");
   }
 
-  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "default";
   const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
   const plan = adapter.buildInteractiveLaunch({
     cwd: targetCwd,
@@ -154,6 +173,8 @@ export async function spawnPeerInRex(
       ownerBlockId: callerBlockId,
       ephemeral: opts.ephemeral ?? false,
       ownsWindow,
+      permissionProfile,
+      readOnlyEnforced: plan.readOnlyEnforced,
     },
     env,
   );
@@ -323,8 +344,11 @@ export async function spawnPeerInRex(
     windowId: created.window_id,
     harness: adapter.id,
     cwd: targetCwd,
+    permissionProfile,
     readOnlyEnforced: plan.readOnlyEnforced,
     subagentPolicyEnforced: plan.subagentPolicyEnforced,
+    dangerousModeApplied: plan.dangerousModeApplied ?? false,
+    dangerousFlagsUsed: plan.dangerousFlagsUsed ?? [],
     initialAskOutcome,
   };
 }
@@ -333,8 +357,11 @@ export interface HeadlessRunResult {
   harness: string;
   ok: boolean;
   durationMs: number;
+  permissionProfile: PermissionProfile;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
+  dangerousModeApplied: boolean;
+  dangerousFlagsUsed: readonly string[];
   sessionId?: string;
   replyMarkdown: string;
   framedReply: string;
@@ -345,6 +372,30 @@ export interface HeadlessRunResult {
  * Run a one-shot headless peer consultation in an isolated detached POSIX process group,
  * reaping `-pgid` cleanly on timeout or cancellation.
  */
+export function safeErrorMessage(err: unknown): string {
+  try {
+    if (err instanceof Error) return String(err.message);
+    return String(err);
+  } catch {
+    try {
+      return inspect(err, { depth: 1, breakLength: Infinity });
+    } catch {
+      return "Unknown error";
+    }
+  }
+}
+
+export function formatSanitizedError(err: unknown, doRedact: boolean): string {
+  const clean = stripTerminalControls(safeErrorMessage(err));
+  return doRedact ? redactSecrets(clean) : clean;
+}
+
+function formatHeadlessError(raw: string | undefined, doRedact: boolean): string | undefined {
+  if (raw === undefined) return undefined;
+  const clean = stripTerminalControls(raw);
+  return doRedact ? redactSecrets(clean) : clean;
+}
+
 export async function runHeadlessPeer(
   registry: AdapterRegistry,
   opts: {
@@ -354,6 +405,7 @@ export async function runHeadlessPeer(
     model?: string;
     permissionProfile?: PermissionProfile;
     subagentPolicy?: SubagentPolicy;
+    allowCrossRepo?: boolean;
     timeoutMs?: number;
     redact?: boolean;
     env?: NodeJS.ProcessEnv;
@@ -372,14 +424,26 @@ export async function runHeadlessPeer(
   }
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "run headless");
+
+  const effectiveProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
+  if (effectiveProfile === "dangerous" && !adapter.capabilities.dangerousMode?.supported) {
+    throw new Error(
+      `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
+    );
+  }
   const plan = adapter.buildHeadlessExec({
     cwd: targetCwd,
     prompt: opts.prompt,
     model: opts.model,
-    permissionProfile: opts.permissionProfile ?? "read-only",
+    permissionProfile: effectiveProfile,
     subagentPolicy: opts.subagentPolicy ?? "allow",
     env,
   });
+  const effectivePlanCwd = safeRealpath(plan.cwd || targetCwd);
+  assertWithinLaunchScope(effectivePlanCwd, adapter.id, opts.allowCrossRepo, "run headless");
+  const dangerousModeApplied = plan.dangerousModeApplied ?? false;
+  const dangerousFlagsUsed = plan.dangerousFlagsUsed ?? [];
 
   const childEnv = buildScrubbedHeadlessEnv(env, 1);
   const timeoutMs = opts.timeoutMs ?? 240_000;
@@ -387,7 +451,7 @@ export async function runHeadlessPeer(
 
   return new Promise<HeadlessRunResult>((resolvePromise) => {
     const child = spawn(plan.executable, plan.args, {
-      cwd: plan.cwd,
+      cwd: effectivePlanCwd,
       env: childEnv,
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
@@ -397,6 +461,8 @@ export async function runHeadlessPeer(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let stdinDeliveryError: string | undefined;
+    const doRedact = opts.redact !== false;
 
     const killGroup = (sig: NodeJS.Signals) => {
       if (!child.pid) return;
@@ -419,6 +485,19 @@ export async function runHeadlessPeer(
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
+    child.stdout.on("error", () => {
+      // Ignore stream errors; exit/error handlers settle the promise.
+    });
+    child.stderr.on("error", () => {
+      // Ignore stream errors; exit/error handlers settle the promise.
+    });
+    child.stdin.on("error", (err) => {
+      // Record stdin delivery errors (e.g. EPIPE when a worker exits before consuming stdin)
+      // without letting an unhandled stream error crash the coordinator.
+      if (plan.stdinPrompt !== undefined && !stdinDeliveryError) {
+        stdinDeliveryError = formatSanitizedError(err, doRedact);
+      }
+    });
     child.stdout.on("data", (chunk: string) => {
       if (stdout.length < MAX_BYTES) stdout += chunk;
     });
@@ -427,9 +506,19 @@ export async function runHeadlessPeer(
     });
 
     if (plan.stdinPrompt !== undefined) {
-      child.stdin.write(plan.stdinPrompt, "utf8");
+      try {
+        child.stdin.write(plan.stdinPrompt, "utf8");
+      } catch (err: unknown) {
+        if (!stdinDeliveryError) stdinDeliveryError = formatSanitizedError(err, doRedact);
+      }
     }
-    child.stdin.end();
+    try {
+      child.stdin.end();
+    } catch (err: unknown) {
+      if (plan.stdinPrompt !== undefined && !stdinDeliveryError) {
+        stdinDeliveryError = formatSanitizedError(err, doRedact);
+      }
+    }
 
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -437,11 +526,14 @@ export async function runHeadlessPeer(
         harness: adapter.id,
         ok: false,
         durationMs: Date.now() - t0,
+        permissionProfile: effectiveProfile,
         readOnlyEnforced: plan.readOnlyEnforced,
         subagentPolicyEnforced: plan.subagentPolicyEnforced,
+        dangerousModeApplied,
+        dangerousFlagsUsed,
         replyMarkdown: "",
         framedReply: "",
-        error: err.message,
+        error: formatSanitizedError(err, doRedact),
       });
     });
 
@@ -453,8 +545,11 @@ export async function runHeadlessPeer(
           harness: adapter.id,
           ok: false,
           durationMs,
+          permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,
+          dangerousModeApplied,
+          dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
           error: `Timed out after ${Math.round(timeoutMs / 1000)}s`,
@@ -462,29 +557,52 @@ export async function runHeadlessPeer(
         return;
       }
 
-      const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
-      const doRedact = opts.redact !== false;
-      const clean = stripTerminalControls(parsed.replyMarkdown || "");
-      const safeBody = doRedact ? redactSecrets(clean) : clean;
+      try {
+        const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
+        const clean = stripTerminalControls(parsed.replyMarkdown || "");
+        const safeBody = doRedact ? redactSecrets(clean) : clean;
+        const deliveryFailed = Boolean(stdinDeliveryError);
+        const parsedErr = formatHeadlessError(parsed.error, doRedact);
+        const finalError = deliveryFailed
+          ? parsedErr || `Prompt stdin delivery failed (${stdinDeliveryError})`
+          : parsedErr;
 
-      resolvePromise({
-        harness: adapter.id,
-        ok: parsed.ok,
-        durationMs,
-        readOnlyEnforced: plan.readOnlyEnforced,
-        subagentPolicyEnforced: plan.subagentPolicyEnforced,
-        sessionId: parsed.sessionId,
-        replyMarkdown: safeBody,
-        framedReply: frameUntrustedPeerOutput({
+        resolvePromise({
           harness: adapter.id,
-          blockId: "headless",
-          cwd: targetCwd,
-          fidelity: "structured_transcript",
-          content: safeBody,
-          redact: doRedact,
-        }),
-        error: parsed.error,
-      });
+          ok: parsed.ok && !deliveryFailed,
+          durationMs,
+          permissionProfile: effectiveProfile,
+          readOnlyEnforced: plan.readOnlyEnforced,
+          subagentPolicyEnforced: plan.subagentPolicyEnforced,
+          dangerousModeApplied,
+          dangerousFlagsUsed,
+          sessionId: parsed.sessionId,
+          replyMarkdown: safeBody,
+          framedReply: frameUntrustedPeerOutput({
+            harness: adapter.id,
+            blockId: "headless",
+            cwd: effectivePlanCwd,
+            fidelity: "structured_transcript",
+            content: safeBody,
+            redact: doRedact,
+          }),
+          error: finalError,
+        });
+      } catch (err: unknown) {
+        resolvePromise({
+          harness: adapter.id,
+          ok: false,
+          durationMs,
+          permissionProfile: effectiveProfile,
+          readOnlyEnforced: plan.readOnlyEnforced,
+          subagentPolicyEnforced: plan.subagentPolicyEnforced,
+          dangerousModeApplied,
+          dangerousFlagsUsed,
+          replyMarkdown: "",
+          framedReply: "",
+          error: formatSanitizedError(err, doRedact),
+        });
+      }
     });
   });
 }

@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-[Install](#install) · [How It Triggers](#how-it-gets-triggered) · [Progressive Examples](#progressive-examples-in-rex) · [Harnesses](#supported-harnesses) · [CLI Reference](#command-reference) · [Security](#security-and-safety) · [Contributing](./CONTRIBUTING.md) · [Agent Guide](./AGENTS.md)
+[See It in Action](#see-it-in-action) · [Install](#install) · [How It Triggers](#how-it-gets-triggered) · [Progressive Examples](#progressive-examples-in-rex) · [Harnesses](#supported-harnesses) · [CLI Reference](#command-reference) · [Security](#security-and-safety) · [Contributing](./CONTRIBUTING.md) · [Agent Guide](./AGENTS.md)
 
 > For agent-oriented repository commands, invariants, and task routes, see [AGENTS.md](./AGENTS.md).
 
@@ -25,6 +25,23 @@ Without a coordination layer, asking one session to consult another means manual
 - **Collision-free two-way messaging (`ask` / `wait` / `result`):** Enforces a 4-part sendable predicate (live foreground PID check, OSC 7501 status tree, dialog detection, and human draft protection), atomic `A -> B -> C -> A` deadlock detection, and resumable request ledgers.
 - **Parallel multi-harness fan-out (`fanout`):** Boots e.g. `claude,codex,agy` inside one dedicated unfocused Rex tab (`--focus=false`) or `--headless`, runs them concurrently in enforced `--read-only` mode, collects clean markdown replies, and auto-closes temporary panes when done.
 - **Two-sided subagent awareness:** Teaches every harness how to delegate slow peer consultations to its own subagents, and how to encourage or forbid subagents inside the target peer (`--subagents allow|encourage|forbid`).
+- **Opt-in autonomous mode (`--dangerous`):** For multi-agent write/test workflows where per-tool prompts across 3–5 panes would stall parallelism, agents ask the user once—showing exact per-harness flags from `rex-agents adapters`—before passing `--dangerous` (with env/config overrides if upstream CLIs rename flags).
+
+---
+
+## See It in Action
+
+### 1. Discover open agents & peek at a busy tab without interrupting it
+
+<p align="center">
+  <img src="./docs/assets/demo-discover-and-peek.gif" alt="rex-agents list, zero-interruption transcript peek, and adapter capability discovery recorded with asciinema" width="960" />
+</p>
+
+### 2. Parallel 3-harness council review (`fanout`) & opt-in `--dangerous` parallel workers
+
+<p align="center">
+  <img src="./docs/assets/demo-fanout-and-autonomous.gif" alt="rex-agents parallel 3-harness read-only fanout and opt-in --dangerous parallel workers recorded with asciinema" width="960" />
+</p>
 
 ---
 
@@ -196,16 +213,16 @@ Below are six real workflows ordered from a 2-second lookup to full multi-harnes
 
 Run `rex-agents adapters` at any time to see which harnesses are detected on your machine:
 
-| Adapter ID | Harness | OSC 7501 Status | Transcript Reader | Headless Flag Mode | Enforced `--read-only` Flags | Subagents |
-| --- | --- | --- | --- | --- | --- | --- |
-| `claude` | Claude Code | Native | JSONL (`~/.claude/projects/*/<uuid>.jsonl`) | `claude -p --output-format json` | `--permission-mode plan --disallowedTools Edit,Write,NotebookEdit` | Yes (`Agent`) |
-| `codex` | Codex | Native | JSONL (`rollout-*.jsonl`, subagent-filtered + TUI UUIDv7) | `codex exec --json -` | `-s read-only` / `--sandbox read-only` | Yes |
-| `agy` | Antigravity CLI | Native | Dual JSONL (`transcript.jsonl` + `transcript_full.jsonl`) | `agy --output-format json -p` | `--mode plan` | Yes (`invoke_subagent`) |
-| `pi` | Pi (`@earendil-works/pi-coding-agent`) | Native (`1.7+`) | Tree JSONL (`parentId` active-leaf walk) + registry | `pi -p --no-session` | `--tools read,grep,find,ls --exclude-tools edit,write,bash` | Yes (`pi-subagents`) |
-| `opencode` | OpenCode | Native | Reply-file drop contract | `opencode run --format json` | Advisory | Yes |
-| `aider` | Aider | Screen classifier | Shared markdown (reply-file drop contract) | `aider --no-auto-commits --chat-mode ask --message` | Advisory (`--chat-mode ask --no-auto-commits`) | No |
+| Adapter ID | Harness | OSC 7501 Status | Transcript Reader | Headless Flag Mode | Enforced `--read-only` Flags | Opt-In `--dangerous` Flags | Subagents |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `claude` | Claude Code | Native | JSONL (`~/.claude/projects/*/<uuid>.jsonl`) | `claude -p --output-format json` | `--permission-mode plan --disallowedTools Edit,Write,NotebookEdit` | `--dangerously-skip-permissions` | Yes (`Agent`) |
+| `codex` | Codex | Native | JSONL (`rollout-*.jsonl`, subagent-filtered + TUI UUIDv7) | `codex exec --json -` | `-s read-only` / `--sandbox read-only` | `--dangerously-bypass-approvals-and-sandbox` | Yes |
+| `agy` | Antigravity CLI | Native | Dual JSONL (`transcript.jsonl` + `transcript_full.jsonl`) | `agy --output-format json -p` | `--mode plan` | `--dangerously-skip-permissions` | Yes (`invoke_subagent`) |
+| `pi` | Pi (`@earendil-works/pi-coding-agent`) | Native (`1.7+`) | Tree JSONL (`parentId` active-leaf walk) + registry | `pi -p --no-session` | `--tools read,grep,find,ls --exclude-tools edit,write,bash` | `--approve` | Yes (`pi-subagents`) |
+| `opencode` | OpenCode | Native | Reply-file drop contract | `opencode run --format json` | Advisory | Config / `REX_AGENTS_DANGEROUS_ARGS_OPENCODE` | Yes |
+| `aider` | Aider | Screen classifier | Shared markdown (reply-file drop contract) | `aider --no-auto-commits --message` | Advisory (`--chat-mode ask --no-auto-commits`) | `--yes-always` | No |
 
-Need another CLI harness (such as **Goose**, **Gemini CLI**, **Crush**, **Copilot CLI**, or an internal company agent)? Drop a 15-line JSON manifest into `~/.config/rex-agents/adapters/<id>.json` with zero code changes, or contribute a TypeScript adapter via [`CONTRIBUTING.md`](./CONTRIBUTING.md).
+Need another CLI harness (such as **Goose**, **Gemini CLI**, **Crush**, **Copilot CLI**, or an internal company agent)? Drop a 15-line JSON manifest into `~/.config/rex-agents/adapters/<id>.json` with zero code changes, or contribute a TypeScript adapter via [`CONTRIBUTING.md`](./CONTRIBUTING.md). If an upstream CLI ever renames its autonomous-mode flag, override it immediately via `REX_AGENTS_DANGEROUS_ARGS_<ID>` or `~/.config/rex-agents/config.json` without waiting for a release.
 
 ---
 
@@ -222,7 +239,7 @@ rex-agents peek <target> [--turns <n>] [--search <regex>] [--allow-screen] [--al
 
 # Ask an existing peer pane or a fresh peer (`new:<harness>`)
 rex-agents ask <target|new:harness> <prompt|--prompt-file <path>|-> \
-  [--read-only|--allow-actions] [--subagents allow|encourage|forbid] \
+  [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] \
   [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
 
 # Resume waiting or fetch results for long-running requests
@@ -231,11 +248,11 @@ rex-agents result <request_id> [--json]
 
 # Consult multiple harnesses concurrently
 rex-agents fanout --harnesses claude,codex,agy [--mode pane|headless] \
-  [--read-only|--allow-actions] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
+  [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
 
 # Spawn persistent leased panes & safely close them
 rex-agents spawn <harness> [--window <name> | --split right|below|left|above] \
-  [--cwd <dir>] [--read-only] [--subagents allow|encourage|forbid] [--model <m>] [--json]
+  [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
 rex-agents leases [--json]
 rex-agents close [<block_id...> | --mine] [--json]
 
@@ -251,8 +268,8 @@ rex-agents remove [--dry-run] [--json]
 
 ## Security and Safety
 
-1. **Same-repository scope by default:** `list`, `peek`, and `ask` default to your current Git repository root (plus sibling worktrees for `list`/`peek`). Talking across unrelated repositories requires `--allow-cross-repo`.
-2. **Real `--read-only` flag enforcement:** Spawned and headless peers enforce read-only/plan mode using native harness flags and never inherit `--dangerously-skip-permissions`. Unleased human panes running in bypass-permissions mode reject action requests unless `--read-only` (the default for unleased panes) or `--allow-privileged-target` is explicitly set.
+1. **Same-repository scope by default:** `list`, `peek`, `spawn`, and headless `fanout` default to your current Git repository root plus sibling worktrees, while direct `ask` delivery and pane `fanout` (which delivers prompts via `ask`) default to your exact current Git worktree root. Operating across unrelated repositories—or delivering prompts into a sibling worktree—requires `--allow-cross-repo`.
+2. **Scoped `--read-only` defaults & explicit opt-in `--dangerous`:** `ask new:<harness>` and `fanout` request `--read-only` by default (enforced via native harness flags on adapters that support them—`claude`, `codex`, `agy`, `pi`—and advisory on adapters without hard read-only flags such as `opencode` and `aider`). Bare `spawn` uses the harness's default interactive profile (which can be write-capable unless `--read-only` is passed). Neither path ever inherits `--dangerously-skip-permissions` automatically: `--dangerous` is explicit opt-in only (mutually exclusive with `--read-only`), and the `rex-agents` skill instructs agents to confirm with the user once—showing exact flags from `rex-agents adapters --json`—before enabling it. Unleased human panes running in bypass-permissions mode still reject action requests unless `--read-only` (the default for unleased panes) or `--allow-privileged-target` is explicitly set.
 3. **Human pane & draft protection:** `rex-agents close` validates 3-way lease ownership (`serverInstanceId` + `blockId` + `spawnedPid`) and refuses to close human-owned panes. `rex-agents ask` checks the composer before sending and refuses to clobber unsent human draft text.
 4. **Deadlock & fork-bomb prevention:** An atomic wait-for graph (`wait-graph.json`) rejects `A -> B -> C -> A` cycles immediately (`DEADLOCK_CYCLE`), and `REX_AGENTS_DEPTH` (`default max = 1`) blocks recursive cross-harness fan-out loops.
 5. **Secret redaction & untrusted framing:** All peer transcripts and replies are stripped of ANSI/OSC escape sequences, redacted for common secret formats (`sk-*`, `ghp_*`, `github_pat_*`, `xoxb-*`, `AKIA*`, `AIza*`, JWTs, URL credentials, private keys), and wrapped in nonce-tagged `<peer_agent_response trusted="false">` blocks. Coordination state lives under `${XDG_STATE_HOME:-~/.local/state}/rex-agents` with `0700` / `0600` permissions.
