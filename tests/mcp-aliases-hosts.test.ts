@@ -2379,7 +2379,13 @@ console.log("{}");
         host_id: remoteRex.who.host_id,
       });
       remoteRex.processes.set("block:remote-py-decl", {
-        foreground: { pid: 66001, name: "python3", cwd: "/srv/py-app" },
+        foreground: {
+          pid: 66001,
+          name: "python3",
+          path: "/opt/peer/bin/python3",
+          script: "/opt/peer/agent.py",
+          cwd: "/srv/py-app",
+        },
       });
       remoteRex.statuses.set("block:remote-py-decl", []);
       remoteRex.screens.set("block:remote-py-decl", "ready>");
@@ -2393,8 +2399,40 @@ console.log("{}");
     });
     remoteRex.onOpenWindow = prevRemoteOpenWindow;
     assert.deepEqual(capturedPyCmd, ["/opt/peer/bin/python3", "/opt/peer/agent.py", "--interactive"]);
+
+    // An unrelated Python script (`/usr/bin/python3` running `/srv/reports/report.py`) in the same
+    // directory MUST NOT be discovered or selectable as `py-agent`!
+    remoteRex.blocks.push({
+      block_id: "block:remote-py-unrelated",
+      window_id: "window:remote-py-decl",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-py-unrelated", {
+      foreground: {
+        pid: 66002,
+        name: "python3",
+        path: "/usr/bin/python3",
+        script: "/srv/reports/report.py",
+        cwd: "/srv/py-app",
+      },
+    });
+    remoteRex.statuses.set("block:remote-py-unrelated", []);
+    remoteRex.screens.set("block:remote-py-unrelated", "ready>");
+    const pyDisc = discoverAgents(remoteRex, pyDeclReg, {
+      cwdFilter: "/srv/py-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      pyDisc.agents.map((a) => a.blockId),
+      ["block:remote-py-decl"],
+      "interpreter-backed declarative adapter must only discover the configured agent script",
+    );
     await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-py-decl"], env });
-    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-py-decl");
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-py-decl" && b.block_id !== "block:remote-py-unrelated",
+    );
 
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(
@@ -4056,6 +4094,7 @@ if (args.includes("whoami")) {
           "{not-valid-json",
           JSON.stringify([
             { jsonrpc: "2.0", id: 101, method: "ping" },
+            {},
             { jsonrpc: "2.0", method: "notifications/initialized" },
             { jsonrpc: "2.0", id: 102, method: "ping" },
           ]),
@@ -4065,21 +4104,19 @@ if (args.includes("whoami")) {
       child.stdin.end();
     });
 
-    // 6 responses: initialize, null (-32600), [] (-32600), bad json (-32700), batch [101, 102], ping (id 99)!
+    // 6 responses: initialize, null (-32600), [] (-32600), bad json (-32700), batch [101, -32600, 102], ping (id 99)!
     assert.equal(lines.length, 6);
     const parsedFrames = lines.map((l) => JSON.parse(l) as unknown);
     const single = parsedFrames.filter((f): f is { id: number | null; result?: unknown; error?: { code: number } } => !Array.isArray(f));
-    const batch = parsedFrames.find((f): f is Array<{ id: number; result?: unknown }> => Array.isArray(f));
+    const batch = parsedFrames.find((f): f is Array<{ id: number | null; result?: unknown; error?: { code: number } }> => Array.isArray(f));
     assert.equal(single.find((r) => r.id === 1)?.id, 1);
     assert.equal(single.filter((r) => r.error?.code === -32600).length, 2);
     assert.equal(single.filter((r) => r.error?.code === -32700).length, 1);
-    assert.deepEqual(
-      batch?.map((r) => ({ id: r.id, result: r.result })),
-      [
-        { id: 101, result: {} },
-        { id: 102, result: {} },
-      ],
-    );
+    assert.equal(batch?.length, 3);
+    assert.deepEqual(batch?.[0], { jsonrpc: "2.0", id: 101, result: {} });
+    assert.equal(batch?.[1]?.id, null);
+    assert.equal(batch?.[1]?.error?.code, -32600);
+    assert.deepEqual(batch?.[2], { jsonrpc: "2.0", id: 102, result: {} });
     assert.deepEqual(single.find((r) => r.id === 99)?.result, {});
 
     // 8. Real spawned `rex-agents mcp --host mac-mini`: `list_agents(host="all")` and `list_hosts`

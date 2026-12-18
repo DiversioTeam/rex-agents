@@ -21,6 +21,40 @@ import type {
   TranscriptRef,
 } from "./types.js";
 
+const GENERIC_INTERPRETER_NAMES = new Set([
+  "python",
+  "python2",
+  "python3",
+  "node",
+  "nodejs",
+  "bun",
+  "deno",
+  "tsx",
+  "npx",
+  "uv",
+  "ruby",
+  "perl",
+  "php",
+  "java",
+  "dotnet",
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "env",
+]);
+
+function extractConfiguredScript(args?: readonly string[]): string | null {
+  if (!args) return null;
+  for (const arg of args) {
+    const trimmed = arg.trim();
+    if (!trimmed || trimmed.startsWith("-")) continue;
+    return trimmed;
+  }
+  return null;
+}
+
 /**
  * Compile a pure JSON `DeclarativeAdapterManifest` into a full `HarnessAdapter`
  * without executing any untrusted JavaScript code.
@@ -36,13 +70,27 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
   const readyRe = manifest.readyPromptRegex ? new RegExp(manifest.readyPromptRegex, "m") : null;
   const blockedRe = manifest.dialogBlockedRegex ? new RegExp(manifest.dialogBlockedRegex, "im") : null;
   const oscApps = new Set(manifest.osc7501AppNames ?? []);
-  const binSet = new Set<string>();
+  const dedicatedBinSet = new Set<string>();
+  const interpreterBins: Array<{ exactPath?: string; base: string }> = [];
   for (const b of manifest.binaryNames) {
-    const lower = b.toLowerCase();
-    binSet.add(lower);
-    const base = basename(b).toLowerCase();
-    if (base) binSet.add(base);
+    const trimmed = b.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    const base = basename(trimmed).toLowerCase();
+    if (GENERIC_INTERPRETER_NAMES.has(base)) {
+      interpreterBins.push({
+        exactPath: trimmed.startsWith("/") ? lower : undefined,
+        base,
+      });
+    } else {
+      dedicatedBinSet.add(lower);
+      if (base) dedicatedBinSet.add(base);
+    }
   }
+  const configuredScript = extractConfiguredScript(manifest.interactiveArgs);
+  const configuredScriptLower = configuredScript?.toLowerCase() ?? null;
+  const configuredScriptIsAbs = Boolean(configuredScript?.startsWith("/"));
+  const configuredScriptBase = configuredScript ? basename(configuredScript).toLowerCase() : null;
   const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
   const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
   const dangerousEnvVar = getDangerousArgsEnvVar(manifest.id);
@@ -97,9 +145,47 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         return null;
       }
 
-      const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-        tokens.some((t) => binSet.has(t) || [...binSet].some((b) => t.endsWith(`/${b}`))),
-      );
+      const hit = matchProcessInHierarchy(snapshot.process, (tokens, entry) => {
+        const lowerTokens = tokens.map((t) => t.toLowerCase());
+        if (
+          dedicatedBinSet.size > 0 &&
+          lowerTokens.some((t) => dedicatedBinSet.has(t) || [...dedicatedBinSet].some((b) => t.endsWith(`/${b}`)))
+        ) {
+          return true;
+        }
+        if (interpreterBins.length === 0) return false;
+
+        // Interpreter-backed adapters (e.g. python3/node running a configured script) MUST NOT
+        // match arbitrary unrelated interpreter processes; require script identity, OSC app match,
+        // or explicit pane registration alongside the interpreter binary.
+        const entryPath = (entry.invoked_path || entry.path || "").toLowerCase();
+        const entryBase = basename(entry.invoked_path || entry.path || entry.name || "").toLowerCase();
+        const interpreterMatches = interpreterBins.some((ib) =>
+          ib.exactPath
+            ? entryPath
+              ? entryPath === ib.exactPath
+              : entryBase === ib.base
+            : entryBase === ib.base,
+        );
+        if (!interpreterMatches) return false;
+
+        const entryScript = entry.script?.trim().toLowerCase();
+        if (configuredScriptLower) {
+          if (entryScript) {
+            return configuredScriptIsAbs
+              ? entryScript === configuredScriptLower
+              : basename(entryScript) === configuredScriptBase || entryScript === configuredScriptLower;
+          }
+        }
+        const st = evaluateProgramStatusTree(snapshot.statusRecords, entry.pid);
+        if (st.effectiveApp && oscApps.has(st.effectiveApp)) {
+          return true;
+        }
+        if (snapshot.registration?.harness === manifest.id) {
+          return true;
+        }
+        return false;
+      });
       if (!hit) return null;
       return {
         adapterId: manifest.id,

@@ -815,7 +815,6 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     const id = req.id ?? null;
 
     if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
-      if (!hasId) return null;
       return {
         jsonrpc: "2.0",
         id,
