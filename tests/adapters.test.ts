@@ -850,6 +850,27 @@ test("Paste-wrapped Claude turns, startup modal classifiers, Codex launch flags,
       ),
       false,
     );
+    assert.equal(
+      matchesPeerRequestTurn(
+        "<USER_REQUEST>\n/plan [REX-AGENTS PEER REQUEST | request_id=req_agy_plan_1]\nHello\n</USER_REQUEST>",
+        "req_agy_plan_1",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesPeerRequestTurn(
+        "<USER_REQUEST>\n[REX-AGENTS PEER REQUEST | request_id=req_agy_1]\nHello\n</USER_REQUEST>",
+        "req_agy_1",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesPeerRequestTurn(
+        "<USER_REQUEST>\nFollow up on:\n[REX-AGENTS PEER REQUEST | request_id=req_agy_1]\n</USER_REQUEST>",
+        "req_agy_1",
+      ),
+      false,
+    );
 
     const claudeTx = join(tmp, "dd4191c2-494a-47ad-9d11-9b6f8e3aa915.jsonl");
     writeFileSync(
@@ -975,6 +996,41 @@ test("Paste-wrapped Claude turns, startup modal classifiers, Codex launch flags,
     ].join("\n");
     assert.equal(claudeAdapter.classifyScreen(claudeThemeModal).state, "dialog_blocked");
     assert.equal(claudeAdapter.classifyScreen("❯ 1. Option one").state, "unknown");
+
+    // 6. macOS pnpm `#!/bin/sh` wrapper shim for Pi reports foreground `bash`/`/bin/sh` with
+    //    owner-matched Rex OSC 7501 (`app: "pi"`) or resume record (`program: "pi"`).
+    const piShimDetected = piAdapter.detectProcess({
+      blockId: "block:pi-shim",
+      title: "",
+      process: {
+        foreground: {
+          pid: 21311,
+          name: "bash",
+          path: "/bin/bash",
+          argv0: "/bin/sh",
+          cwd: tmp,
+        },
+        ancestors: [],
+      },
+      statusRecords: [
+        {
+          state: "idle",
+          app: "pi",
+          effective_app: "pi",
+          owner: { pid: 21311, name: "bash" },
+        },
+      ],
+      resumeRecords: [
+        {
+          owner: { pid: 21311, name: "bash" },
+          program: "pi",
+          rule: "pi-new",
+          command: ["pi", "--continue"],
+        },
+      ],
+    });
+    assert.equal(piShimDetected?.adapterId, "pi");
+    assert.equal(piShimDetected?.harnessPid, 21311);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

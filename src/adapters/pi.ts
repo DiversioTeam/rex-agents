@@ -142,7 +142,7 @@ export const piAdapter: HarnessAdapter = {
       return null;
     }
 
-    const hit = matchProcessInHierarchy(
+    let hit = matchProcessInHierarchy(
       snapshot.process,
       (tokens, entry) =>
         tokens.some(
@@ -153,6 +153,24 @@ export const piAdapter: HarnessAdapter = {
             /\/pi-\d+\.\d+\.\d+\//.test(t),
         ) || matchesActiveBinaryOverride(entry, snapshot, "pi", "PI_CLI_PATH"),
     );
+
+    // On macOS, pnpm/npm `#!/bin/sh` wrapper shims for `pi` can appear in Rex's process table
+    // with `foreground: { name: "bash", argv0: "/bin/sh" }` even while Pi is actively running,
+    // while Rex's owner-bound OSC 7501 status and resume records confirm `program: "pi"`.
+    if (!hit && snapshot.process.foreground?.pid) {
+      const fg = snapshot.process.foreground;
+      const st = evaluateProgramStatusTree(snapshot.statusRecords, fg.pid);
+      const ownerResume = snapshot.resumeRecords.find(
+        (r) => r.owner?.pid === fg.pid && (r.program === "pi" || r.rule?.startsWith("pi")),
+      );
+      const ownerOscMatch = st.effectiveApp === "pi" && st.rootOwnerPid === fg.pid;
+      if (ownerOscMatch || ownerResume) {
+        hit = {
+          pid: fg.pid,
+          isForegroundItself: true,
+        };
+      }
+    }
     if (!hit) return null;
 
     const resumeRec = snapshot.resumeRecords.find(
@@ -267,6 +285,7 @@ export const piAdapter: HarnessAdapter = {
       message?: {
         role?: string;
         stopReason?: string;
+        errorMessage?: string;
         content?: unknown;
       };
     }
@@ -361,16 +380,22 @@ export const piAdapter: HarnessAdapter = {
             } else {
               latestFinalReply = undefined;
               requestFinalized = false;
-              requestFailureReason = `Pi ended turn without completing (stopReason="${stopReason}")`;
+              const detail = entry.message.errorMessage?.trim();
+              requestFailureReason = detail
+                ? `Pi ended turn without completing (stopReason="${stopReason}"): ${detail}`
+                : `Pi ended turn without completing (stopReason="${stopReason}")`;
             }
           }
         } else if (collectingForRequest && !isSuccessfulFinish) {
           latestFinalReply = undefined;
           requestFinalized = false;
+          const detail = entry.message.errorMessage?.trim();
           requestFailureReason =
             stopReason === "toolUse"
               ? undefined
-              : `Pi ended turn without completing (stopReason="${stopReason}")`;
+              : detail
+                ? `Pi ended turn without completing (stopReason="${stopReason}"): ${detail}`
+                : `Pi ended turn without completing (stopReason="${stopReason}")`;
         }
       } else if (role === "toolResult") {
         isIdle = false;

@@ -6,7 +6,9 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ### Fixed
 
-- Unwrapped Claude Code's leading `<pasted_content ...>` tag in `matchesPeerRequestTurn()` so multi-line pasted peer requests settle immediately when Claude completes its turn instead of polling until `--wait` timeout.
+- Unwrapped leading `<pasted_content ...>` (Claude Code) and `<USER_REQUEST>` + optional slash-mode prefix (Antigravity CLI `--mode plan`) in `matchesPeerRequestTurn()` so completed turns settle immediately instead of polling until `--wait` timeout.
+- Required startup OSC blocked/dialog indicators and shell-drop checks in `waitForOpenedPeerPane()` to persist across consecutive polls (and ignored `#!/bin/sh` wrapper shims during boot), eliminating false startup aborts on Antigravity's transient OAuth flash and pnpm-wrapped `pi` launches.
+- Detected macOS `#!/bin/sh` pnpm-wrapped `pi` panes in `piAdapter.detectProcess()` via owner-matched Rex OSC 7501 (`app: "pi"`) and resume records (`program: "pi"`), and surfaced Pi `errorMessage` details in transcript failures.
 - Passed `-c check_for_update_on_startup=false` on Codex interactive and headless launches and classified Codex's `Update available` modal as `dialog_blocked` (`update_modal`), preventing spawned Codex panes from hanging or self-updating on startup.
 - Classified Antigravity's `"Do you trust the contents of this project?"` workspace prompt (`workspace_trust_dialog`) and Claude Code's onboarding/safety prompts as `dialog_blocked`, preventing selection cursors (`> Yes, ...`, `› 1. ...`, `❯ ✔ ...`) from being misclassified as ready input prompts.
 - Surfaced Codex `event_msg` `task_complete.error` / `error` / `turn_aborted` failures (such as usage limits) in `codexAdapter.readTranscript()`, and aligned local `askPeer` OSC 7501 error detection with `isFreshOscError` plus a redacted screen diagnostic tail so fast turn failures settle immediately.
