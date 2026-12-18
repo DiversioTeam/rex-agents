@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { resolveDangerousModeFlags } from "./adapters/helpers.js";
+import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/helpers.js";
 import { AdapterRegistry } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
@@ -167,21 +167,34 @@ async function main(): Promise<void> {
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
         const bin = a.resolveBinary();
-        const resolvedInteractive = resolveDangerousModeFlags({
-          adapterId: a.id,
-          defaultFlags: a.capabilities.dangerousMode.interactiveFlags,
-        });
-        const resolvedHeadless = resolveDangerousModeFlags({
-          adapterId: a.id,
-          defaultFlags: a.capabilities.dangerousMode.headlessFlags,
-        });
-        const effectiveDangerous = {
-          ...a.capabilities.dangerousMode,
-          enforced: resolvedInteractive.flags.length > 0 || resolvedHeadless.flags.length > 0,
-          interactiveFlags: resolvedInteractive.flags,
-          headlessFlags: resolvedHeadless.flags,
-          source: resolvedInteractive.source,
-        };
+        const declaredDangerous = a.capabilities.dangerousMode;
+        const effectiveDangerous = declaredDangerous
+          ? (() => {
+              const resolvedInteractive = resolveDangerousModeFlags({
+                adapterId: a.id,
+                defaultFlags: declaredDangerous.interactiveFlags,
+              });
+              const resolvedHeadless = resolveDangerousModeFlags({
+                adapterId: a.id,
+                defaultFlags: declaredDangerous.headlessFlags,
+              });
+              return {
+                ...declaredDangerous,
+                enforced: resolvedInteractive.flags.length > 0 || resolvedHeadless.flags.length > 0,
+                interactiveFlags: resolvedInteractive.flags,
+                headlessFlags: resolvedHeadless.flags,
+                source: resolvedInteractive.source,
+              };
+            })()
+          : {
+              supported: false,
+              enforced: false,
+              interactiveFlags: [] as readonly string[],
+              headlessFlags: [] as readonly string[],
+              summary: "Adapter does not declare --dangerous mode support.",
+              envOverrideVar: getDangerousArgsEnvVar(a.id),
+              source: "unsupported" as const,
+            };
         return {
           id: a.id,
           displayName: a.displayName,
@@ -436,6 +449,7 @@ async function main(): Promise<void> {
             model: flags.values.get("--model"),
             permissionProfile,
             subagentPolicy: subagents,
+            allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
             timeoutMs: waitMs,
             redact,
           });

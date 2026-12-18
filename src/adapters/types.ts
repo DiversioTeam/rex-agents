@@ -22,7 +22,7 @@ export interface HarnessCapabilities {
   sameCwdDisambiguation: "exact" | "heuristic" | "none";
   enforcesReadOnlyFlags: boolean;
   enforcesSubagentFlags: boolean;
-  dangerousMode: DangerousModeCapability;
+  dangerousMode?: DangerousModeCapability;
   subagents: {
     supported: boolean;
     callerDelegationHint: string;
@@ -104,8 +104,8 @@ export interface InteractiveLaunchPlan {
   sessionUuid?: string;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
-  dangerousModeApplied: boolean;
-  dangerousFlagsUsed: readonly string[];
+  dangerousModeApplied?: boolean;
+  dangerousFlagsUsed?: readonly string[];
 }
 
 export interface HeadlessExecOptions {
@@ -125,8 +125,8 @@ export interface HeadlessExecPlan {
   cwd: string;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
-  dangerousModeApplied: boolean;
-  dangerousFlagsUsed: readonly string[];
+  dangerousModeApplied?: boolean;
+  dangerousFlagsUsed?: readonly string[];
   parseOutput(stdout: string, stderr: string, exitCode: number): {
     ok: boolean;
     replyMarkdown: string;
@@ -180,6 +180,12 @@ export interface DeclarativeAdapterManifest {
   dangerousHeadlessArgs?: string[];
   dangerousModeSummary?: string;
   headless?: {
+    /**
+     * Arguments passed to the headless command. When `promptMode` is `"last_arg"`,
+     * include `"{prompt}"` (or `...={prompt}`) to pin exact prompt placement;
+     * otherwise the prompt is appended after `args` while keeping any trailing
+     * option flag adjacent to its prompt value.
+     */
     args: string[];
     promptMode: "last_arg" | "stdin";
     outputFormat: "text" | "json_field";

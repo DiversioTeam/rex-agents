@@ -165,15 +165,16 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
 
   if (manifest.headless) {
     const hSpec = manifest.headless;
+    const OPTION_FLAG_RE = /^-{1,2}[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
     adapter.buildHeadlessExec = (opts: HeadlessExecOptions): HeadlessExecPlan => {
       const bin = adapter.resolveBinary(opts.env);
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
-      const args = [...bin.prefixArgs, ...hSpec.args];
+      const extraProfileArgs: string[] = [];
       let readOnlyEnforced = false;
       let dangerousModeApplied = false;
       let dangerousFlagsUsed: string[] = [];
       if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
-        args.push(...manifest.readOnlyArgs);
+        extraProfileArgs.push(...manifest.readOnlyArgs);
         readOnlyEnforced = true;
       } else if (opts.permissionProfile === "dangerous") {
         const resolved = resolveDangerousModeFlags({
@@ -181,13 +182,44 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
           defaultFlags: defaultDangerousHeadless,
           env: opts.env,
         });
-        args.push(...resolved.flags);
+        extraProfileArgs.push(...resolved.flags);
         dangerousFlagsUsed = resolved.flags;
         dangerousModeApplied = resolved.flags.length > 0;
       }
-      if (hSpec.promptMode === "last_arg") {
-        args.push(opts.prompt);
+
+      const args: string[] = [...bin.prefixArgs];
+      const placeholderIdx = hSpec.args.findIndex((token) => token.includes("{prompt}"));
+
+      if (hSpec.promptMode === "stdin") {
+        args.push(...hSpec.args, ...extraProfileArgs);
+      } else if (placeholderIdx !== -1) {
+        // Insert profile flags right before the prompt argument (or before its paired option flag
+        // such as `--text {prompt}`), keeping option/value pairs intact.
+        const insertBeforeIdx =
+          hSpec.args[placeholderIdx] === "{prompt}" &&
+          placeholderIdx > 0 &&
+          OPTION_FLAG_RE.test(hSpec.args[placeholderIdx - 1] ?? "")
+            ? placeholderIdx - 1
+            : placeholderIdx;
+        const substituted = hSpec.args.map((token) => token.replaceAll("{prompt}", opts.prompt));
+        args.push(
+          ...substituted.slice(0, insertBeforeIdx),
+          ...extraProfileArgs,
+          ...substituted.slice(insertBeforeIdx),
+        );
+      } else {
+        // Legacy `promptMode: "last_arg"` without `{prompt}`: if `args` ends with an option flag
+        // that expects the prompt as its value (e.g. `["run", "--text"]`), place profile flags
+        // before that flag so the flag and prompt remain adjacent.
+        const lastToken = hSpec.args[hSpec.args.length - 1] ?? "";
+        const trailingValueFlag = hSpec.args.length > 0 && OPTION_FLAG_RE.test(lastToken);
+        if (trailingValueFlag) {
+          args.push(...hSpec.args.slice(0, -1), ...extraProfileArgs, lastToken, opts.prompt);
+        } else {
+          args.push(...hSpec.args, ...extraProfileArgs, opts.prompt);
+        }
       }
+
       return {
         executable: bin.executable,
         args,

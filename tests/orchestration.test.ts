@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AdapterRegistry } from "../src/adapters/registry.js";
+import type { HarnessAdapter } from "../src/adapters/types.js";
 import { askPeer, buildReplySentinel } from "../src/core/ask.js";
 import { AmbiguousTargetError, discoverAgents, resolveTargetPeer } from "../src/core/discovery.js";
+import { fanoutPeers } from "../src/core/fanout.js";
 import { peekPeer } from "../src/core/peek.js";
-import { buildScrubbedHeadlessEnv, closeLeasedPanes } from "../src/core/spawn.js";
+import { buildScrubbedHeadlessEnv, closeLeasedPanes, runHeadlessPeer } from "../src/core/spawn.js";
 import rexAgentsPiExtension from "../src/pi-extension/index.js";
 import type {
   NewPaneResult,
@@ -270,5 +273,122 @@ test("Pi extension stays silent in RPC mode and is idempotent under dual loading
   } finally {
     if (prevBlock === undefined) delete process.env.REX_BLOCK;
     else process.env.REX_BLOCK = prevBlock;
+  }
+});
+
+test("Headless launch and headless fanout refuse unrelated repositories without --allow-cross-repo before launching", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rex-agents-headless-scope-"));
+  const repoA = join(tmp, "repo-a");
+  const repoB = join(tmp, "repo-b");
+  const markerFile = join(tmp, "launched.marker");
+  const prevCwd = process.cwd();
+
+  try {
+    mkdirSync(repoA, { recursive: true });
+    mkdirSync(repoB, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repoA });
+    execFileSync("git", ["init", "-q"], { cwd: repoB });
+
+    const stubAdapter: HarnessAdapter = {
+      id: "stub-headless",
+      displayName: "Stub Headless",
+      aliases: [],
+      testedVersions: "1.0.0",
+      capabilities: {
+        interactiveTui: true,
+        headlessExec: true,
+        structuredTranscript: "none",
+        osc7501Support: "none",
+        sameCwdDisambiguation: "none",
+        enforcesReadOnlyFlags: false,
+        enforcesSubagentFlags: false,
+        dangerousMode: {
+          supported: true,
+          enforced: true,
+          interactiveFlags: ["--stub-danger"],
+          headlessFlags: ["--stub-danger"],
+          summary: "Stub dangerous mode.",
+          envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_STUB_HEADLESS",
+        },
+        subagents: {
+          supported: false,
+          callerDelegationHint: "",
+          calleeEncourageHint: "",
+          calleeForbidHint: "",
+        },
+      },
+      detectProcess: () => null,
+      resolveBinary: () => ({ executable: process.execPath, prefixArgs: [], source: "path" }),
+      resolveTranscript: () => ({
+        adapterId: "stub-headless",
+        status: "unavailable",
+        confidence: "none",
+        evidence: "none",
+      }),
+      readTranscript: () => ({ cursor: {}, turns: [], isIdle: true, hasPendingSubagents: false }),
+      classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+      buildInteractiveLaunch: () => ({
+        command: [process.execPath, "-e", "process.exit(0)"],
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+      }),
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: [
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "ran"); console.log("stub-ok");`,
+        ],
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: opts.permissionProfile === "dangerous",
+        dangerousFlagsUsed: opts.permissionProfile === "dangerous" ? ["--stub-danger"] : [],
+        parseOutput: (stdout, _stderr, exitCode) => ({ ok: exitCode === 0, replyMarkdown: stdout.trim() }),
+      }),
+    };
+
+    const registry = new AdapterRegistry([stubAdapter]);
+    process.chdir(repoA);
+
+    await assert.rejects(
+      () =>
+        runHeadlessPeer(registry, {
+          harness: "stub-headless",
+          cwd: repoB,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "stub binary must not execute when cross-repo is rejected");
+
+    await assert.rejects(
+      () =>
+        fanoutPeers(null as unknown as RexClient, registry, {
+          harnesses: ["stub-headless"],
+          mode: "headless",
+          cwd: repoB,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "headless fanout must not execute stub without --allow-cross-repo");
+
+    const allowed = await runHeadlessPeer(registry, {
+      harness: "stub-headless",
+      cwd: repoB,
+      prompt: "hello",
+      permissionProfile: "dangerous",
+      allowCrossRepo: true,
+    });
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.dangerousModeApplied, true);
+    assert.equal(existsSync(markerFile), true);
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

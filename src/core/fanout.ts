@@ -91,6 +91,7 @@ export async function fanoutPeers(
           prompt: opts.prompt,
           permissionProfile,
           subagentPolicy: subagents,
+          allowCrossRepo: opts.allowCrossRepo,
           timeoutMs,
           redact: opts.redact,
           env,

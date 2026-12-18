@@ -16,9 +16,10 @@ Run `rex-agents adapters` (or `rex-agents adapters --json`) or `rex-agents docto
 Upstream CLIs occasionally rename autonomous-mode flags. You can override any harness's `--dangerous` flags immediately without upgrading `rex-agents` using either:
 
 1. **Environment variable (`REX_AGENTS_DANGEROUS_ARGS_<ID>`):**
+   Overrides apply to both interactive and headless launches, so choose flags accepted in both command positions:
    ```bash
    export REX_AGENTS_DANGEROUS_ARGS_CLAUDE="--permission-mode bypassPermissions"
-   export REX_AGENTS_DANGEROUS_ARGS_CODEX='["--sandbox","danger-full-access","-a","never"]'
+   export REX_AGENTS_DANGEROUS_ARGS_CODEX='["--sandbox","danger-full-access"]'
    ```
 2. **User config file (`~/.config/rex-agents/config.json`, mode `0600` — group/world-writable files are ignored):**
    ```json
@@ -48,7 +49,7 @@ Any engineer can register an additional CLI harness locally without editing `@di
   "dangerousArgs": ["--auto-approve"],
   "dangerousModeSummary": "Auto-approves tool executions via `--auto-approve`.",
   "headless": {
-    "args": ["run", "--text"],
+    "args": ["run", "--text", "{prompt}"],
     "promptMode": "last_arg",
     "outputFormat": "text"
   },

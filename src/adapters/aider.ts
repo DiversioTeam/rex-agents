@@ -113,7 +113,7 @@ export const aiderAdapter: HarnessAdapter = {
     } else if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "aider",
-        defaultFlags: this.capabilities.dangerousMode.interactiveFlags,
+        defaultFlags: this.capabilities.dangerousMode?.interactiveFlags ?? [],
         env: opts.env,
       });
       args.push(...resolved.flags);
@@ -137,8 +137,7 @@ export const aiderAdapter: HarnessAdapter = {
       "--no-auto-commits",
       "--no-pretty",
       "--no-stream",
-      "--restore-chat-history",
-      "false",
+      "--no-restore-chat-history",
     ];
     let dangerousModeApplied = false;
     let dangerousFlagsUsed: string[] = [];
@@ -147,7 +146,7 @@ export const aiderAdapter: HarnessAdapter = {
     } else if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "aider",
-        defaultFlags: this.capabilities.dangerousMode.headlessFlags,
+        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
         env: opts.env,
       });
       args.push(...resolved.flags);

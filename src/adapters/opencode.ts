@@ -134,7 +134,7 @@ export const opencodeAdapter: HarnessAdapter = {
     if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "opencode",
-        defaultFlags: this.capabilities.dangerousMode.interactiveFlags,
+        defaultFlags: this.capabilities.dangerousMode?.interactiveFlags ?? [],
         env: opts.env,
       });
       args.push(...resolved.flags);
@@ -160,7 +160,7 @@ export const opencodeAdapter: HarnessAdapter = {
     if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "opencode",
-        defaultFlags: this.capabilities.dangerousMode.headlessFlags,
+        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
         env: opts.env,
       });
       args.push(...resolved.flags);

@@ -11,6 +11,9 @@ import { codexAdapter } from "../src/adapters/codex.js";
 import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
 import { opencodeAdapter } from "../src/adapters/opencode.js";
 import { piAdapter } from "../src/adapters/pi.js";
+import { AdapterRegistry } from "../src/adapters/registry.js";
+import type { HarnessAdapter } from "../src/adapters/types.js";
+import { runHeadlessPeer } from "../src/core/spawn.js";
 import { compareSemverDesc, parseArgOverrideString, resolveDangerousModeFlags, verifyAdapterConformance } from "../src/sdk.js";
 import { detectPrivilegePosture } from "../src/security/policy.js";
 
@@ -368,11 +371,14 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
         }
         if (adapter.id === "aider") {
           assert.equal(hDanger.args.includes("ask"), false, "aider dangerous headless must not force ask mode");
+          assert.ok(hDanger.args.includes("--no-restore-chat-history"), "aider headless must pass --no-restore-chat-history");
+          assert.equal(hDanger.args.includes("--restore-chat-history"), false);
+          assert.equal(hDanger.args.includes("false"), false, "aider must not pass positional false filename");
         }
       }
     }
 
-    // Declarative JSON adapter supports dangerousArgs & dangerousHeadlessArgs
+    // Declarative JSON adapter supports dangerousArgs & dangerousHeadlessArgs without splitting flag/value pairs
     const goose = createDeclarativeAdapter({
       schemaVersion: 1,
       id: "goose",
@@ -380,7 +386,7 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
       binaryNames: ["goose"],
       dangerousArgs: ["--auto-approve"],
       dangerousHeadlessArgs: ["--auto-approve", "--no-confirm"],
-      headless: { args: ["run"], promptMode: "last_arg", outputFormat: "text" },
+      headless: { args: ["run", "--text", "{prompt}"], promptMode: "last_arg", outputFormat: "text" },
     });
     const gInt = goose.buildInteractiveLaunch({
       cwd: tmp,
@@ -391,12 +397,31 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
     assert.deepEqual(gInt.dangerousFlagsUsed, ["--auto-approve"]);
     const gHead = goose.buildHeadlessExec!({
       cwd: tmp,
-      prompt: "test",
+      prompt: "hello",
       permissionProfile: "dangerous",
       subagentPolicy: "allow",
       env: baseEnv,
     });
     assert.deepEqual(gHead.dangerousFlagsUsed, ["--auto-approve", "--no-confirm"]);
+    assert.deepEqual(gHead.args, ["run", "--auto-approve", "--no-confirm", "--text", "hello"]);
+
+    // Legacy declarative manifest without `{prompt}` keeps trailing `--text` adjacent to prompt
+    const gooseLegacy = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "goose-legacy",
+      displayName: "Goose Legacy",
+      binaryNames: ["goose"],
+      dangerousArgs: ["--auto-approve"],
+      headless: { args: ["run", "--text"], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const gLegacyHead = gooseLegacy.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "hello",
+      permissionProfile: "dangerous",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.deepEqual(gLegacyHead.args, ["run", "--auto-approve", "--text", "hello"]);
 
     // Override precedence: env var > mode-0600 config.json > default; world-writable config ignored
     const xdgDir = join(tmp, "xdg");
@@ -466,4 +491,75 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("Pre-change SDK HarnessAdapter without dangerousMode metadata remains compatible and rejects --dangerous explicitly", async () => {
+  const legacyAdapter: HarnessAdapter = {
+    id: "legacy-sdk",
+    displayName: "Legacy SDK Harness",
+    aliases: [],
+    testedVersions: "0.1.0",
+    capabilities: {
+      interactiveTui: true,
+      headlessExec: true,
+      structuredTranscript: "none",
+      osc7501Support: "none",
+      sameCwdDisambiguation: "none",
+      enforcesReadOnlyFlags: false,
+      enforcesSubagentFlags: false,
+      subagents: {
+        supported: false,
+        callerDelegationHint: "",
+        calleeEncourageHint: "",
+        calleeForbidHint: "",
+      },
+    },
+    detectProcess: () => null,
+    resolveBinary: () => ({ executable: process.execPath, prefixArgs: [], source: "path" }),
+    resolveTranscript: () => ({
+      adapterId: "legacy-sdk",
+      status: "unavailable",
+      confidence: "none",
+      evidence: "none",
+    }),
+    readTranscript: () => ({ cursor: {}, turns: [], isIdle: true, hasPendingSubagents: false }),
+    classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+    buildInteractiveLaunch: () => ({
+      command: [process.execPath, "-e", "process.exit(0)"],
+      readOnlyEnforced: false,
+      subagentPolicyEnforced: false,
+    }),
+    buildHeadlessExec: (opts) => ({
+      executable: process.execPath,
+      args: ["-e", "console.log('legacy-ok')"],
+      cwd: opts.cwd,
+      readOnlyEnforced: false,
+      subagentPolicyEnforced: false,
+      parseOutput: (stdout, _stderr, exitCode) => ({ ok: exitCode === 0, replyMarkdown: stdout.trim() }),
+    }),
+  };
+
+  const registry = new AdapterRegistry([legacyAdapter]);
+
+  const roRes = await runHeadlessPeer(registry, {
+    harness: "legacy-sdk",
+    cwd: process.cwd(),
+    prompt: "ping",
+    permissionProfile: "read-only",
+  });
+  assert.equal(roRes.ok, true);
+  assert.equal(roRes.replyMarkdown, "legacy-ok");
+  assert.equal(roRes.dangerousModeApplied, false);
+  assert.deepEqual(roRes.dangerousFlagsUsed, []);
+
+  await assert.rejects(
+    () =>
+      runHeadlessPeer(registry, {
+        harness: "legacy-sdk",
+        cwd: process.cwd(),
+        prompt: "ping",
+        permissionProfile: "dangerous",
+      }),
+    /does not declare support for --dangerous mode/,
+  );
 });

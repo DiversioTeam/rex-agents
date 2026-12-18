@@ -399,7 +399,7 @@ export const piAdapter: HarnessAdapter = {
     } else if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "pi",
-        defaultFlags: this.capabilities.dangerousMode.interactiveFlags,
+        defaultFlags: this.capabilities.dangerousMode?.interactiveFlags ?? [],
         env: opts.env,
       });
       args.push(...resolved.flags);
@@ -443,7 +443,7 @@ export const piAdapter: HarnessAdapter = {
     } else if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "pi",
-        defaultFlags: this.capabilities.dangerousMode.headlessFlags,
+        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
         env: opts.env,
       });
       args.push(...resolved.flags);

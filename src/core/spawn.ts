@@ -84,6 +84,30 @@ export function buildScrubbedHeadlessEnv(
   return clean;
 }
 
+function assertWithinLaunchScope(
+  targetCwd: string,
+  adapterId: string,
+  allowCrossRepo: boolean | undefined,
+  actionLabel: "spawn" | "run headless",
+): void {
+  if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
+    throw new Error(`Working directory does not exist: ${targetCwd}`);
+  }
+
+  const callerRepo = resolveRepoScope(process.cwd());
+  const targetRepo = resolveRepoScope(targetCwd);
+  if (
+    !isWithinRepoScope(callerRepo, targetRepo, {
+      allowCrossRepo: allowCrossRepo ?? false,
+      allowSiblingWorktrees: true,
+    })
+  ) {
+    throw new Error(
+      `Refusing to ${actionLabel} ${adapterId} in outside-repository directory "${targetCwd}" without --allow-cross-repo.`,
+    );
+  }
+}
+
 export async function spawnPeerInRex(
   rex: RexClient,
   registry: AdapterRegistry,
@@ -101,20 +125,12 @@ export async function spawnPeerInRex(
   }
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
-  if (!existsSync(targetCwd) || !statSync(targetCwd).isDirectory()) {
-    throw new Error(`Spawn working directory does not exist: ${targetCwd}`);
-  }
+  assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
 
-  const callerRepo = resolveRepoScope(process.cwd());
-  const targetRepo = resolveRepoScope(targetCwd);
-  if (
-    !isWithinRepoScope(callerRepo, targetRepo, {
-      allowCrossRepo: opts.allowCrossRepo ?? false,
-      allowSiblingWorktrees: true,
-    })
-  ) {
+  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "default";
+  if (permissionProfile === "dangerous" && !adapter.capabilities.dangerousMode?.supported) {
     throw new Error(
-      `Refusing to spawn ${adapter.id} in outside-repository directory "${targetCwd}" without --allow-cross-repo.`,
+      `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
     );
   }
 
@@ -128,7 +144,6 @@ export async function spawnPeerInRex(
     throw new Error("No active Rex session found to spawn peer pane into.");
   }
 
-  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "default";
   const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
   const plan = adapter.buildInteractiveLaunch({
     cwd: targetCwd,
@@ -329,8 +344,8 @@ export async function spawnPeerInRex(
     permissionProfile,
     readOnlyEnforced: plan.readOnlyEnforced,
     subagentPolicyEnforced: plan.subagentPolicyEnforced,
-    dangerousModeApplied: plan.dangerousModeApplied,
-    dangerousFlagsUsed: plan.dangerousFlagsUsed,
+    dangerousModeApplied: plan.dangerousModeApplied ?? false,
+    dangerousFlagsUsed: plan.dangerousFlagsUsed ?? [],
     initialAskOutcome,
   };
 }
@@ -363,6 +378,7 @@ export async function runHeadlessPeer(
     model?: string;
     permissionProfile?: PermissionProfile;
     subagentPolicy?: SubagentPolicy;
+    allowCrossRepo?: boolean;
     timeoutMs?: number;
     redact?: boolean;
     env?: NodeJS.ProcessEnv;
@@ -381,7 +397,14 @@ export async function runHeadlessPeer(
   }
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "run headless");
+
   const effectiveProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
+  if (effectiveProfile === "dangerous" && !adapter.capabilities.dangerousMode?.supported) {
+    throw new Error(
+      `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
+    );
+  }
   const plan = adapter.buildHeadlessExec({
     cwd: targetCwd,
     prompt: opts.prompt,
@@ -390,6 +413,8 @@ export async function runHeadlessPeer(
     subagentPolicy: opts.subagentPolicy ?? "allow",
     env,
   });
+  const dangerousModeApplied = plan.dangerousModeApplied ?? false;
+  const dangerousFlagsUsed = plan.dangerousFlagsUsed ?? [];
 
   const childEnv = buildScrubbedHeadlessEnv(env, 1);
   const timeoutMs = opts.timeoutMs ?? 240_000;
@@ -450,8 +475,8 @@ export async function runHeadlessPeer(
         permissionProfile: effectiveProfile,
         readOnlyEnforced: plan.readOnlyEnforced,
         subagentPolicyEnforced: plan.subagentPolicyEnforced,
-        dangerousModeApplied: plan.dangerousModeApplied,
-        dangerousFlagsUsed: plan.dangerousFlagsUsed,
+        dangerousModeApplied,
+        dangerousFlagsUsed,
         replyMarkdown: "",
         framedReply: "",
         error: err.message,
@@ -469,8 +494,8 @@ export async function runHeadlessPeer(
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,
-          dangerousModeApplied: plan.dangerousModeApplied,
-          dangerousFlagsUsed: plan.dangerousFlagsUsed,
+          dangerousModeApplied,
+          dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
           error: `Timed out after ${Math.round(timeoutMs / 1000)}s`,
@@ -490,8 +515,8 @@ export async function runHeadlessPeer(
         permissionProfile: effectiveProfile,
         readOnlyEnforced: plan.readOnlyEnforced,
         subagentPolicyEnforced: plan.subagentPolicyEnforced,
-        dangerousModeApplied: plan.dangerousModeApplied,
-        dangerousFlagsUsed: plan.dangerousFlagsUsed,
+        dangerousModeApplied,
+        dangerousFlagsUsed,
         sessionId: parsed.sessionId,
         replyMarkdown: safeBody,
         framedReply: frameUntrustedPeerOutput({
