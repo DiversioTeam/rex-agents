@@ -483,6 +483,16 @@ export async function runHeadlessPeer(
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
+    child.stdout.on("error", () => {
+      // Ignore stream errors; exit/error handlers settle the promise.
+    });
+    child.stderr.on("error", () => {
+      // Ignore stream errors; exit/error handlers settle the promise.
+    });
+    child.stdin.on("error", () => {
+      // Ignore EPIPE / ERR_STREAM_DESTROYED when a worker exits before consuming stdin;
+      // the child `close` handler reports the worker's exit status and stderr diagnostic.
+    });
     child.stdout.on("data", (chunk: string) => {
       if (stdout.length < MAX_BYTES) stdout += chunk;
     });
@@ -491,9 +501,17 @@ export async function runHeadlessPeer(
     });
 
     if (plan.stdinPrompt !== undefined) {
-      child.stdin.write(plan.stdinPrompt, "utf8");
+      try {
+        child.stdin.write(plan.stdinPrompt, "utf8");
+      } catch {
+        // Settled by child close/error handler.
+      }
     }
-    child.stdin.end();
+    try {
+      child.stdin.end();
+    } catch {
+      // Settled by child close/error handler.
+    }
 
     const doRedact = opts.redact !== false;
 

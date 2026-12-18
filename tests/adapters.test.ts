@@ -515,6 +515,51 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
     });
     assert.deepEqual(dollarInline.args, ["run", "--auto-approve", `--text=${dollarPrompt}`]);
 
+    // Declarative headless adapters without readOnlyArgs still deliver read-only advisory instructions
+    // across placeholder, trailing-arg, and stdin delivery while reporting `readOnlyEnforced: false`.
+    const declRoPlaceholder = goose.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "Summarize the README",
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    const declDefPlaceholder = goose.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "Summarize the README",
+      permissionProfile: "default",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.equal(declRoPlaceholder.readOnlyEnforced, false);
+    assert.match(declRoPlaceholder.args[declRoPlaceholder.args.length - 1] ?? "", /^READ-ONLY REQUEST:.*Summarize the README$/s);
+    assert.equal(declDefPlaceholder.args[declDefPlaceholder.args.length - 1], "Summarize the README");
+
+    const declStdin = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "decl-stdin",
+      displayName: "Decl Stdin CLI",
+      binaryNames: ["goose"],
+      headless: { args: ["run"], promptMode: "stdin", outputFormat: "text" },
+    });
+    const declRoStdin = declStdin.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "Summarize the README",
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    const declDefStdin = declStdin.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "Summarize the README",
+      permissionProfile: "default",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.equal(declRoStdin.readOnlyEnforced, false);
+    assert.match(declRoStdin.stdinPrompt ?? "", /^READ-ONLY REQUEST:.*Summarize the README$/s);
+    assert.equal(declDefStdin.stdinPrompt, "Summarize the README");
+
     // Override precedence: env var > mode-0600 config.json > default; world-writable config ignored
     const xdgDir = join(tmp, "xdg");
     mkdirSync(join(xdgDir, "rex-agents"), { recursive: true, mode: 0o700 });
@@ -543,6 +588,8 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
     assert.equal(fromEnv.source, "env_override");
     assert.deepEqual(fromEnv.flags, ["--custom-flag", "--no-prompt"]);
     assert.deepEqual(parseArgOverrideString('--mode "full auto" --yes'), ["--mode", "full auto", "--yes"]);
+    assert.deepEqual(parseArgOverrideString('["--label","","--auto-approve"]'), ["--label", "", "--auto-approve"]);
+    assert.deepEqual(parseArgOverrideString('--label "" --auto-approve'), ["--label", "", "--auto-approve"]);
 
     // World-writable config.json is ignored for security
     chmodSync(cfgPath, 0o666);

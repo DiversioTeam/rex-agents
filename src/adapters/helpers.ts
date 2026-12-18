@@ -266,7 +266,7 @@ export function parseArgOverrideString(raw: string): string[] {
     try {
       const parsed = JSON.parse(trimmed) as unknown;
       if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
-        return parsed.filter((s) => s.length > 0);
+        return [...parsed];
       }
     } catch {
       // Fall through to token parsing.
@@ -274,6 +274,7 @@ export function parseArgOverrideString(raw: string): string[] {
   }
   const tokens: string[] = [];
   let current = "";
+  let hasToken = false;
   let quote: "'" | '"' | null = null;
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed[i]!;
@@ -287,18 +288,22 @@ export function parseArgOverrideString(raw: string): string[] {
       }
     } else if (ch === "'" || ch === '"') {
       quote = ch;
+      hasToken = true;
     } else if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (hasToken) {
         tokens.push(current);
         current = "";
+        hasToken = false;
       }
     } else if (ch === "\\" && i + 1 < trimmed.length) {
       current += trimmed[++i]!;
+      hasToken = true;
     } else {
       current += ch;
+      hasToken = true;
     }
   }
-  if (current.length > 0) tokens.push(current);
+  if (hasToken) tokens.push(current);
   return tokens;
 }
 

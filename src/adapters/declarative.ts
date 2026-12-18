@@ -198,6 +198,11 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         dangerousModeApplied = resolved.flags.length > 0;
       }
 
+      const deliveredPrompt =
+        opts.permissionProfile === "read-only" && !readOnlyEnforced
+          ? `READ-ONLY REQUEST: Inspect and answer only. Do NOT edit, stage, commit, delete repository files, or run mutating commands.\n\n${opts.prompt}`
+          : opts.prompt;
+
       const args: string[] = [...bin.prefixArgs];
       const doubleDashIdx = hSpec.args.indexOf("--");
       const placeholderIdx = hSpec.args.findIndex((token) => token.includes("{prompt}"));
@@ -225,7 +230,9 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         if (doubleDashIdx !== -1 && doubleDashIdx < insertBeforeIdx) {
           insertBeforeIdx = doubleDashIdx;
         }
-        const substituted = hSpec.args.map((token) => token.replaceAll("{prompt}", () => opts.prompt));
+        const substituted = hSpec.args.map((token) =>
+          token.replaceAll("{prompt}", () => deliveredPrompt),
+        );
         args.push(
           ...substituted.slice(0, insertBeforeIdx),
           ...extraProfileArgs,
@@ -246,14 +253,14 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
           ...hSpec.args.slice(0, insertBeforeIdx),
           ...extraProfileArgs,
           ...hSpec.args.slice(insertBeforeIdx),
-          opts.prompt,
+          deliveredPrompt,
         );
       }
 
       return {
         executable: bin.executable,
         args,
-        stdinPrompt: hSpec.promptMode === "stdin" ? opts.prompt : undefined,
+        stdinPrompt: hSpec.promptMode === "stdin" ? deliveredPrompt : undefined,
         cwd: opts.cwd,
         readOnlyEnforced,
         subagentPolicyEnforced: false,

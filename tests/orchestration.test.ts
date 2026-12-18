@@ -717,6 +717,45 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
     assert.equal(rawDiag.ok, false);
     assert.ok(rawDiag.error?.includes(synthToken));
     assert.equal(rawDiag.error?.includes("\x1b"), false);
+
+    // An early-exiting worker receiving a large stdin prompt must not crash the coordinator with EPIPE;
+    // both the early-exiting worker's failure and the successful sibling's reply are returned.
+    const earlyExitStdinAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-early-exit-stdin",
+      displayName: "Stub Early Exit Stdin",
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: ["-e", "process.stderr.write('early exit\\n'); process.exit(1);"],
+        stdinPrompt: opts.prompt,
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+        parseOutput: (stdout, stderr, exitCode) => ({
+          ok: exitCode === 0,
+          replyMarkdown: stdout.trim(),
+          error: exitCode !== 0 ? stderr.trim() || `exited ${exitCode}` : undefined,
+        }),
+      }),
+    };
+    const epipeRegistry = new AdapterRegistry([stubAdapter, earlyExitStdinAdapter]);
+    const bigPrompt = "A".repeat(1_250_000);
+    const epipeRes = await fanoutPeers(null as unknown as RexClient, epipeRegistry, {
+      harnesses: ["stub-headless", "stub-early-exit-stdin"],
+      mode: "headless",
+      cwd: repoA,
+      prompt: bigPrompt,
+      permissionProfile: "read-only",
+    });
+    assert.equal(epipeRes.results.length, 2);
+    const epipeOk = epipeRes.results.find((r) => r.harness === "stub-headless");
+    const epipeFail = epipeRes.results.find((r) => r.harness === "stub-early-exit-stdin");
+    assert.equal(epipeOk?.ok, true);
+    assert.equal(epipeOk?.replyMarkdown, "stub-ok");
+    assert.equal(epipeFail?.ok, false);
+    assert.match(epipeFail?.error ?? "", /early exit|exited 1/);
   } finally {
     process.chdir(prevCwd);
     rmSync(tmp, { recursive: true, force: true });
