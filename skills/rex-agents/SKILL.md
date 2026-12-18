@@ -36,7 +36,7 @@ Always prefer `--json` when parsing results programmatically, and address existi
 rex-agents list --json
 rex-agents list --session all --allow-cross-repo --json
 rex-agents hosts --json
-rex-agents list --host all --json
+rex-agents list --host all --allow-cross-repo --json
 rex-agents adapters --json
 
 # 2. Named pane @aliases (scoped per Rex server, auto-cleaned when leased panes close)
@@ -47,7 +47,7 @@ rex-agents alias rm @reviewer
 # 3. Zero-interruption transcript peek (prefer first before interrupting a busy peer!)
 rex-agents peek @reviewer --turns 6
 rex-agents peek block:<uuid> --search "migration|schema" --turns 8
-rex-agents peek @remote-worker --host mac-mini --turns 6
+rex-agents peek @remote-worker --host mac-mini --allow-cross-repo --turns 6
 
 # 4. Ask an existing peer or an ephemeral fresh peer (`new:<harness>`)
 rex-agents ask @reviewer "What assumptions did you verify on the auth flow?" --read-only

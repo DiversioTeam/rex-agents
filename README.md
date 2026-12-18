@@ -246,10 +246,11 @@ rex-agents alias set @backend block:01a28556-f4b6-7ae9-b1d1-273ca4fbf1d8
 rex-agents peek @backend --turns 6
 
 # Inspect configured remote Rex hosts and discover/consult agents across machines
+# (Pass --cwd <remote-dir> or --allow-cross-repo since remote git roots aren't local)
 rex-agents hosts
-rex-agents list --host all
-rex-agents peek @gpu-trainer --host linux-gpu --turns 6
-rex-agents ask @gpu-trainer "Summarize the latest eval metrics." --host linux-gpu --read-only
+rex-agents list --host all --allow-cross-repo
+rex-agents peek @gpu-trainer --host linux-gpu --allow-cross-repo --turns 6
+rex-agents ask @gpu-trainer "Summarize the latest eval metrics." --host linux-gpu --allow-cross-repo --read-only
 ```
 
 ---

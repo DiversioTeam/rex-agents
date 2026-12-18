@@ -8,6 +8,7 @@ import {
   listPaneAliases,
   normalizeAliasName,
   readPaneRegistration,
+  type PaneAliasRecord,
   type PaneLease,
 } from "../rex/state.js";
 import {
@@ -27,6 +28,20 @@ function sanitizeHostError(err: unknown): string {
     raw = "Unknown error";
   }
   return redactSecrets(stripTerminalControls(raw));
+}
+
+function normalizeRemotePath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "");
+}
+
+function isWithinRemoteCwdScope(paneCwd: string, cwdFilter: string): boolean {
+  const normPane = normalizeRemotePath(paneCwd);
+  const normFilter = normalizeRemotePath(cwdFilter);
+  if (!normPane || !normFilter) return false;
+  if (normFilter === "/") return normPane.startsWith("/");
+  return normPane === normFilter || normPane.startsWith(`${normFilter}/`);
 }
 
 export interface DiscoveredAgentPane {
@@ -73,6 +88,7 @@ export interface DiscoveryResult {
   server?: string;
   serverInstanceId: string;
   callerRepo: RepoScopeIdentity;
+  registeredAliases?: readonly PaneAliasRecord[];
   agents: DiscoveredAgentPane[];
 }
 
@@ -247,9 +263,14 @@ export function discoverAgents(
         Boolean(paneCwd) &&
         isWithinRepoScope(callerRepo, targetRepo, { allowCrossRepo: false, allowSiblingWorktrees: true });
 
-      const effectiveAllowCrossRepo = isRemoteServer || Boolean(opts.allowCrossRepo);
-      if (
-        !effectiveAllowCrossRepo &&
+      if (isRemoteServer) {
+        if (!opts.allowCrossRepo) {
+          if (!opts.cwdFilter || !isWithinRemoteCwdScope(paneCwd, opts.cwdFilter)) {
+            continue;
+          }
+        }
+      } else if (
+        !opts.allowCrossRepo &&
         !isWithinRepoScope(callerRepo, targetRepo, {
           allowCrossRepo: false,
           allowSiblingWorktrees: opts.allowSiblingWorktrees ?? true,
@@ -346,6 +367,7 @@ export function discoverAgents(
     server: rex.server,
     serverInstanceId: who.instance_id,
     callerRepo,
+    registeredAliases: activeAliases,
     agents,
   };
 }
@@ -401,7 +423,6 @@ export function discoverAgentsAcrossHosts(
         const remoteDisc = discoverAgents(remoteClient, registry, {
           ...opts,
           sessionId: opts.sessionId ?? "all",
-          allowCrossRepo: true,
         });
         if (seenServerInstances.has(remoteDisc.serverInstanceId)) continue;
         seenServerInstances.add(remoteDisc.serverInstanceId);
@@ -455,11 +476,25 @@ export function resolveTargetPeer(
     if (callerPane?.aliases?.includes(alias)) {
       throw new Error(`Refusing to target caller's own pane (@${alias} -> ${callerPane.blockId})`);
     }
+    const registeredBinding = discovery.registeredAliases?.find((a) => a.alias === alias);
+    if (registeredBinding) {
+      if (discovery.callerBlockId && registeredBinding.blockId === discovery.callerBlockId) {
+        throw new Error(
+          `Refusing to target caller's own pane (@${alias} -> ${registeredBinding.blockId})`,
+        );
+      }
+      const boundPeer = peers.find((p) => p.blockId === registeredBinding.blockId);
+      if (boundPeer) return boundPeer;
+      throw new Error(
+        `Registered alias "@${alias}" points to ${registeredBinding.blockId}, which is closed or outside current discovery scope. Run \`rex-agents alias rm @${alias}\`, pass \`--allow-cross-repo\`, or specify \`--cwd <dir>\`.`,
+      );
+    }
+
     const aliasHits = peers.filter((p) => p.aliases?.includes(alias));
     if (aliasHits.length === 1) return aliasHits[0]!;
     if (aliasHits.length > 1) throw new AmbiguousTargetError(query, aliasHits);
 
-    // Fallback: exact window label matching `@alias` or `alias` (case-insensitive).
+    // Fallback (only for unregistered names): exact window label matching `@alias` or `alias`.
     const qLower = query.toLowerCase();
     const labelHits = peers.filter(
       (p) => p.windowLabel.toLowerCase() === qLower || p.windowLabel.toLowerCase() === alias,
@@ -472,9 +507,27 @@ export function resolveTargetPeer(
     );
   }
 
+  // Check registered bare alias before peers-empty / window-label fallback so stale aliases never misroute.
+  const qLowerEarly = query.toLowerCase();
+  const bareRegisteredBinding = discovery.registeredAliases?.find((a) => a.alias === qLowerEarly);
+  if (bareRegisteredBinding) {
+    if (discovery.callerBlockId && bareRegisteredBinding.blockId === discovery.callerBlockId) {
+      throw new Error(
+        `Refusing to target caller's own pane (@${qLowerEarly} -> ${bareRegisteredBinding.blockId})`,
+      );
+    }
+    const boundPeer = peers.find((p) => p.blockId === bareRegisteredBinding.blockId);
+    if (boundPeer) return boundPeer;
+    throw new Error(
+      `Registered alias "@${qLowerEarly}" points to ${bareRegisteredBinding.blockId}, which is closed or outside current discovery scope. Run \`rex-agents alias rm @${qLowerEarly}\`, pass \`--allow-cross-repo\`, or specify \`--cwd <dir>\`.`,
+    );
+  }
+
   if (peers.length === 0) {
     throw new Error(
-      "No peer agent panes found in the current scope. Run `rex-agents list --session all --allow-cross-repo` to inspect other sessions/repos, or use `rex-agents spawn <harness>` / `ask new:<harness>`.",
+      discovery.server
+        ? `No peer agent panes found on remote host "${discovery.server}" in the current scope. Pass --cwd <remote-dir> or --allow-cross-repo.`
+        : "No peer agent panes found in the current scope. Run `rex-agents list --session all --allow-cross-repo` to inspect other sessions/repos, or use `rex-agents spawn <harness>` / `ask new:<harness>`.",
     );
   }
 

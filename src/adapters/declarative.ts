@@ -44,6 +44,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
     id: manifest.id,
     displayName: manifest.displayName || manifest.id,
     aliases: manifest.aliases ?? [],
+    primaryBinaryName: manifest.binaryNames[0],
     testedVersions: "declarative-v1",
     capabilities: {
       interactiveTui: true,

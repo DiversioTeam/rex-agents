@@ -8,6 +8,7 @@ export interface PeekOptions {
   target: string;
   maxTurns?: number;
   searchRegex?: string;
+  cwdFilter?: string;
   allowCrossRepo?: boolean;
   allowScreenFallback?: boolean;
   redact?: boolean;
@@ -41,6 +42,7 @@ export function peekPeer(
 ): PeekResult {
   const discovery = discoverAgents(rex, registry, {
     sessionId: opts.sessionId ?? "all",
+    cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,
     allowSiblingWorktrees: true,
     includeSelf: true,

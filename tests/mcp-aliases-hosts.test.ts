@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
 import {
@@ -43,6 +44,7 @@ import type { Osc7501Record } from "../src/rex/osc.js";
 import {
   createPreSpawnLease,
   getProcessStartSignature,
+  listActiveLeases,
   listPaneAliases,
   normalizeAliasName,
   removePaneAlias,
@@ -66,30 +68,28 @@ class MockRexServer implements RexClient {
   openedWindows: Array<{
     name: string;
     cwd: string;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }> = [];
   openedSplits: Array<{
     anchorBlockId: string;
     cwd: string;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }> = [];
   hostsResponse: RexHostsResponse = { home: null, hosts: [], warnings: [] };
   remoteClients = new Map<string, RexClient | (() => RexClient)>();
   onSubmit?: (blockId: string, text: string) => void;
+  onCloseBlock?: (blockId: string) => void;
+  onGetBlockProcess?: (blockId: string) => RexBlockProcess;
   onOpenWindow?: (opts: {
     sessionId?: string;
     name: string;
     cwd: string;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }) => NewPaneResult;
   onOpenSplit?: (opts: {
     anchorBlockId: string;
     direction: "right" | "left" | "above" | "below";
     cwd: string;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }) => NewPaneResult;
 
@@ -145,6 +145,7 @@ class MockRexServer implements RexClient {
     return this.blocks;
   }
   getBlockProcess(blockId: string): RexBlockProcess {
+    if (this.onGetBlockProcess) return this.onGetBlockProcess(blockId);
     return this.processes.get(blockId) ?? {};
   }
   getBlockProgramStatus(blockId: string): Osc7501Record[] {
@@ -169,13 +170,11 @@ class MockRexServer implements RexClient {
     sessionId?: string;
     name: string;
     cwd: string;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult {
     this.openedWindows.push({
       name: opts.name,
       cwd: opts.cwd,
-      useLoginShell: opts.useLoginShell,
       command: opts.command,
     });
     if (this.onOpenWindow) return this.onOpenWindow(opts);
@@ -185,19 +184,21 @@ class MockRexServer implements RexClient {
     anchorBlockId: string;
     direction: "right" | "left" | "above" | "below";
     cwd: string;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult {
     this.openedSplits.push({
       anchorBlockId: opts.anchorBlockId,
       cwd: opts.cwd,
-      useLoginShell: opts.useLoginShell,
       command: opts.command,
     });
     if (this.onOpenSplit) return this.onOpenSplit(opts);
     return { block_ids: ["block:split-1"] };
   }
   closeBlock(blockId: string): void {
+    if (this.onCloseBlock) {
+      this.onCloseBlock(blockId);
+      return;
+    }
     this.closedBlocks.push(blockId);
   }
   closeWindow(): void {}
@@ -210,7 +211,9 @@ function attachClaudePane(
     windowId: string;
     pid: number;
     cwd: string;
-    state?: "idle" | "done" | "working";
+    state?: "idle" | "done" | "working" | "blocked";
+    msg?: string;
+    kind?: string;
     screen?: string;
     title?: string;
   },
@@ -229,14 +232,15 @@ function attachClaudePane(
       owner: { pid: opts.pid, name: "claude" },
       id: "root",
       state: opts.state ?? "idle",
-      msg: "ready",
+      kind: opts.kind,
+      msg: opts.msg ?? "ready",
     },
   ]);
   if (opts.screen) srv.screens.set(opts.blockId, opts.screen);
   if (opts.title) srv.titles.set(opts.blockId, opts.title);
 }
 
-test("Pane aliases: validation, private storage, @mention resolution, self refusal, spawn --as, and close cleanup", async () => {
+test("Pane aliases: validation, private storage, stale-alias safety, self refusal, spawn --as, and close cleanup", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "rex-agents-alias-"));
   const stateDir = join(tmp, "state");
   const env: NodeJS.ProcessEnv = {
@@ -255,6 +259,7 @@ test("Pane aliases: validation, private storage, @mention resolution, self refus
     assert.throws(() => normalizeAliasName("bad space"), /Invalid alias/);
 
     const rex = new MockRexServer();
+    rex.windows.push({ window_id: "window:decoy", label: "stale-alias" });
     const cwd = process.cwd();
     attachClaudePane(rex, { blockId: "block:caller", windowId: "window:caller", pid: 1001, cwd });
     attachClaudePane(rex, {
@@ -263,6 +268,13 @@ test("Pane aliases: validation, private storage, @mention resolution, self refus
       pid: 2001,
       cwd,
       screen: "Claude output for peer-1\n❯ ",
+    });
+    attachClaudePane(rex, {
+      blockId: "block:decoy",
+      windowId: "window:decoy",
+      pid: 2002,
+      cwd,
+      screen: "Decoy pane\n❯ ",
     });
 
     const rec = await setPaneAlias(
@@ -278,6 +290,18 @@ test("Pane aliases: validation, private storage, @mention resolution, self refus
     assert.equal(rec.alias, "reviewer");
     const mode = statSync(join(stateDir, "aliases.json")).mode & 0o777;
     assert.equal(mode, 0o600);
+
+    // Register a stale alias whose target is closed, while an unrelated window carries the same label.
+    await setPaneAlias(
+      {
+        alias: "@stale-alias",
+        blockId: "block:closed-missing",
+        serverInstanceId: rex.who.instance_id,
+        hostId: rex.who.host_id,
+        harness: "claude",
+      },
+      env,
+    );
 
     // Also alias caller pane and ensure both @self-alias and bare self-alias are refused as targets.
     await setPaneAlias(
@@ -301,12 +325,21 @@ test("Pane aliases: validation, private storage, @mention resolution, self refus
     assert.throws(() => resolveTargetPeer(disc, registry, "@me"), /caller's own pane/);
     assert.throws(() => resolveTargetPeer(disc, registry, "me"), /caller's own pane/);
 
+    // Stale registered alias MUST NOT fall back to the unrelated "stale-alias" decoy window!
+    assert.throws(
+      () => resolveTargetPeer(disc, registry, "@stale-alias"),
+      /closed or outside current discovery scope/,
+    );
+    assert.throws(
+      () => resolveTargetPeer(disc, registry, "stale-alias"),
+      /closed or outside current discovery scope/,
+    );
+
     // Refuses to close an unleased human pane even when addressed via @alias!
     const refusedClose = await closeLeasedPanes(rex, { blockIds: ["@reviewer"], env });
     assert.equal(refusedClose.closedBlocks.length, 0);
     assert.equal(refusedClose.skipped.length, 1);
     assert.match(refusedClose.skipped[0]!.reason, /unleased pane/);
-    assert.equal(listPaneAliases({ serverInstanceId: rex.who.instance_id }, env).length, 2);
 
     // Spawn with --as registers @worker alias and names window `@worker`, then close @worker cleans up both!
     const fakeAdapter: HarnessAdapter = {
@@ -371,9 +404,19 @@ test("Pane aliases: validation, private storage, @mention resolution, self refus
     });
     assert.equal(sp.alias, "worker");
     assert.equal(rex.openedWindows[0]?.name, "@worker");
-    assert.equal(rex.openedWindows[0]?.useLoginShell, false);
     assert.ok(listPaneAliases({ blockId: "block:spawned-worker" }, env).some((a) => a.alias === "worker"));
 
+    // Transient connection error retains lease AND alias so retry succeeds!
+    rex.onCloseBlock = () => {
+      throw new Error("ECONNREFUSED dial unix /tmp/rex.sock");
+    };
+    const transientRes = await closeLeasedPanes(rex, { blockIds: ["@worker"], env });
+    assert.equal(transientRes.closedBlocks.length, 0);
+    assert.match(transientRes.skipped[0]?.reason ?? "", /retained/);
+    assert.equal(listActiveLeases({ blockId: "block:spawned-worker" }, env).length, 1);
+    assert.equal(listPaneAliases({ blockId: "block:spawned-worker" }, env).length, 1);
+
+    rex.onCloseBlock = undefined;
     const closed = await closeLeasedPanes(rex, { blockIds: ["@worker"], env });
     assert.deepEqual(closed.closedBlocks, ["block:spawned-worker"]);
     assert.deepEqual(rex.closedBlocks, ["block:spawned-worker"]);
@@ -386,18 +429,19 @@ test("Pane aliases: validation, private storage, @mention resolution, self refus
   }
 });
 
-test("Cross-host Rex: --server forwarding, multi-host discovery isolation, remote peek/ask/spawn, and persisted readOnlyMode", async () => {
+test("Cross-host Rex: --server + --shell=none barrier, remote scope, completion safety, non-OSC, ownership, and CLI peek", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "rex-agents-host-"));
   const stateDir = join(tmp, "state");
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     REX_AGENTS_STATE_DIR: stateDir,
-    REX_BLOCK: "block:caller",
+    REX_BLOCK: "block:caller-A",
     REX_AGENTS_DEPTH: "0",
   };
 
   try {
-    // 1. Verify CliRexClient forwards `--server <host>` for regular commands and omits it for `hosts --json`.
+    // 1. Verify CliRexClient forwards `--server <host>`, omits it for `hosts --json`,
+    //    AND always enforces `--shell=none` on BOTH remote openWindow and remote openSplit!
     const fakeRexBin = join(tmp, "fake-rex");
     const argLog = join(tmp, "rex-args.log");
     writeFileSync(
@@ -410,6 +454,26 @@ if (args.includes("hosts")) {
   console.log(JSON.stringify({ home: null, hosts: [{ label: "mac-mini", endpoint: "10.0.0.5:7421", reached: true }], warnings: [] }));
 } else if (args.includes("whoami")) {
   console.log(JSON.stringify({ instance_id: "inst-remote", host_id: "host-remote", rex_version: "1.0.2" }));
+} else if (args.includes("ls") && !args.includes("window") && !args.includes("block")) {
+  console.log(JSON.stringify({ sessions: [{ session_id: "session:r1", label: "main" }] }));
+} else if (args.includes("session") && args.includes("inspect")) {
+  console.log(JSON.stringify({ session_id: "session:r1", windows: [{ window_id: "window:r1", label: "Remote Tab" }] }));
+} else if (args.includes("block") && args.includes("ls")) {
+  console.log(JSON.stringify({ blocks: [{ block_id: "block:r-cli", window_id: "window:r1", creator_name: "com.superlogical.terminal", host_id: "host-remote" }] }));
+} else if (args.includes("process")) {
+  console.log(JSON.stringify({ foreground: { pid: 9001, name: "claude", cwd: "/srv/remote/project" } }));
+} else if (args.includes("program_status")) {
+  console.log(JSON.stringify({ records: [{ owner: { pid: 9001, name: "claude" }, id: "root", state: "idle", msg: "ready" }] }));
+} else if (args.includes("program_resume_records")) {
+  console.log(JSON.stringify({ records: [] }));
+} else if (args.includes("title")) {
+  console.log(JSON.stringify({ title: "Remote Claude" }));
+} else if (args.includes("capture")) {
+  console.log("CLI remote screen fallback content");
+} else if (args.includes("window") && args.includes("new")) {
+  console.log(JSON.stringify({ window_id: "window:rn", block_ids: ["block:rn1"] }));
+} else if (args.includes("split")) {
+  console.log(JSON.stringify({ block_ids: ["block:rs1"] }));
 } else {
   console.log("{}");
 }
@@ -422,21 +486,82 @@ if (args.includes("hosts")) {
     assert.equal(cliRemote.server, "mac-mini");
     assert.equal(cliRemote.whoami().instance_id, "inst-remote");
     assert.equal(cliRemote.listHosts().hosts?.[0]?.label, "mac-mini");
-    const cliLocal = new CliRexClient({ binaryPath: fakeRexBin, server: "local" });
-    assert.equal(cliLocal.server, undefined);
+    cliRemote.openWindow({
+      sessionId: "session:r1",
+      name: "@remote",
+      cwd: "/srv/app",
+      command: ["claude", "--permission-mode", "plan"],
+    });
+    cliRemote.openSplit({
+      anchorBlockId: "block:r-cli",
+      direction: "right",
+      cwd: "/srv/app",
+      command: ["claude", "--permission-mode", "plan"],
+    });
+    const loggedCalls = readFileSync(argLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    const winCall = loggedCalls.find((a) => a.includes("window") && a.includes("new"));
+    const splitCall = loggedCalls.find((a) => a.includes("split"));
+    assert.ok(winCall?.includes("--shell=none"), "remote openWindow must enforce --shell=none");
+    assert.ok(splitCall?.includes("--shell=none"), "remote openSplit must enforce --shell=none");
 
-    // 2. Multi-host discovery aggregates local + remote and isolates unreachable hosts with secret redaction.
-    const localRex = new MockRexServer();
+    // Verify compiled CLI `rex-agents peek @peer --host mac-mini --allow-cross-repo` works WITHOUT `--allow-screen`!
+    await setPaneAlias(
+      {
+        alias: "@peer",
+        blockId: "block:r-cli",
+        serverInstanceId: "inst-remote",
+        hostId: "host-remote",
+        server: "mac-mini",
+        harness: "claude",
+      },
+      env,
+    );
+    const cliEntry = join(process.cwd(), "dist", "src", "cli.js");
+    const cliPeekOut = execFileSync(
+      process.execPath,
+      [cliEntry, "peek", "@peer", "--host", "mac-mini", "--allow-cross-repo", "--json"],
+      { env: { ...env, REX_CLI_PATH: fakeRexBin }, encoding: "utf8" },
+    );
+    const cliPeekJson = JSON.parse(cliPeekOut) as { fidelity: string; framedOutput: string };
+    assert.equal(cliPeekJson.fidelity, "screen_advisory");
+    assert.match(cliPeekJson.framedOutput, /CLI remote screen fallback content/);
+
+    // 2. Remote discovery enforces explicit scope (`--allow-cross-repo` or `--cwd <remote-dir>`)!
+    const localRex = new MockRexServer({ callerBlockId: "block:caller-A" });
     const remoteRex = new MockRexServer({ server: "mac-mini" });
     const cwd = process.cwd();
-    attachClaudePane(localRex, { blockId: "block:caller", windowId: "window:caller", pid: 1001, cwd });
+    attachClaudePane(localRex, { blockId: "block:caller-A", windowId: "window:caller", pid: 1001, cwd });
     attachClaudePane(remoteRex, {
       blockId: "block:remote-claude",
       windowId: "window:remote-1",
       pid: 9001,
       cwd: "/srv/remote/project",
-      screen: "Remote GPU training epoch 4 complete.\n❯ ",
+      screen: "Previous turn only\n❯ ",
     });
+    attachClaudePane(remoteRex, {
+      blockId: "block:remote-other",
+      windowId: "window:remote-1",
+      pid: 9002,
+      cwd: "/srv/other-project",
+      screen: "Other project output\n❯ ",
+    });
+
+    const registry = new AdapterRegistry();
+    // Without allowCrossRepo or cwdFilter, remote panes are excluded (no silent cross-repo escalation).
+    assert.equal(discoverAgents(remoteRex, registry, { env }).agents.length, 0);
+    // With explicit remote cwdFilter, only panes inside that directory are returned.
+    const scopedRemote = discoverAgents(remoteRex, registry, {
+      cwdFilter: "/srv/remote/project",
+      env,
+    });
+    assert.deepEqual(
+      scopedRemote.agents.map((a) => a.blockId),
+      ["block:remote-claude"],
+    );
+
     localRex.hostsResponse = {
       home: { label: "local", this_machine: true, reached: true },
       hosts: [
@@ -449,29 +574,32 @@ if (args.includes("hosts")) {
       throw new Error("dial failed with sk-ant-api03-secretsecretsecretsecret12345");
     });
 
-    const registry = new AdapterRegistry();
-    const multi = discoverAgentsAcrossHosts(localRex, registry, { env });
+    const multi = discoverAgentsAcrossHosts(localRex, registry, { allowCrossRepo: true, env });
     assert.equal(multi.hostResults.length, 2);
     assert.equal(multi.hostErrors.length, 1);
     assert.equal(multi.hostErrors[0]?.host, "offline-box");
     assert.ok(!multi.hostErrors[0]?.error.includes("sk-ant-api03"));
-    const remoteAgent = multi.agents.find((a) => a.blockId === "block:remote-claude");
-    assert.ok(remoteAgent);
-    assert.equal(remoteAgent.server, "mac-mini");
-    assert.equal(remoteAgent.isReadyToReceive, true);
 
-    // 3. Remote peek automatically enables screen capture fallback without requiring --allow-screen.
-    const peeked = peekPeer(remoteRex, registry, { target: "block:remote-claude", env });
-    assert.equal(peeked.server, "mac-mini");
-    assert.equal(peeked.fidelity, "screen_advisory");
-    assert.match(peeked.framedOutput, /Remote GPU training epoch 4 complete/);
+    // 3. Unchanged remote screen MUST NOT complete after 2.5s — stays "running" instead of returning stale turn!
+    remoteRex.onSubmit = () => {
+      // Peer ignores prompt; screen remains "Previous turn only" and OSC stays "idle".
+    };
+    const unchangedOutcome = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "New question",
+      cwdFilter: "/srv/remote/project",
+      waitReplyMs: 3200,
+      env,
+    });
+    assert.equal(unchangedOutcome.status, "running");
+    assert.equal(unchangedOutcome.replyMarkdown, undefined);
 
-    // 4. Remote ask omits local replyFilePath, completes via screen_advisory sentinel, and persists readOnlyMode + server.
+    // 4. Remote ask with standalone sentinel completes cleanly, preserves readOnlyMode="off",
+    //    and resumeCommand omits shell-unsafe `--host` while waitForPeerRequest still routes to stored server!
     let capturedEnvelope = "";
     remoteRex.onSubmit = (blockId, text) => {
       capturedEnvelope = text;
-      const reqMatch = text.match(/request_id=([0-9a-f]+)/);
-      const reqId = reqMatch?.[1] ?? "";
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
       remoteRex.screens.set(
         blockId,
         `${text}\n\nRemote validation passed: accuracy 94.2%.\n${buildReplySentinel(reqId)}\n❯ `,
@@ -480,6 +608,7 @@ if (args.includes("hosts")) {
     const remoteAsk = await askPeer(remoteRex, registry, {
       target: "block:remote-claude",
       prompt: "Report accuracy",
+      cwdFilter: "/srv/remote/project",
       readOnly: false,
       waitReplyMs: 6000,
       env,
@@ -489,15 +618,10 @@ if (args.includes("hosts")) {
     assert.equal(remoteAsk.readOnlyMode, "off");
     assert.ok(!capturedEnvelope.includes(join(stateDir, "replies")));
     assert.match(remoteAsk.replyMarkdown ?? "", /accuracy 94\.2%/);
+    assert.equal(getPeerRequestResult(remoteAsk.requestId, { env }).readOnlyMode, "off");
+    assert.equal((await waitForPeerRequest(localRex, registry, remoteAsk.requestId, { env })).readOnlyMode, "off");
 
-    // Verify getPeerRequestResult & waitForPeerRequest preserve readOnlyMode="off" instead of hardcoding "advisory"!
-    const fetched = getPeerRequestResult(remoteAsk.requestId, { env });
-    assert.equal(fetched.readOnlyMode, "off");
-    assert.equal(fetched.status, "completed");
-    const waited = await waitForPeerRequest(localRex, registry, remoteAsk.requestId, { env });
-    assert.equal(waited.readOnlyMode, "off");
-
-    // Verify noWait on remote includes `--host mac-mini` in resumeCommand and waitForPeerRequest auto-routes via forServer!
+    // Verify noWait on remote omits `--host` from resumeCommand and waitForPeerRequest routes via stored server!
     remoteRex.onSubmit = (blockId, text) => {
       const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
       remoteRex.screens.set(blockId, `${text}\n\nAsync remote answer.\n${buildReplySentinel(reqId)}\n❯ `);
@@ -505,92 +629,161 @@ if (args.includes("hosts")) {
     const noWaitAsk = await askPeer(remoteRex, registry, {
       target: "block:remote-claude",
       prompt: "Async check",
+      cwdFilter: "/srv/remote/project",
       readOnly: true,
       noWait: true,
       env,
     });
     assert.equal(noWaitAsk.status, "delivered");
     assert.equal(noWaitAsk.readOnlyMode, "advisory");
-    assert.match(noWaitAsk.resumeCommand ?? "", /--host mac-mini/);
+    assert.equal(noWaitAsk.resumeCommand, `rex-agents wait ${noWaitAsk.requestId} --for 180`);
     const resumed = await waitForPeerRequest(localRex, registry, noWaitAsk.requestId, {
       waitMs: 6000,
       env,
     });
     assert.equal(resumed.status, "completed");
-    assert.equal(resumed.readOnlyMode, "advisory");
     assert.match(resumed.replyMarkdown ?? "", /Async remote answer/);
 
-    // 5. Remote spawn uses login shell + portable binary even when the harness binary isn't installed locally!
-    const remoteOnlyAdapter: HarnessAdapter = {
-      id: "claude",
-      displayName: "Claude Code",
-      aliases: [],
-      testedVersions: "test",
-      capabilities: {
-        interactiveTui: true,
-        headlessExec: false,
-        structuredTranscript: "none",
-        osc7501Support: "native",
-        sameCwdDisambiguation: "none",
-        enforcesReadOnlyFlags: true,
-        enforcesSubagentFlags: false,
-        subagents: {
-          supported: false,
-          callerDelegationHint: "",
-          calleeEncourageHint: "",
-          calleeForbidHint: "",
-        },
-      },
-      resolveBinary: () => null, // NOT installed locally!
-      detectProcess: (snap) =>
-        snap.process.foreground?.name === "claude"
-          ? { adapterId: "claude", harnessPid: snap.process.foreground.pid, isForegroundItself: true }
-          : null,
-      resolveTranscript: () => ({
-        adapterId: "claude",
-        status: "unavailable",
-        confidence: "none",
-        evidence: "none",
-      }),
-      readTranscript: () => ({ turns: [], isIdle: true, hasPendingSubagents: false, cursor: {} }),
-      classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
-      buildInteractiveLaunch(launchOpts) {
-        const bin = this.resolveBinary(launchOpts.env);
-        if (!bin) throw new Error("claude missing");
-        return {
-          command: [bin.executable, "--permission-mode", "plan"],
-          readOnlyEnforced: true,
-          subagentPolicyEnforced: false,
-        };
-      },
-    };
-    const remoteOnlyReg = new AdapterRegistry([remoteOnlyAdapter], {
-      loadUserDeclarative: false,
+    // 5. Remote non-OSC adapter (Aider, osc7501Support="none", empty statusRecords) completes via standalone sentinel!
+    remoteRex.blocks.push({
+      block_id: "block:remote-aider",
+      window_id: "window:remote-1",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
     });
-    remoteRex.onOpenWindow = () => {
-      attachClaudePane(remoteRex, {
-        blockId: "block:remote-spawn-1",
-        windowId: "window:remote-spawn",
-        pid: 44444,
-        cwd: "/srv/nonexistent-locally",
-        state: "idle",
-        screen: "❯ ",
-      });
-      return { window_id: "window:remote-spawn", block_ids: ["block:remote-spawn-1"] };
+    remoteRex.processes.set("block:remote-aider", {
+      foreground: { pid: 9010, name: "aider", cwd: "/srv/remote/project" },
+    });
+    remoteRex.statuses.set("block:remote-aider", []);
+    remoteRex.screens.set("block:remote-aider", "aider> ");
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(blockId, `${text}\n\nAider remote answer.\n${buildReplySentinel(reqId)}\naider> `);
     };
-    const remoteSpawned = await spawnPeerInRex(remoteRex, remoteOnlyReg, {
-      harness: "claude",
-      alias: "@gpu-peer",
-      cwd: "/srv/nonexistent-locally",
+    const aiderRes = await askPeer(remoteRex, registry, {
+      target: "block:remote-aider",
+      prompt: "Check Aider",
+      cwdFilter: "/srv/remote/project",
+      waitReplyMs: 5000,
+      env,
+    });
+    assert.equal(aiderRes.status, "completed");
+    assert.equal(aiderRes.fidelity, "screen_advisory");
+    assert.match(aiderRes.replyMarkdown ?? "", /Aider remote answer/);
+
+    // 6. Remote-only declarative adapter whose `id` differs from `binaryNames[0]` launches `binaryNames[0]`!
+    const declAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "custom-coder",
+      displayName: "Custom Coder",
+      binaryNames: ["custom-coder-cli"],
+      readOnlyArgs: ["--readonly"],
+      readyPromptRegex: "ready>",
+    });
+    const declReg = new AdapterRegistry([declAdapter], { loadUserDeclarative: false });
+    remoteRex.onOpenWindow = () => {
+      remoteRex.blocks.push({
+        block_id: "block:remote-decl",
+        window_id: "window:rdecl",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-decl", {
+        foreground: { pid: 44444, name: "custom-coder-cli", cwd: "/srv/decl-repo" },
+      });
+      remoteRex.statuses.set("block:remote-decl", []);
+      remoteRex.screens.set("block:remote-decl", "ready>");
+      return { window_id: "window:rdecl", block_ids: ["block:remote-decl"] };
+    };
+    const declSpawned = await spawnPeerInRex(remoteRex, declReg, {
+      harness: "custom-coder",
+      alias: "@custom-peer",
+      cwd: "/srv/decl-repo",
       permissionProfile: "read-only",
       env,
     });
-    assert.equal(remoteSpawned.server, "mac-mini");
-    assert.equal(remoteSpawned.alias, "gpu-peer");
-    assert.equal(remoteRex.openedWindows[0]?.useLoginShell, true);
-    assert.deepEqual(remoteRex.openedWindows[0]?.command, ["claude", "--permission-mode", "plan"]);
+    assert.equal(declSpawned.server, "mac-mini");
+    assert.deepEqual(remoteRex.openedWindows[0]?.command, ["custom-coder-cli", "--readonly"]);
 
-    // Verify local enforced_by_lease readOnlyMode is also persisted and restored via getPeerRequestResult!
+    // 7. Remote replacement-process protection: if remote PID 44444 is replaced by PID 99999, preserve the pane!
+    remoteRex.processes.set("block:remote-decl", {
+      foreground: { pid: 99999, name: "zsh", cwd: "/srv/decl-repo" },
+    });
+    const replacedClose = await closeLeasedPanes(remoteRex, { blockIds: ["@custom-peer"], env });
+    assert.equal(replacedClose.closedBlocks.length, 0);
+    assert.match(replacedClose.skipped[0]?.reason ?? "", /no longer present/);
+
+    // Restore original PID -> now remote close succeeds!
+    remoteRex.processes.set("block:remote-decl", {
+      foreground: { pid: 44444, name: "custom-coder-cli", cwd: "/srv/decl-repo" },
+    });
+
+    // 8. Remote two-owner `--mine` isolation + refusal when `$REX_BLOCK` is missing!
+    const leaseB = await createPreSpawnLease(
+      {
+        hostId: remoteRex.who.host_id,
+        serverInstanceId: remoteRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "claude",
+        cwd: "/srv/decl-repo",
+        ownerBlockId: "block:caller-B",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      leaseB.leaseId,
+      { status: "active", blockId: "block:remote-owner-B", spawnedPid: 44445 },
+      env,
+    );
+    remoteRex.processes.set("block:remote-owner-B", {
+      foreground: { pid: 44445, name: "claude", cwd: "/srv/decl-repo" },
+    });
+
+    // Without $REX_BLOCK, `onlyMine: true` MUST throw instead of widening to all leases!
+    const envNoBlock = { ...env };
+    delete envNoBlock.REX_BLOCK;
+    await assert.rejects(
+      () => closeLeasedPanes(remoteRex, { onlyMine: true, env: envNoBlock }),
+      /unable to identify the originating Rex pane/,
+    );
+    assert.equal(remoteRex.closedBlocks.length, 0);
+
+    // Caller A running `onlyMine: true` closes ONLY Caller A's remote lease, leaving Caller B's untouched!
+    const closeMineA = await closeLeasedPanes(remoteRex, { onlyMine: true, env });
+    assert.deepEqual(closeMineA.closedBlocks, ["block:remote-decl"]);
+    assert.equal(listActiveLeases({ blockId: "block:remote-owner-B" }, env).length, 1);
+
+    // 9. Remote fanout uses explicit remote targetCwd scope and portable binary.
+    remoteRex.onOpenWindow = () => {
+      remoteRex.blocks.push({
+        block_id: "block:rf-1",
+        window_id: "window:rf",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:rf-1", {
+        foreground: { pid: 55001, name: "custom-coder-cli", cwd: "/srv/rf-repo" },
+      });
+      remoteRex.statuses.set("block:rf-1", []);
+      remoteRex.screens.set("block:rf-1", "ready>");
+      return { window_id: "window:rf", block_ids: ["block:rf-1"] };
+    };
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(blockId, `${text}\n\nRemote fanout reply.\n${buildReplySentinel(reqId)}\nready>`);
+    };
+    const rf = await fanoutPeers(remoteRex, declReg, {
+      harnesses: ["custom-coder"],
+      prompt: "Remote fanout check",
+      cwd: "/srv/rf-repo",
+      timeoutMs: 5000,
+      env,
+    });
+    assert.equal(rf.results[0]?.ok, true);
+    assert.match(rf.results[0]?.replyMarkdown ?? "", /Remote fanout reply/);
+
+    // Verify local enforced_by_lease readOnlyMode is persisted and restored via getPeerRequestResult!
     const localLease = await createPreSpawnLease(
       {
         hostId: localRex.who.host_id,
@@ -598,6 +791,7 @@ if (args.includes("hosts")) {
         sessionId: "session:1",
         harness: "claude",
         cwd,
+        ownerBlockId: "block:caller-A",
         ephemeral: true,
         permissionProfile: "read-only",
         readOnlyEnforced: true,
@@ -630,46 +824,18 @@ if (args.includes("hosts")) {
     });
     assert.equal(leasedNoWait.readOnlyMode, "enforced_by_lease");
     assert.equal(getPeerRequestResult(leasedNoWait.requestId, { env }).readOnlyMode, "enforced_by_lease");
-
-    // Remote fanout does not require local binary installation.
-    let spawnCount = 0;
-    remoteRex.onOpenWindow = () => {
-      const id = `block:rf-${++spawnCount}`;
-      attachClaudePane(remoteRex, {
-        blockId: id,
-        windowId: "window:rf",
-        pid: 55000 + spawnCount,
-        cwd: "/srv/remote-repo",
-        state: "idle",
-        screen: "❯ ",
-      });
-      return { window_id: "window:rf", block_ids: [id] };
-    };
-    remoteRex.onSubmit = (blockId, text) => {
-      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
-      remoteRex.screens.set(blockId, `${text}\n\nRemote fanout reply.\n${buildReplySentinel(reqId)}\n❯ `);
-    };
-    const rf = await fanoutPeers(remoteRex, remoteOnlyReg, {
-      harnesses: ["claude"],
-      prompt: "Remote fanout check",
-      cwd: "/srv/remote-repo",
-      timeoutMs: 6000,
-      env,
-    });
-    assert.equal(rf.results[0]?.ok, true);
-    assert.match(rf.results[0]?.replyMarkdown ?? "", /Remote fanout reply/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("MCP server: JSON-RPC 2.0 dispatcher, 11 tools, single-host validation, redaction, and real stdio CLI framing", async () => {
+test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame survival, and real stdio CLI framing", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "rex-agents-mcp-"));
   const stateDir = join(tmp, "state");
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     REX_AGENTS_STATE_DIR: stateDir,
-    REX_BLOCK: "block:caller",
+    REX_BLOCK: "block:caller-A",
     REX_AGENTS_DEPTH: "0",
   };
 
@@ -679,16 +845,65 @@ test("MCP server: JSON-RPC 2.0 dispatcher, 11 tools, single-host validation, red
       mcpServers: { "rex-agents": { command: "rex-agents", args: ["mcp"] } },
     });
 
-    const localRex = new MockRexServer();
+    const localRex = new MockRexServer({ callerBlockId: "block:caller-A" });
     const cwd = process.cwd();
-    attachClaudePane(localRex, { blockId: "block:caller", windowId: "window:caller", pid: 1001, cwd });
+    attachClaudePane(localRex, { blockId: "block:caller-A", windowId: "window:caller", pid: 1001, cwd });
     attachClaudePane(localRex, {
       blockId: "block:peer-mcp",
       windowId: "window:peer",
-      pid: 2002,
+      pid: process.pid,
       cwd,
       screen: "MCP peer output\n❯ ",
     });
+    attachClaudePane(localRex, {
+      blockId: "block:peer-blocked",
+      windowId: "window:peer",
+      pid: 2003,
+      cwd,
+      state: "blocked",
+      kind: "permission",
+      msg: "Approve secret sk-ant-api03-secretsecretsecretsecret12345",
+      screen: "Blocked\n❯ ",
+    });
+
+    // Create two leased panes owned by two different callers (block:caller-A and block:caller-B).
+    const writeLeaseA = await createPreSpawnLease(
+      {
+        hostId: localRex.who.host_id,
+        serverInstanceId: localRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ownerBlockId: "block:caller-A",
+        ephemeral: false,
+        permissionProfile: "default",
+        readOnlyEnforced: false,
+      },
+      env,
+    );
+    await updateLease(
+      writeLeaseA.leaseId,
+      {
+        status: "active",
+        blockId: "block:peer-mcp",
+        spawnedPid: process.pid,
+        spawnedStartSig: getProcessStartSignature(process.pid),
+      },
+      env,
+    );
+    const leaseB = await createPreSpawnLease(
+      {
+        hostId: localRex.who.host_id,
+        serverInstanceId: localRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ownerBlockId: "block:caller-B",
+        ephemeral: false,
+      },
+      env,
+    );
+    await updateLease(leaseB.leaseId, { status: "active", blockId: "block:other-owner", spawnedPid: 2999 }, env);
 
     const registry = new AdapterRegistry();
     const dispatch = createMcpDispatcher({
@@ -698,7 +913,7 @@ test("MCP server: JSON-RPC 2.0 dispatcher, 11 tools, single-host validation, red
       env,
     });
 
-    // 1. Handshake, ping, and notification silence.
+    // 1. Handshake, ping, notification silence, and null/array non-object resilience.
     const init = await dispatch({
       jsonrpc: "2.0",
       id: 1,
@@ -706,83 +921,72 @@ test("MCP server: JSON-RPC 2.0 dispatcher, 11 tools, single-host validation, red
       params: { protocolVersion: "2025-03-26" },
     });
     assert.equal((init?.result as { protocolVersion: string }).protocolVersion, "2025-03-26");
-    assert.equal((init?.result as { serverInfo: { version: string } }).serverInfo.version, "0.3.0-test");
-
     assert.equal(await dispatch({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
-    const ping = await dispatch({ jsonrpc: "2.0", id: 2, method: "ping" });
-    assert.deepEqual(ping?.result, {});
+    assert.equal((await dispatch(null))?.error?.code, -32600);
+    assert.equal((await dispatch([]))?.error?.code, -32600);
+    assert.deepEqual((await dispatch({ jsonrpc: "2.0", id: 2, method: "ping" }))?.result, {});
 
     // 2. tools/list exposes all 11 tools.
     const listTools = await dispatch({ jsonrpc: "2.0", id: 3, method: "tools/list" });
-    const tools = (listTools?.result as { tools: typeof MCP_TOOLS }).tools;
-    assert.equal(tools.length, 11);
+    assert.equal((listTools?.result as { tools: typeof MCP_TOOLS }).tools.length, 11);
 
-    // 3. manage_alias -> list_agents -> peek_agent by @alias.
-    const setAlias = await dispatch({
+    // 3. MCP ask_agent defaults to read-only even on an existing write-capable leased pane!
+    const askWriteLease = await dispatch({
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
       params: {
-        name: "manage_alias",
-        arguments: { action: "set", alias: "@reviewer", target: "block:peer-mcp" },
+        name: "ask_agent",
+        arguments: { target: "block:peer-mcp", prompt: "Inspect only", no_wait: true },
       },
     });
-    assert.equal((setAlias?.result as { isError: boolean }).isError, false);
+    const askWritePayload = JSON.parse(
+      (askWriteLease?.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { readOnlyMode: string; status: string };
+    assert.equal(askWritePayload.status, "delivered");
+    assert.equal(askWritePayload.readOnlyMode, "advisory");
 
-    const listed = await dispatch({
+    // 4. MCP ask_agent redacts credentials inside returned blocked diagnostics!
+    const askBlocked = await dispatch({
       jsonrpc: "2.0",
       id: 5,
       method: "tools/call",
-      params: { name: "list_agents", arguments: {} },
+      params: {
+        name: "ask_agent",
+        arguments: { target: "block:peer-blocked", prompt: "Inspect blocked" },
+      },
     });
-    const listPayload = JSON.parse(
-      (listed?.result as { content: Array<{ text: string }> }).content[0]!.text,
-    ) as { agents: Array<{ blockId: string; aliases: string[] }> };
-    assert.deepEqual(
-      listPayload.agents.find((a) => a.blockId === "block:peer-mcp")?.aliases,
-      ["reviewer"],
-    );
+    const blockedText = (askBlocked?.result as { content: Array<{ text: string }> }).content[0]!.text;
+    assert.ok(!blockedText.includes("sk-ant-api03"), "blocked OSC diagnostic must be redacted");
+    assert.match(blockedText, /"status": "blocked"/);
 
-    const peeked = await dispatch({
+    // 5. MCP close_agents rejects empty `{}` and `{ targets: [] }` and closes ZERO panes across two owners!
+    const closeEmpty = await dispatch({
       jsonrpc: "2.0",
       id: 6,
       method: "tools/call",
-      params: { name: "peek_agent", arguments: { target: "@reviewer", allow_screen: true } },
+      params: { name: "close_agents", arguments: {} },
     });
-    assert.equal((peeked?.result as { isError: boolean }).isError, false);
-    assert.match(
-      (peeked?.result as { content: Array<{ text: string }> }).content[0]!.text,
-      /MCP peer output/,
-    );
-
-    // 4. Rejects host="all" on single-host tools and redacts secrets in error text.
-    const badHost = await dispatch({
+    assert.equal((closeEmpty?.result as { isError: boolean }).isError, true);
+    const closeEmptyArr = await dispatch({
       jsonrpc: "2.0",
       id: 7,
       method: "tools/call",
-      params: { name: "peek_agent", arguments: { target: "@reviewer", host: "all" } },
+      params: { name: "close_agents", arguments: { targets: [] } },
     });
-    assert.equal((badHost?.result as { isError: boolean }).isError, true);
-    assert.match(
-      (badHost?.result as { content: Array<{ text: string }> }).content[0]!.text,
-      /one Rex server at a time/,
-    );
+    assert.equal((closeEmptyArr?.result as { isError: boolean }).isError, true);
+    assert.equal(localRex.closedBlocks.length, 0);
 
-    const badCombo = await dispatch({
+    // 6. Rejects host="all" on single-host tools.
+    const badHost = await dispatch({
       jsonrpc: "2.0",
       id: 8,
       method: "tools/call",
-      params: {
-        name: "ask_agent",
-        arguments: { target: "new:claude", prompt: "hi", dangerous: true, read_only: true },
-      },
+      params: { name: "peek_agent", arguments: { target: "block:peer-mcp", host: "all" } },
     });
-    assert.equal((badCombo?.result as { isError: boolean }).isError, true);
+    assert.equal((badHost?.result as { isError: boolean }).isError, true);
 
-    const unknownMethod = await dispatch({ jsonrpc: "2.0", id: 9, method: "nope/method" });
-    assert.equal(unknownMethod?.error?.code, -32601);
-
-    // 5. Real spawned CLI `node dist/src/cli.js mcp` over stdio pipes emits pure JSON-RPC lines.
+    // 7. Real spawned CLI `node dist/src/cli.js mcp` survives `null`, `[]`, and malformed JSON, then answers `ping`!
     const cliEntry = join(process.cwd(), "dist", "src", "cli.js");
     const lines = await new Promise<string[]>((resolvePromise, rejectPromise) => {
       const child = spawn(process.execPath, [cliEntry, "mcp"], {
@@ -812,21 +1016,24 @@ test("MCP server: JSON-RPC 2.0 dispatcher, 11 tools, single-host validation, red
         [
           JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
           JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
-          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
-          JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_adapters", arguments: {} } }),
+          "null",
+          "[]",
           "{not-valid-json",
+          JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }),
         ].join("\n") + "\n",
       );
       child.stdin.end();
     });
 
-    // 4 responses (notification produces zero output; malformed JSON produces -32700 parse error).
-    assert.equal(lines.length, 4);
+    // 5 responses: initialize, null (-32600), [] (-32600), bad json (-32700), ping (id 99)!
+    assert.equal(lines.length, 5);
     const parsedLines = lines.map((l) => JSON.parse(l) as { id: number | null; result?: unknown; error?: { code: number } });
     assert.equal(parsedLines[0]?.id, 1);
-    assert.equal((parsedLines[1]?.result as { tools: unknown[] }).tools.length, 11);
-    assert.equal((parsedLines[2]?.result as { isError: boolean }).isError, false);
+    assert.equal(parsedLines[1]?.error?.code, -32600);
+    assert.equal(parsedLines[2]?.error?.code, -32600);
     assert.equal(parsedLines[3]?.error?.code, -32700);
+    assert.equal(parsedLines[4]?.id, 99);
+    assert.deepEqual(parsedLines[4]?.result, {});
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

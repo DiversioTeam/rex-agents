@@ -21,6 +21,7 @@ import { discoverAgents, resolveTargetPeer, type DiscoveredAgentPane } from "./d
 export interface AskOptions {
   target: string;
   prompt: string;
+  cwdFilter?: string;
   readOnly?: boolean;
   subagents?: SubagentPolicy;
   allowCrossRepo?: boolean;
@@ -50,10 +51,24 @@ export interface AskOutcome {
   resumeCommand?: string;
 }
 
-function formatHostCliFlag(server?: string): string {
-  if (!server) return "";
-  const safe = /^[A-Za-z0-9._:@-]+$/.test(server) ? server : JSON.stringify(server);
-  return ` --host ${safe}`;
+function sanitizeDiagnostic(raw: string | undefined, redact?: boolean): string | undefined {
+  if (raw === undefined) return undefined;
+  const clean = stripTerminalControls(raw);
+  return redact !== false ? redactSecrets(clean) : clean;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findStandaloneSentinelIndex(text: string, sentinel: string): number {
+  const re = new RegExp(`^\\s*${escapeRegExp(sentinel)}\\s*$`, "gm");
+  let lastIdx = -1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    lastIdx = m.index;
+  }
+  return lastIdx;
 }
 
 export function buildReplySentinel(requestId: string): string {
@@ -290,6 +305,7 @@ export async function askPeer(
 
   const discovery = discoverAgents(rex, registry, {
     sessionId: opts.sessionId ?? "all",
+    cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,
     allowSiblingWorktrees: opts.allowCrossRepo ?? false,
     includeSelf: true,
@@ -369,11 +385,12 @@ export async function askPeer(
       const check = verifySendableNow(rex, registry, peer, { forceSend: opts.forceSend });
       if (check.ok) break;
       if (check.permanent) {
+        const safeReason = sanitizeDiagnostic(check.reason, opts.redact);
         record = {
           ...record,
           status: check.blockedKind ? "blocked" : "failed",
           blockedKind: check.blockedKind ?? null,
-          error: check.reason,
+          error: safeReason,
         };
         saveRequestRecord(record, env);
         return {
@@ -384,14 +401,18 @@ export async function askPeer(
           targetCwd: peer.cwd,
           readOnlyMode,
           blockedKind: record.blockedKind,
-          error: check.reason,
+          error: safeReason,
         };
       }
       if (Date.now() >= idleDeadline) {
+        const safeTimeout = sanitizeDiagnostic(
+          `Timed out after ${Math.round(waitIdleMs / 1000)}s waiting for ${peer.blockId} to become idle (${check.reason})`,
+          opts.redact,
+        );
         record = {
           ...record,
           status: "timed_out",
-          error: `Timed out after ${Math.round(waitIdleMs / 1000)}s waiting for ${peer.blockId} to become idle (${check.reason})`,
+          error: safeTimeout,
         };
         saveRequestRecord(record, env);
         return {
@@ -401,17 +422,20 @@ export async function askPeer(
           targetHarness: peer.harness,
           targetCwd: peer.cwd,
           readOnlyMode,
-          error: record.error,
+          error: safeTimeout,
         };
       }
       await new Promise((r) => setTimeout(r, 400));
     }
 
-    // 3. Snapshot transcript cursor immediately prior to delivery.
+    // 3. Snapshot transcript cursor (and pre-send remote screen) immediately prior to delivery.
     const preRead =
       peer.transcript.confidence !== "none"
         ? adapter.readTranscript(peer.transcript, { maxTurns: 1 })
         : null;
+    const preSendScreen = isRemoteServer
+      ? stripTerminalControls(rex.captureBlock(peer.blockId, { trim: true, maxChars: 16_000 }))
+      : undefined;
 
     const subagentPolicy: SubagentPolicy = opts.subagents ?? "allow";
     const calleeSubagentHint =
@@ -448,7 +472,6 @@ export async function askPeer(
     };
     saveRequestRecord(record, env);
 
-    const hostFlag = formatHostCliFlag(rex.server);
     if (opts.noWait) {
       return {
         requestId,
@@ -457,7 +480,7 @@ export async function askPeer(
         targetHarness: peer.harness,
         targetCwd: peer.cwd,
         readOnlyMode,
-        resumeCommand: `rex-agents wait ${requestId}${hostFlag} --for 180`,
+        resumeCommand: `rex-agents wait ${requestId} --for 180`,
       };
     }
 
@@ -465,6 +488,7 @@ export async function askPeer(
     return await pollRequestUntilSettled(rex, registry, record, {
       waitMs: opts.waitReplyMs ?? 240_000,
       readOnlyMode,
+      preSendScreen,
       redact: opts.redact,
       env,
     });
@@ -514,7 +538,6 @@ export function getPeerRequestResult(
   if (record.status === "completed" && record.replyMarkdown !== undefined) {
     return formatCompletedOutcome(record, savedReadOnlyMode, opts?.redact);
   }
-  const hostFlag = formatHostCliFlag(record.server);
   return {
     requestId: record.requestId,
     status: record.status,
@@ -523,10 +546,10 @@ export function getPeerRequestResult(
     targetCwd: record.targetCwd,
     readOnlyMode: savedReadOnlyMode,
     blockedKind: record.blockedKind,
-    error: record.error,
+    error: sanitizeDiagnostic(record.error, opts?.redact),
     resumeCommand:
       record.status === "delivered" || record.status === "running" || record.status === "timed_out"
-        ? `rex-agents wait ${record.requestId}${hostFlag} --for 180`
+        ? `rex-agents wait ${record.requestId} --for 180`
         : undefined,
   };
 }
@@ -568,6 +591,7 @@ async function pollRequestUntilSettled(
   opts: {
     waitMs: number;
     readOnlyMode: AskOutcome["readOnlyMode"];
+    preSendScreen?: string;
     redact?: boolean;
     env: NodeJS.ProcessEnv;
   },
@@ -592,10 +616,14 @@ async function pollRequestUntilSettled(
       proc = rex.getBlockProcess(record.targetBlockId);
       statusRecords = rex.getBlockProgramStatus(record.targetBlockId);
     } catch (err: unknown) {
+      const safeErr = sanitizeDiagnostic(
+        `Target pane ${record.targetBlockId} closed or became unreachable: ${err instanceof Error ? err.message : String(err)}`,
+        opts.redact,
+      );
       record = {
         ...record,
         status: "failed",
-        error: `Target pane ${record.targetBlockId} closed or became unreachable: ${(err as Error).message}`,
+        error: safeErr,
       };
       saveRequestRecord(record, opts.env);
       return {
@@ -605,7 +633,7 @@ async function pollRequestUntilSettled(
         targetHarness: record.targetHarness,
         targetCwd: record.targetCwd,
         readOnlyMode: opts.readOnlyMode,
-        error: record.error,
+        error: safeErr,
       };
     }
 
@@ -618,11 +646,15 @@ async function pollRequestUntilSettled(
         saveRequestRecord(record, opts.env);
       }
     } else if (st.isBlocked) {
+      const safeBlocked = sanitizeDiagnostic(
+        `Target ${record.targetBlockId} blocked mid-turn on user input (kind=${st.blockedKind ?? "unknown"}: ${st.blockedMessage})`,
+        opts.redact,
+      );
       record = {
         ...record,
         status: "blocked",
         blockedKind: st.blockedKind,
-        error: `Target ${record.targetBlockId} blocked mid-turn on user input (kind=${st.blockedKind ?? "unknown"}: ${st.blockedMessage})`,
+        error: safeBlocked,
       };
       saveRequestRecord(record, opts.env);
       return {
@@ -633,25 +665,31 @@ async function pollRequestUntilSettled(
         targetCwd: record.targetCwd,
         readOnlyMode: opts.readOnlyMode,
         blockedKind: st.blockedKind,
-        error: record.error,
+        error: safeBlocked,
       };
     } else if (st.isResting || st.rootState === "error") {
       restingStreak++;
     }
 
+    const isNonOsc = adapter.capabilities.osc7501Support === "none";
     const isQuiescent =
-      (st.isResting || st.rootState === "error" || adapter.capabilities.osc7501Support === "none") &&
+      (st.isResting || st.rootState === "error" || isNonOsc) &&
       st.activeChildTasks.length === 0 &&
       restingStreak >= 2;
 
     // 0. Remote Rex server completion: local reply drop files & JSONL logs aren't on the remote machine,
-    // so capture the remote pane once OSC 7501 settles (or sentinel appears on screen after the prompt).
+    // so require verifiable turn evidence (standalone reply sentinel after the prompt, or a verified
+    // working -> resting OSC transition with changed screen). Never complete an unchanged idle pane on a timer.
     if (record.isRemoteServer) {
       if (st.rootState === "error" && sawWorkingTransition && isQuiescent) {
+        const safeOscErr = sanitizeDiagnostic(
+          `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+          opts.redact,
+        );
         record = {
           ...record,
           status: "failed",
-          error: `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+          error: safeOscErr,
         };
         saveRequestRecord(record, opts.env);
         return {
@@ -661,25 +699,29 @@ async function pollRequestUntilSettled(
           targetHarness: record.targetHarness,
           targetCwd: record.targetCwd,
           readOnlyMode: opts.readOnlyMode,
-          error: record.error,
+          error: safeOscErr,
         };
       }
-      if (isQuiescent) {
+      if ((isQuiescent || isNonOsc) && st.activeChildTasks.length === 0) {
         const rawScreen = stripTerminalControls(
           rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 16_000 }),
         );
         const sentinel = buildReplySentinel(record.requestId);
         const endMarker = "--- END PEER QUESTION ---";
         const afterPromptIdx = rawScreen.lastIndexOf(endMarker);
-        let extracted =
+        const replyRegion =
           afterPromptIdx !== -1 ? rawScreen.slice(afterPromptIdx + endMarker.length) : rawScreen;
-        const sentinelIdx =
-          afterPromptIdx !== -1 ? extracted.indexOf(sentinel) : extracted.lastIndexOf(sentinel);
-        const hasSentinel = sentinelIdx !== -1;
-        if (hasSentinel || sawWorkingTransition || Date.now() - sentAt > 2500) {
-          if (hasSentinel) {
-            extracted = extracted.slice(0, sentinelIdx);
-          }
+        const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
+        const hasStandaloneSentinel = sentinelIdx !== -1;
+
+        const hasVerifiedOscReply =
+          !isNonOsc &&
+          isQuiescent &&
+          sawWorkingTransition &&
+          (afterPromptIdx !== -1 || (opts.preSendScreen !== undefined && rawScreen !== opts.preSendScreen));
+
+        if (hasStandaloneSentinel || hasVerifiedOscReply) {
+          const extracted = hasStandaloneSentinel ? replyRegion.slice(0, sentinelIdx) : replyRegion;
           record = {
             ...record,
             status: "completed",
@@ -805,10 +847,14 @@ async function pollRequestUntilSettled(
     }
 
     if (st.rootState === "error" && sawWorkingTransition && isQuiescent) {
+      const safeOscErr = sanitizeDiagnostic(
+        `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+        opts.redact,
+      );
       record = {
         ...record,
         status: "failed",
-        error: `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+        error: safeOscErr,
       };
       saveRequestRecord(record, opts.env);
       return {
@@ -818,7 +864,7 @@ async function pollRequestUntilSettled(
         targetHarness: record.targetHarness,
         targetCwd: record.targetCwd,
         readOnlyMode: opts.readOnlyMode,
-        error: record.error,
+        error: safeOscErr,
       };
     }
 
@@ -831,7 +877,6 @@ async function pollRequestUntilSettled(
     status: "running",
   };
   saveRequestRecord(record, opts.env);
-  const hostFlag = formatHostCliFlag(record.server);
   return {
     requestId: record.requestId,
     status: "running",
@@ -839,6 +884,6 @@ async function pollRequestUntilSettled(
     targetHarness: record.targetHarness,
     targetCwd: record.targetCwd,
     readOnlyMode: opts.readOnlyMode,
-    resumeCommand: `rex-agents wait ${record.requestId}${hostFlag} --for 180`,
+    resumeCommand: `rex-agents wait ${record.requestId} --for 180`,
   };
 }

@@ -137,7 +137,6 @@ export interface RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult;
   openSplit(opts: {
@@ -148,7 +147,6 @@ export interface RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult;
   closeBlock(blockId: string): void;
@@ -386,7 +384,6 @@ export class CliRexClient implements RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult {
     const args: string[] = ["window", "new", opts.name];
@@ -394,7 +391,7 @@ export class CliRexClient implements RexClient {
     args.push("-c", opts.cwd);
     args.push(`--focus=${opts.focus ? "true" : "false"}`);
     if (opts.keepOpen) args.push("--keep-open");
-    if (opts.command && opts.command.length > 0 && !opts.useLoginShell) {
+    if (opts.command && opts.command.length > 0) {
       args.push("--shell=none");
     }
     args.push("--json");
@@ -413,7 +410,6 @@ export class CliRexClient implements RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
-    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult {
     const args: string[] = [
@@ -428,7 +424,7 @@ export class CliRexClient implements RexClient {
     if (opts.ratio !== undefined) args.push("--ratio", String(opts.ratio));
     if (opts.label) args.push("--label", opts.label);
     if (opts.keepOpen) args.push("--keep-open");
-    if (opts.command && opts.command.length > 0 && !opts.useLoginShell) {
+    if (opts.command && opts.command.length > 0) {
       args.push("--shell=none");
     }
     args.push("--json");

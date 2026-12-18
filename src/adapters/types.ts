@@ -139,6 +139,7 @@ export interface HarnessAdapter {
   readonly id: string;
   readonly displayName: string;
   readonly aliases: readonly string[];
+  readonly primaryBinaryName?: string;
   readonly testedVersions: string;
   readonly capabilities: HarnessCapabilities;
 

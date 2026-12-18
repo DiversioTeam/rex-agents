@@ -569,8 +569,9 @@ async function main(): Promise<void> {
         target,
         maxTurns: flags.values.get("--turns") ? Number(flags.values.get("--turns")) : 6,
         searchRegex: flags.values.get("--search"),
+        cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
-        allowScreenFallback: flags.booleans.has("--allow-screen"),
+        allowScreenFallback: flags.booleans.has("--allow-screen") ? true : undefined,
         redact: !flags.booleans.has("--raw-unredacted"),
         sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
       });
@@ -688,6 +689,7 @@ async function main(): Promise<void> {
       const out = await askPeer(getRex(), registry, {
         target,
         prompt,
+        cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
         readOnly: allowActions ? false : explicitReadOnly ? true : undefined,
         subagents,
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),

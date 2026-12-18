@@ -20,6 +20,7 @@ import {
   removePaneAlias,
   setPaneAlias,
 } from "../rex/state.js";
+import { redactSecrets } from "../security/redact.js";
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
@@ -82,6 +83,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         target: { type: "string", description: "Peer selector (@alias, block:<uuid>, harness, or unique window label)." },
         turns: { type: "integer", minimum: 1, maximum: 50, description: "Number of recent turns (default 6)." },
         search: { type: "string", description: "Optional case-insensitive regex to filter turns." },
+        cwd: { type: "string", description: "Optional working directory scope (recommended for remote hosts)." },
         host: { type: "string", description: "Optional remote Rex host label/address." },
         allow_screen: { type: "boolean", description: "Allow advisory screen capture fallback when structured transcripts are unavailable." },
         allow_cross_repo: { type: "boolean", description: "Allow peeking panes outside the current repo." },
@@ -295,7 +297,7 @@ export function buildMcpClientConfigSnippet(command = "rex-agents"): Record<stri
   };
 }
 
-export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) => Promise<JsonRpcResponse | null> {
+export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Promise<JsonRpcResponse | null> {
   const env = deps.env ?? process.env;
 
   async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
@@ -393,6 +395,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) 
         target,
         maxTurns: asNum(args.turns) ?? 6,
         searchRegex: asString(args.search),
+        cwdFilter: asString(args.cwd),
         allowScreenFallback: asBool(args.allow_screen),
         allowCrossRepo: asBool(args.allow_cross_repo),
         sessionId: "all",
@@ -420,6 +423,9 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) 
       const dangerous = asBool(args.dangerous);
       if (dangerous && readOnly) {
         throw new Error("Cannot combine dangerous=true with read_only=true.");
+      }
+      if (allowActions && readOnly) {
+        throw new Error("Cannot combine allow_actions=true with read_only=true.");
       }
       const subagents = asSubagents(args.subagents);
       const waitMs = Math.max(1000, Math.round((asNum(args.wait_seconds) ?? 240) * 1000));
@@ -486,7 +492,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) 
       return askPeer(deps.getRex(host), deps.registry, {
         target,
         prompt,
-        readOnly: allowActions ? false : readOnly !== undefined ? readOnly : undefined,
+        cwdFilter: asString(args.cwd),
+        readOnly: allowActions ? false : (readOnly ?? true),
         subagents,
         allowCrossRepo: asBool(args.allow_cross_repo),
         allowPrivilegedTarget: asBool(args.allow_privileged_target),
@@ -568,13 +575,23 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) 
 
     if (name === "close_agents") {
       const host = assertSingleHost(asString(args.host), "close_agents");
+      const onlyMine = asBool(args.only_mine) ?? false;
       const targetsRaw = args.targets;
+      if (targetsRaw !== undefined && !Array.isArray(targetsRaw)) {
+        throw new Error("close_agents targets must be an array of non-empty block IDs or @aliases.");
+      }
       const blockIds = Array.isArray(targetsRaw)
-        ? targetsRaw.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        ? targetsRaw.map((t) => (typeof t === "string" ? t.trim() : "")).filter(Boolean)
         : undefined;
+      if (Array.isArray(targetsRaw) && blockIds && blockIds.length !== targetsRaw.length) {
+        throw new Error("close_agents targets must contain only non-empty strings.");
+      }
+      if ((!blockIds || blockIds.length === 0) && !onlyMine) {
+        throw new Error("close_agents requires a non-empty targets list or only_mine=true.");
+      }
       return closeLeasedPanes(deps.getRex(host), {
-        blockIds,
-        onlyMine: asBool(args.only_mine),
+        blockIds: blockIds && blockIds.length > 0 ? blockIds : undefined,
+        onlyMine,
         env,
       });
     }
@@ -644,11 +661,19 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) 
     throw new Error(`Unknown MCP tool "${name}"`);
   }
 
-  return async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  return async function handleRequest(rawReq: unknown): Promise<JsonRpcResponse | null> {
+    if (!rawReq || typeof rawReq !== "object" || Array.isArray(rawReq)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
+      };
+    }
+    const req = rawReq as JsonRpcRequest;
     const hasId = req.id !== undefined;
     const id = req.id ?? null;
 
-    if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") {
+    if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
       if (!hasId) return null;
       return {
         jsonrpc: "2.0",
@@ -703,11 +728,12 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) 
       }
       try {
         const data = await callTool(toolName, toolArgs);
+        const safeText = redactSecrets(JSON.stringify(data, null, 2));
         return {
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+            content: [{ type: "text", text: safeText }],
             isError: false,
           },
         };
@@ -748,9 +774,9 @@ export async function runMcpStdioServer(
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    let parsed: JsonRpcRequest;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      parsed = JSON.parse(trimmed);
     } catch {
       writeResponse({
         jsonrpc: "2.0",
@@ -759,9 +785,17 @@ export async function runMcpStdioServer(
       });
       continue;
     }
-    const resp = await dispatch(parsed);
-    if (resp) {
-      writeResponse(resp);
+    try {
+      const resp = await dispatch(parsed);
+      if (resp) {
+        writeResponse(resp);
+      }
+    } catch (err: unknown) {
+      writeResponse({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32603, message: formatSanitizedError(err, true) },
+      });
     }
   }
 }

@@ -285,9 +285,10 @@ export async function fanoutPeers(
         const askRes = await askPeer(rex, registry, {
           target: entry.blockId,
           prompt: opts.prompt,
+          cwdFilter: isRemoteServer ? targetCwd : undefined,
           readOnly: permissionProfile === "read-only",
           subagents,
-          allowCrossRepo: isRemoteServer || opts.allowCrossRepo,
+          allowCrossRepo: opts.allowCrossRepo,
           waitReplyMs: timeoutMs,
           redact: opts.redact,
           env,
