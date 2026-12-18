@@ -489,6 +489,19 @@ export function getReplyFilePath(requestId: string, env?: NodeJS.ProcessEnv): st
   return join(dir, `${safeFileKey(requestId)}.md`);
 }
 
+export function isRequestRecordDelivered(record: PeerRequestRecord): boolean {
+  if (record.deliveredAt) return true;
+  if (record.preSendCursor != null || record.preSendStatus != null) return true;
+  if (record.status === "delivered" || record.status === "running" || record.status === "completed") {
+    return true;
+  }
+  // Legacy mid-turn blocked records created before `deliveredAt` was persisted on non-transcript adapters.
+  if (record.status === "blocked" && record.error?.includes("blocked mid-turn")) {
+    return true;
+  }
+  return false;
+}
+
 const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", "failed", "timed_out"]);
 
 export interface SaveRequestOptions {
@@ -519,7 +532,7 @@ function applyRequestRecordTransition(
   if (existing?.status === "blocked" && !TERMINAL_REQUEST_STATUSES.has(rec.status) && rec.status !== "blocked") {
     const existingRev = existing.revision ?? 0;
     const candidateRev = rec.revision ?? 0;
-    if (!saveOpts?.allowUnblock || !existing.deliveredAt || candidateRev < existingRev) {
+    if (!saveOpts?.allowUnblock || !isRequestRecordDelivered(existing) || candidateRev < existingRev) {
       return existing;
     }
   }

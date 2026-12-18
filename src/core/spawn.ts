@@ -144,32 +144,6 @@ function getRemoteAbsoluteBinaryPath(
   );
 }
 
-function buildRemoteDirectCommand(
-  remoteAbsBin: string,
-  plan: InteractiveLaunchPlan,
-): string[] {
-  const [execPath, ...rest] = plan.command;
-  if (!execPath) return [remoteAbsBin];
-  const execBase = basename(execPath).toLowerCase();
-  // If local resolution wrapped a JS/Python entrypoint via `node /abs/local/path/cli.js ...`,
-  // replace both the local interpreter and local script path with the remote absolute executable.
-  if (
-    (execBase === "node" || execBase === "bun" || execBase === "python" || execBase === "python3") &&
-    rest.length > 0
-  ) {
-    const firstArg = rest[0] ?? "";
-    if (
-      firstArg.includes("/") ||
-      firstArg.endsWith(".js") ||
-      firstArg.endsWith(".mjs") ||
-      firstArg.endsWith(".py")
-    ) {
-      return [remoteAbsBin, ...rest.slice(1)];
-    }
-  }
-  return [remoteAbsBin, ...rest];
-}
-
 export async function spawnPeerInRex(
   rex: RexClient,
   registry: AdapterRegistry,
@@ -234,16 +208,15 @@ export async function spawnPeerInRex(
   const remoteAbsBin = isEffectivelyRemote
     ? getRemoteAbsoluteBinaryPath(adapter, rex.server!, env)
     : undefined;
-  const launchAdapter: HarnessAdapter =
-    isEffectivelyRemote && !adapter.resolveBinary(env)
-      ? Object.assign(Object.create(adapter) as HarnessAdapter, {
-          resolveBinary: () => ({
-            executable: remoteAbsBin!,
-            prefixArgs: [] as string[],
-            source: "env_override" as const,
-          }),
-        })
-      : adapter;
+  const launchAdapter: HarnessAdapter = isEffectivelyRemote
+    ? Object.assign(Object.create(adapter) as HarnessAdapter, {
+        resolveBinary: () => ({
+          executable: remoteAbsBin!,
+          prefixArgs: [] as string[],
+          source: "env_override" as const,
+        }),
+      })
+    : adapter;
   const plan = launchAdapter.buildInteractiveLaunch({
     cwd: targetCwd,
     model: opts.model,
@@ -252,7 +225,7 @@ export async function spawnPeerInRex(
     env,
   });
   const launchCommand = isEffectivelyRemote
-    ? buildRemoteDirectCommand(remoteAbsBin!, plan)
+    ? [remoteAbsBin!, ...plan.command.slice(1)]
     : plan.command;
 
   const placement = opts.placement ?? {

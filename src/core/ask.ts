@@ -6,6 +6,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
   getReplyFilePath,
+  isRequestRecordDelivered,
   newRequestId,
   readRequestRecord,
   registerPaneSession,
@@ -547,7 +548,7 @@ export async function waitForPeerRequest(
     (record.status === "completed" && record.replyMarkdown !== undefined) ||
     record.status === "failed" ||
     record.status === "timed_out" ||
-    (record.status === "blocked" && !record.deliveredAt)
+    (record.status === "blocked" && !isRequestRecordDelivered(record))
   ) {
     return formatStoredOutcome(record, savedReadOnlyMode, opts?.redact);
   }
@@ -805,18 +806,7 @@ async function pollRequestUntilSettled(
         error: safeErr,
       };
       const winning = await saveRequestRecordAtomic(record, opts.env);
-      if (winning.status === "completed" && winning.replyMarkdown !== undefined) {
-        return formatCompletedOutcome(winning, opts.readOnlyMode, opts.redact);
-      }
-      return {
-        requestId: winning.requestId,
-        status: "failed",
-        targetBlockId: winning.targetBlockId,
-        targetHarness: winning.targetHarness,
-        targetCwd: winning.targetCwd,
-        readOnlyMode: opts.readOnlyMode,
-        error: safeErr,
-      };
+      return formatStoredOutcome(winning, opts.readOnlyMode, opts.redact);
     }
 
     const st = evaluateProgramStatusTree(statusRecords, proc.foreground?.pid);
@@ -859,19 +849,7 @@ async function pollRequestUntilSettled(
             error: safeTruncErr,
           };
           record = await saveRequestRecordAtomic(record, opts.env);
-          if (record.status === "completed" && record.replyMarkdown !== undefined) {
-            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-          }
-          return {
-            requestId: record.requestId,
-            status: "failed",
-            targetBlockId: record.targetBlockId,
-            targetHarness: record.targetHarness,
-            targetCwd: record.targetCwd,
-            readOnlyMode: opts.readOnlyMode,
-            fidelity: "screen_advisory",
-            error: safeTruncErr,
-          };
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
         }
       } else {
         const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
@@ -904,18 +882,7 @@ async function pollRequestUntilSettled(
         error: safeExitErr,
       };
       record = await saveRequestRecordAtomic(record, opts.env);
-      if (record.status === "completed" && record.replyMarkdown !== undefined) {
-        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-      }
-      return {
-        requestId: record.requestId,
-        status: "failed",
-        targetBlockId: record.targetBlockId,
-        targetHarness: record.targetHarness,
-        targetCwd: record.targetCwd,
-        readOnlyMode: opts.readOnlyMode,
-        error: safeExitErr,
-      };
+      return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
     }
 
     if (st.isBlocked) {
@@ -951,19 +918,7 @@ async function pollRequestUntilSettled(
             error: safeTruncErr,
           };
           record = await saveRequestRecordAtomic(record, opts.env);
-          if (record.status === "completed" && record.replyMarkdown !== undefined) {
-            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-          }
-          return {
-            requestId: record.requestId,
-            status: "failed",
-            targetBlockId: record.targetBlockId,
-            targetHarness: record.targetHarness,
-            targetCwd: record.targetCwd,
-            readOnlyMode: opts.readOnlyMode,
-            fidelity: "screen_advisory",
-            error: safeTruncErr,
-          };
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
         }
       } else {
         const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
@@ -998,19 +953,7 @@ async function pollRequestUntilSettled(
         },
         opts.env,
       );
-      if (record.status === "completed" && record.replyMarkdown !== undefined) {
-        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-      }
-      return {
-        requestId: record.requestId,
-        status: "blocked",
-        targetBlockId: record.targetBlockId,
-        targetHarness: record.targetHarness,
-        targetCwd: record.targetCwd,
-        readOnlyMode: opts.readOnlyMode,
-        blockedKind: st.blockedKind,
-        error: safeBlocked,
-      };
+      return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
     } else if (st.rootState === "working") {
       sawWorkingTransition = true;
       restingStreak = 0;
@@ -1068,19 +1011,7 @@ async function pollRequestUntilSettled(
           error: safeTruncErr,
         };
         record = await saveRequestRecordAtomic(record, opts.env);
-        if (record.status === "completed" && record.replyMarkdown !== undefined) {
-          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-        }
-        return {
-          requestId: record.requestId,
-          status: "failed",
-          targetBlockId: record.targetBlockId,
-          targetHarness: record.targetHarness,
-          targetCwd: record.targetCwd,
-          readOnlyMode: opts.readOnlyMode,
-          fidelity: "screen_advisory",
-          error: safeTruncErr,
-        };
+        return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
       }
       if (extracted.kind === "completed") {
         record = {
@@ -1104,18 +1035,7 @@ async function pollRequestUntilSettled(
           error: safeOscErr,
         };
         record = await saveRequestRecordAtomic(record, opts.env);
-        if (record.status === "completed" && record.replyMarkdown !== undefined) {
-          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-        }
-        return {
-          requestId: record.requestId,
-          status: "failed",
-          targetBlockId: record.targetBlockId,
-          targetHarness: record.targetHarness,
-          targetCwd: record.targetCwd,
-          readOnlyMode: opts.readOnlyMode,
-          error: safeOscErr,
-        };
+        return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
       }
       await new Promise((r) => setTimeout(r, 450));
       continue;
@@ -1247,18 +1167,7 @@ async function pollRequestUntilSettled(
           error: safeTxErr,
         };
         record = await saveRequestRecordAtomic(record, opts.env);
-        if (record.status === "completed" && record.replyMarkdown !== undefined) {
-          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-        }
-        return {
-          requestId: record.requestId,
-          status: "failed",
-          targetBlockId: record.targetBlockId,
-          targetHarness: record.targetHarness,
-          targetCwd: record.targetCwd,
-          readOnlyMode: opts.readOnlyMode,
-          error: safeTxErr,
-        };
+        return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
       }
     }
 
@@ -1273,18 +1182,7 @@ async function pollRequestUntilSettled(
         error: safeOscErr,
       };
       record = await saveRequestRecordAtomic(record, opts.env);
-      if (record.status === "completed" && record.replyMarkdown !== undefined) {
-        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-      }
-      return {
-        requestId: record.requestId,
-        status: "failed",
-        targetBlockId: record.targetBlockId,
-        targetHarness: record.targetHarness,
-        targetCwd: record.targetCwd,
-        readOnlyMode: opts.readOnlyMode,
-        error: safeOscErr,
-      };
+      return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
     }
 
     await new Promise((r) => setTimeout(r, 450));

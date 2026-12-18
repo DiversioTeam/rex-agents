@@ -2256,6 +2256,146 @@ console.log("{}");
     assert.equal(getPeerRequestResult(preDeliveryBlocked.requestId, { env }).status, "blocked");
     assert.equal(getPeerRequestResult(preDeliveryBlocked.requestId, { env }).resumeCommand, undefined);
 
+    // Case 6h (Legacy delivered record without `deliveredAt`): a pre-upgrade delivered request
+    // carrying `preSendCursor` and `status: "blocked"` MUST still poll and recover its reply file!
+    const legacyId = "legacy-delivered-blocked-01";
+    const legacyReplyPath = join(stateDir, "replies", `${legacyId}.md`);
+    saveRequestRecord(
+      {
+        requestId: legacyId,
+        callerBlockId: "block:caller-1",
+        callerHarness: "claude",
+        targetBlockId: "block:local-pi",
+        targetHarness: "pi",
+        targetCwd: cwd,
+        transcriptPath: piSessionPath,
+        transcriptConfidence: "exact",
+        preSendCursor: { entryCount: 0 },
+        replyFilePath: legacyReplyPath,
+        readOnlyMode: "advisory",
+        status: "blocked",
+        blockedKind: "approval",
+        error: "Mid-turn approval in previous release",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      env,
+    );
+    writeFileSync(
+      legacyReplyPath,
+      `Legacy reply recovered after unblock\n${buildReplySentinel(legacyId)}\n`,
+      "utf8",
+    );
+    localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
+    const legacyRecovered = await waitForPeerRequest(localRex, piLocalReg, legacyId, {
+      waitMs: 3000,
+      env,
+    });
+    assert.equal(legacyRecovered.status, "completed");
+    assert.equal(legacyRecovered.replyMarkdown, "Legacy reply recovered after unblock");
+
+    // Case 6i (Overlapping waits — `failed` saved concurrently before `blocked` branch saves):
+    // Both waits AND `get_result` MUST agree on the stored `failed` outcome and diagnostic!
+    writeFileSync(piSessionPath, "", "utf8");
+    localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
+    const raceFailVsBlockedReq = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: "Worker exits while second waiter sees approval prompt",
+      noWait: true,
+      env,
+    });
+    const exitedClient: RexClient = {
+      ...localRex,
+      whoami: () => localRex.whoami(),
+      listSessions: () => localRex.listSessions(),
+      listWindows: () => localRex.listWindows(),
+      inspectSession: (s) => localRex.inspectSession(s),
+      listBlocks: () => localRex.listBlocks(),
+      getBlockProcess: () => ({ last_exit: 1 }),
+      getBlockProgramStatus: () => [],
+      getBlockResumeRecords: () => [],
+      getBlockTitle: () => "Pi",
+      getBlockModes: () => ({}),
+      captureBlock: () => "",
+      submitText: () => {},
+      openWindow: (o) => localRex.openWindow(o),
+      openSplit: (o) => localRex.openSplit(o),
+      closeBlock: (b) => localRex.closeBlock(b),
+      closeWindow: () => localRex.closeWindow(),
+    };
+    const blockedClient: RexClient = {
+      ...exitedClient,
+      getBlockProcess: () => ({ foreground: { pid: process.pid, name: "pi", cwd } }),
+      getBlockProgramStatus: () => {
+        // Deterministically simulate waiter 1 saving terminal `failed` right before waiter 2's
+        // `blocked` branch calls `saveRequestRecordAtomic`!
+        const cur = readRequestRecord(raceFailVsBlockedReq.requestId, env);
+        if (cur && cur.status !== "failed") {
+          saveRequestRecord(
+            { ...cur, status: "failed", error: "Target block:local-pi (pi) exited with status 1 before completing the reply." },
+            env,
+          );
+        }
+        return [
+          { owner: { pid: process.pid, name: "pi" }, state: "blocked", kind: "approval", msg: "Stale approval" },
+        ];
+      },
+    };
+    const [firstExitOutcome, secondBlockedRace] = await Promise.all([
+      waitForPeerRequest(blockedClient, piLocalReg, raceFailVsBlockedReq.requestId, {
+        waitMs: 3000,
+        env,
+      }),
+      waitForPeerRequest(exitedClient, piLocalReg, raceFailVsBlockedReq.requestId, {
+        waitMs: 3000,
+        env,
+      }),
+    ]);
+    assert.equal(firstExitOutcome.status, "failed");
+    assert.match(firstExitOutcome.error ?? "", /exited with status 1/);
+    assert.equal(secondBlockedRace.status, "failed");
+    assert.match(secondBlockedRace.error ?? "", /exited with status 1/);
+    assert.equal(getPeerRequestResult(raceFailVsBlockedReq.requestId, { env }).status, "failed");
+
+    // Case 6j (Remote declarative adapter with interpreter binary + configured script arg):
+    // `openWindow` MUST receive the full argv `["/opt/peer/bin/python3", "/opt/peer/agent.py", "--interactive"]`!
+    const pyDeclAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-agent",
+      displayName: "Python Agent",
+      binaryNames: ["/opt/peer/bin/python3"],
+      interactiveArgs: ["/opt/peer/agent.py", "--interactive"],
+      readyPromptRegex: "ready>",
+    });
+    const pyDeclReg = new AdapterRegistry([pyDeclAdapter], { loadUserDeclarative: false });
+    let capturedPyCmd: readonly string[] | undefined;
+    const prevRemoteOpenWindow = remoteRex.onOpenWindow;
+    remoteRex.onOpenWindow = (o) => {
+      capturedPyCmd = o.command;
+      remoteRex.blocks.push({
+        block_id: "block:remote-py-decl",
+        window_id: "window:remote-py-decl",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-py-decl", {
+        foreground: { pid: 66001, name: "python3", cwd: "/srv/py-app" },
+      });
+      remoteRex.statuses.set("block:remote-py-decl", []);
+      remoteRex.screens.set("block:remote-py-decl", "ready>");
+      return { window_id: "window:remote-py-decl", block_ids: ["block:remote-py-decl"] };
+    };
+    await spawnPeerInRex(remoteRex, pyDeclReg, {
+      harness: "py-agent",
+      cwd: "/srv/py-app",
+      placement: { kind: "window", name: "py-remote" },
+      env,
+    });
+    remoteRex.onOpenWindow = prevRemoteOpenWindow;
+    assert.deepEqual(capturedPyCmd, ["/opt/peer/bin/python3", "/opt/peer/agent.py", "--interactive"]);
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-py-decl"], env });
+    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-py-decl");
+
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(
       (b) => b.block_id !== "block:local-exit" && b.block_id !== "block:local-codex" && b.block_id !== "block:local-pi",
