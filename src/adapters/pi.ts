@@ -306,6 +306,7 @@ export const piAdapter: HarnessAdapter = {
     let matchedRequestTurnSeen = false;
     let collectingForRequest = false;
     let latestFinalReply: string | undefined;
+    let requestFinalized = false;
 
     for (const entry of activeBranch) {
       if (entry.type !== "message" || !entry.message) continue;
@@ -324,6 +325,7 @@ export const piAdapter: HarnessAdapter = {
           matchedRequestTurnSeen = true;
           collectingForRequest = true;
           latestFinalReply = undefined;
+          requestFinalized = false;
         } else if (collectingForRequest) {
           collectingForRequest = false;
         }
@@ -340,16 +342,28 @@ export const piAdapter: HarnessAdapter = {
             timestamp: entry.timestamp,
             isFinalAnswer: isTerminal,
           });
-          if (collectingForRequest && isTerminal) {
-            latestFinalReply = text;
+          if (collectingForRequest) {
+            if (isTerminal) {
+              latestFinalReply = text;
+              requestFinalized = true;
+            } else {
+              requestFinalized = false;
+            }
           }
+        } else if (collectingForRequest && !isTerminal) {
+          requestFinalized = false;
         }
       } else if (role === "toolResult") {
         isIdle = false;
+        if (collectingForRequest) {
+          requestFinalized = false;
+        }
       }
     }
 
     const maxTurns = opts?.maxTurns ?? 20;
+    const matchedReplyFinalized =
+      matchedRequestTurnSeen && requestFinalized && Boolean(latestFinalReply);
     return {
       cursor: {
         entryCount: lines.length,
@@ -360,8 +374,8 @@ export const piAdapter: HarnessAdapter = {
       isIdle,
       hasPendingSubagents: false,
       matchedRequestTurnSeen,
-      matchedReplyMarkdown:
-        matchedRequestTurnSeen && isIdle ? latestFinalReply : undefined,
+      matchedReplyFinalized,
+      matchedReplyMarkdown: matchedReplyFinalized ? latestFinalReply : undefined,
     };
   },
 

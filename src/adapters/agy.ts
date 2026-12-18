@@ -219,6 +219,8 @@ export const agyAdapter: HarnessAdapter = {
     let matchedRequestTurnSeen = false;
     let collectingForRequest = false;
     let latestTerminalReplyForRequest: string | undefined;
+    let requestPendingSubagents = 0;
+    let requestFinalized = false;
 
     for (const line of lines) {
       let rec: Record<string, unknown>;
@@ -245,6 +247,9 @@ export const agyAdapter: HarnessAdapter = {
         lastStepWasTerminalPlanner = false;
         if (content.includes("<SYSTEM_MESSAGE>") && content.includes("subagent")) {
           pendingSubagentCount = Math.max(0, pendingSubagentCount - 1);
+          if (collectingForRequest) {
+            requestPendingSubagents = Math.max(0, requestPendingSubagents - 1);
+          }
         }
         if (content && !content.startsWith("The following is a <SYSTEM_MESSAGE>")) {
           turns.push({
@@ -257,6 +262,8 @@ export const agyAdapter: HarnessAdapter = {
             matchedRequestTurnSeen = true;
             collectingForRequest = true;
             latestTerminalReplyForRequest = undefined;
+            requestPendingSubagents = 0;
+            requestFinalized = false;
           } else if (collectingForRequest) {
             collectingForRequest = false;
           }
@@ -265,6 +272,9 @@ export const agyAdapter: HarnessAdapter = {
         for (const tc of toolCalls) {
           if (tc && typeof tc === "object" && (tc as { name?: string }).name === "invoke_subagent") {
             pendingSubagentCount++;
+            if (collectingForRequest) {
+              requestPendingSubagents++;
+            }
           }
         }
         const isTerminal = status === "DONE" && toolCalls.length === 0 && content.length > 0;
@@ -279,24 +289,30 @@ export const agyAdapter: HarnessAdapter = {
           });
           if (collectingForRequest) {
             latestTerminalReplyForRequest = content;
+            requestFinalized = requestPendingSubagents === 0;
           }
+        } else if (collectingForRequest) {
+          requestFinalized = false;
         }
       } else {
         lastStepWasTerminalPlanner = false;
+        if (collectingForRequest) {
+          requestFinalized = false;
+        }
       }
     }
 
     const maxTurns = opts?.maxTurns ?? 20;
+    const matchedReplyFinalized =
+      matchedRequestTurnSeen && requestFinalized && Boolean(latestTerminalReplyForRequest);
     return {
       cursor: { lastStepIndex, lineCount: lines.length, byteSize: st.size },
       turns: turns.length > maxTurns ? turns.slice(-maxTurns) : turns,
       isIdle: lastStepWasTerminalPlanner,
       hasPendingSubagents: pendingSubagentCount > 0,
       matchedRequestTurnSeen,
-      matchedReplyMarkdown:
-        matchedRequestTurnSeen && lastStepWasTerminalPlanner && pendingSubagentCount === 0
-          ? latestTerminalReplyForRequest
-          : undefined,
+      matchedReplyFinalized,
+      matchedReplyMarkdown: matchedReplyFinalized ? latestTerminalReplyForRequest : undefined,
     };
   },
 

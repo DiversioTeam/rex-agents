@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
 import { codexAdapter } from "../src/adapters/codex.js";
+import { piAdapter } from "../src/adapters/pi.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
 import {
@@ -1781,9 +1782,81 @@ console.log("{}");
     assert.equal(codexStoredA.status, "completed");
     assert.equal(codexStoredA.replyMarkdown, "Codex Turn A finalized answer");
 
-    // Remove synthetic local-exit / local-codex blocks so later checks remain unaffected.
+    // Case 6 (real built-in Pi adapter): request A gets a final `stop` answer, then turn B's
+    // user message is appended before the worker exits (`isIdle: false`). Both `wait(A)` and
+    // `get_result(A)` MUST recover A's finalized answer!
+    const piSessionPath = join(tmp, "pi-two-turn-session.jsonl");
+    writeFileSync(piSessionPath, "", "utf8");
+    const piLocalAdapter: HarnessAdapter = {
+      ...piAdapter,
+      detectProcess: (snap) =>
+        snap.process.foreground?.name === "pi"
+          ? { adapterId: "pi", harnessPid: snap.process.foreground.pid, isForegroundItself: true }
+          : null,
+      resolveTranscript: () => ({
+        adapterId: "pi",
+        status: "ready",
+        confidence: "exact",
+        path: piSessionPath,
+        evidence: "test",
+      }),
+    };
+    const piLocalReg = new AdapterRegistry([piLocalAdapter], { loadUserDeclarative: false });
+    localRex.blocks.push({
+      block_id: "block:local-pi",
+      window_id: "window:peer",
+      creator_name: "com.superlogical.terminal",
+      host_id: localRex.who.host_id,
+    });
+    localRex.processes.set("block:local-pi", { foreground: { pid: process.pid, name: "pi", cwd } });
+    localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
+    localRex.screens.set("block:local-pi", "> ");
+    const piReqA = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: "Pi Turn A question",
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      piSessionPath,
+      [
+        JSON.stringify({
+          type: "message",
+          id: "m1",
+          parentId: null,
+          message: { role: "user", content: [{ type: "text", text: `request_id=${piReqA.requestId}\nPi Turn A question` }] },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "m2",
+          parentId: "m1",
+          message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Pi Turn A finalized answer" }] },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "m3",
+          parentId: "m2",
+          message: { role: "user", content: [{ type: "text", text: "Unrelated Pi Turn B prompt" }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    localRex.processes.set("block:local-pi", { last_exit: 1 });
+    localRex.statuses.set("block:local-pi", []);
+    const piWaitA = await waitForPeerRequest(localRex, piLocalReg, piReqA.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(piWaitA.status, "completed");
+    assert.equal(piWaitA.fidelity, "structured_transcript");
+    assert.equal(piWaitA.replyMarkdown, "Pi Turn A finalized answer");
+    const piStoredA = getPeerRequestResult(piReqA.requestId, { env });
+    assert.equal(piStoredA.status, "completed");
+    assert.equal(piStoredA.replyMarkdown, "Pi Turn A finalized answer");
+
+    // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(
-      (b) => b.block_id !== "block:local-exit" && b.block_id !== "block:local-codex",
+      (b) => b.block_id !== "block:local-exit" && b.block_id !== "block:local-codex" && b.block_id !== "block:local-pi",
     );
 
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
@@ -2850,6 +2923,19 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     assert.equal(aiderBusyClose.closedBlocks.length, 0);
     assert.equal(localRex.closedBlocks.length, closedBeforeAider);
     assert.match(aiderBusyClose.skipped[0]?.reason ?? "", /dialog_blocked/);
+    assert.equal(listActiveLeases({ blockId: "block:aider-approval" }, env).length, 1);
+
+    // Same Aider pane with an unsent draft in its composer (`state: "ready", hasUnsentDraft: true`)
+    // MUST also be preserved by `skipIfBusy: true` with zero close calls and an active lease!
+    localRex.screens.set("block:aider-approval", "> please keep my draft");
+    const aiderDraftClose = await closeLeasedPanes(localRex, {
+      blockIds: ["block:aider-approval"],
+      skipIfBusy: true,
+      env,
+    });
+    assert.equal(aiderDraftClose.closedBlocks.length, 0);
+    assert.equal(localRex.closedBlocks.length, closedBeforeAider);
+    assert.match(aiderDraftClose.skipped[0]?.reason ?? "", /unsent draft/);
     assert.equal(listActiveLeases({ blockId: "block:aider-approval" }, env).length, 1);
 
     // 5b-4. Cleanup `whoami()` connection failure after a completed ephemeral MCP ask MUST still

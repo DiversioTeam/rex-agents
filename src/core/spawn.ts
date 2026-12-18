@@ -904,10 +904,17 @@ export async function closeLeasedPanes(
           const screen = rex.captureBlock(blockId, { trim: true, maxChars: 6000 });
           const modes = rex.getBlockModes(blockId);
           const classified = adapter.classifyScreen(screen, modes);
-          if (classified.state === "working" || classified.state === "dialog_blocked") {
+          if (
+            classified.state === "working" ||
+            classified.state === "dialog_blocked" ||
+            classified.hasUnsentDraft
+          ) {
+            const detail = classified.hasUnsentDraft
+              ? "unsent draft in composer"
+              : `${classified.state}${classified.reason ? `: ${classified.reason}` : ""}`;
             skipped.push({
               blockId,
-              reason: `Pane is currently busy (${classified.state}${classified.reason ? `: ${classified.reason}` : ""}); preserving pane`,
+              reason: `Pane is currently busy (${detail}); preserving pane`,
             });
             continue;
           }
