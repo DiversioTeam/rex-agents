@@ -452,7 +452,13 @@ export async function spawnPeerInRex(
     initialAskOutcome = await askPeer(rex, registry, {
       target: blockId,
       prompt: opts.initialPrompt,
-      cwdFilter: isEffectivelyRemote ? (targetCwd !== "." ? targetCwd : observedCwd) : undefined,
+      cwdFilter: isEffectivelyRemote
+        ? targetCwd !== "."
+          ? targetCwd
+          : observedCwd
+        : opts.cwd?.trim()
+          ? targetCwd
+          : undefined,
       readOnly: permissionProfile === "read-only",
       subagents: subagentPolicy,
       allowCrossRepo: opts.allowCrossRepo,

@@ -282,43 +282,46 @@ export function discoverAgents(
         proc.foreground?.pid === detected.harnessPid
           ? proc.foreground
           : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
+      // Scope authorization MUST rely on the matched live harness process's cwd, never a stale
+      // saved resume record whose directory may no longer reflect where the worker is running.
+      const liveCwd = (harnessEntry?.cwd || "").trim();
       const paneCwd =
-        harnessEntry?.cwd ||
-        (detected.isForegroundItself ? proc.foreground?.cwd : undefined) ||
+        liveCwd ||
         resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd ||
         "";
-      const targetRepo = isForeignHost || !paneCwd
-        ? { canonicalCwd: paneCwd, gitWorktreeRoot: null, gitCommonDir: null }
-        : resolveRepoScope(paneCwd);
+      const targetRepo = isForeignHost || !liveCwd
+        ? { canonicalCwd: liveCwd, gitWorktreeRoot: null, gitCommonDir: null }
+        : resolveRepoScope(liveCwd);
 
       const withinCallerRepo =
         !isForeignHost &&
-        Boolean(paneCwd) &&
+        Boolean(liveCwd) &&
         isWithinRepoScope(callerRepo, targetRepo, { allowCrossRepo: false, allowSiblingWorktrees: false });
       const withinCallerWorktrees =
         !isForeignHost &&
-        Boolean(paneCwd) &&
+        Boolean(liveCwd) &&
         isWithinRepoScope(callerRepo, targetRepo, { allowCrossRepo: false, allowSiblingWorktrees: true });
 
       if (isEffectivelyRemote) {
         if (!opts.allowCrossRepo) {
-          if (!opts.cwdFilter || !isWithinRemoteCwdScope(paneCwd, opts.cwdFilter)) {
+          if (!opts.cwdFilter || !isWithinRemoteCwdScope(liveCwd, opts.cwdFilter)) {
             continue;
           }
-        } else if (opts.cwdFilter && !isWithinRemoteCwdScope(paneCwd, opts.cwdFilter)) {
+        } else if (opts.cwdFilter && !isWithinRemoteCwdScope(liveCwd, opts.cwdFilter)) {
           continue;
         }
       } else {
         if (
           !opts.allowCrossRepo &&
-          !isWithinRepoScope(callerRepo, targetRepo, {
-            allowCrossRepo: false,
-            allowSiblingWorktrees: opts.allowSiblingWorktrees ?? true,
-          })
+          (!liveCwd ||
+            !isWithinRepoScope(callerRepo, targetRepo, {
+              allowCrossRepo: false,
+              allowSiblingWorktrees: opts.allowSiblingWorktrees ?? true,
+            }))
         ) {
           continue;
         }
-        if (localCwdFilter && !isWithinRemoteCwdScope(targetRepo.canonicalCwd, localCwdFilter)) {
+        if (localCwdFilter && (!liveCwd || !isWithinRemoteCwdScope(targetRepo.canonicalCwd, localCwdFilter))) {
           continue;
         }
       }

@@ -3596,9 +3596,178 @@ console.log("{}");
         assert.match(localDriftAsk.error ?? "", driftCase.expectRe);
         localRex.blocks = localRex.blocks.filter((b) => b.block_id !== blockId);
       }
+
+      // Local `spawnPeerInRex` (with `initialPrompt`) and local `fanoutPeers` (pane mode) with an
+      // explicit `--cwd` (`packages/a`) MUST preserve that subdir filter into `askPeer` so a worker
+      // moving to `packages/b` in the SAME worktree receives ZERO submissions!
+      const pkgA = join(wtMain, "packages", "a");
+      const pkgB = join(wtMain, "packages", "b");
+      mkdirSync(pkgA, { recursive: true });
+      mkdirSync(pkgB, { recursive: true });
+      const localBinDir = join(tmp, "local-drift-bin");
+      mkdirSync(localBinDir, { recursive: true });
+      const fakeLocalWorkerBin = join(localBinDir, "local-drift-cli");
+      writeFileSync(fakeLocalWorkerBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const localDriftAdapter = createDeclarativeAdapter({
+        schemaVersion: 1,
+        id: "local-drift-agent",
+        displayName: "Local Drift Agent",
+        binaryNames: ["local-drift-cli"],
+        envOverrideVar: "LOCAL_DRIFT_CLI_PATH",
+        readyPromptRegex: "ready>",
+      });
+      const localDriftReg = new AdapterRegistry([localDriftAdapter], { loadUserDeclarative: false });
+      const localDriftEnv: NodeJS.ProcessEnv = { ...env, LOCAL_DRIFT_CLI_PATH: fakeLocalWorkerBin };
+
+      // 1) Local `spawnPeerInRex` with explicit `cwd: pkgA` drifting to `pkgB` before `verifySendableNow`:
+      let spawnDriftReads = 0;
+      let spawnDriftSubmits = 0;
+      const prevLocalOpenForDrift = localRex.onOpenWindow;
+      const prevLocalSubForSpawnDrift = localRex.onSubmit;
+      const origLocalProcForSpawnDrift = localRex.getBlockProcess.bind(localRex);
+      localRex.onOpenWindow = () => {
+        localRex.blocks.push({
+          block_id: "block:local-spawn-subdir-drift",
+          window_id: "window:local-spawn-subdir-drift",
+          creator_name: "com.superlogical.terminal",
+          host_id: localRex.who.host_id,
+        });
+        localRex.processes.set("block:local-spawn-subdir-drift", {
+          foreground: { pid: process.pid, name: "local-drift-cli", path: fakeLocalWorkerBin, cwd: pkgA },
+        });
+        localRex.statuses.set("block:local-spawn-subdir-drift", []);
+        localRex.screens.set("block:local-spawn-subdir-drift", "ready>");
+        return { window_id: "window:local-spawn-subdir-drift", block_ids: ["block:local-spawn-subdir-drift"] };
+      };
+      localRex.onSubmit = (bid) => {
+        if (bid === "block:local-spawn-subdir-drift") spawnDriftSubmits++;
+      };
+      localRex.getBlockProcess = (bid: string) => {
+        if (bid === "block:local-spawn-subdir-drift") {
+          spawnDriftReads++;
+          // Read 1 = spawn boot readiness (in pkgA), read 2 = askPeer discovery (in pkgA),
+          // read 3+ = verifySendableNow (drifted to pkgB inside the SAME worktree)!
+          if (spawnDriftReads >= 3) {
+            return {
+              foreground: { pid: process.pid, name: "local-drift-cli", path: fakeLocalWorkerBin, cwd: pkgB },
+            };
+          }
+        }
+        return origLocalProcForSpawnDrift(bid);
+      };
+      const localSpawnDriftRes = await spawnPeerInRex(localRex, localDriftReg, {
+        harness: "local-drift-agent",
+        cwd: pkgA,
+        placement: { kind: "window", name: "local-spawn-drift" },
+        initialPrompt: "Must not deliver after moving from packages/a to packages/b",
+        bootTimeoutMs: 4000,
+        waitReplyMs: 2000,
+        env: localDriftEnv,
+      });
+      localRex.getBlockProcess = origLocalProcForSpawnDrift;
+      localRex.onSubmit = prevLocalSubForSpawnDrift;
+      localRex.onOpenWindow = prevLocalOpenForDrift;
+      assert.equal(localSpawnDriftRes.initialAskOutcome?.status, "failed");
+      assert.equal(spawnDriftSubmits, 0, "local spawnPeerInRex subdir drift must make zero submissions");
+      assert.match(localSpawnDriftRes.initialAskOutcome?.error ?? "", /outside requested scope/);
+      await closeLeasedPanes(localRex, { blockIds: ["block:local-spawn-subdir-drift"], env: localDriftEnv });
+      localRex.blocks = localRex.blocks.filter((b) => b.block_id !== "block:local-spawn-subdir-drift");
+
+      // 2) Local `fanoutPeers` (pane mode) with explicit `cwd: pkgA` drifting to `pkgB` before `verifySendableNow`:
+      let fanoutDriftReads = 0;
+      let fanoutDriftSubmits = 0;
+      localRex.onOpenWindow = () => {
+        localRex.blocks.push({
+          block_id: "block:local-fanout-subdir-drift",
+          window_id: "window:local-fanout-subdir-drift",
+          creator_name: "com.superlogical.terminal",
+          host_id: localRex.who.host_id,
+        });
+        localRex.processes.set("block:local-fanout-subdir-drift", {
+          foreground: { pid: process.pid, name: "local-drift-cli", path: fakeLocalWorkerBin, cwd: pkgA },
+        });
+        localRex.statuses.set("block:local-fanout-subdir-drift", []);
+        localRex.screens.set("block:local-fanout-subdir-drift", "ready>");
+        return { window_id: "window:local-fanout-subdir-drift", block_ids: ["block:local-fanout-subdir-drift"] };
+      };
+      localRex.onSubmit = (bid) => {
+        if (bid === "block:local-fanout-subdir-drift") fanoutDriftSubmits++;
+      };
+      localRex.getBlockProcess = (bid: string) => {
+        if (bid === "block:local-fanout-subdir-drift") {
+          fanoutDriftReads++;
+          if (fanoutDriftReads >= 3) {
+            return {
+              foreground: { pid: process.pid, name: "local-drift-cli", path: fakeLocalWorkerBin, cwd: pkgB },
+            };
+          }
+        }
+        return origLocalProcForSpawnDrift(bid);
+      };
+      const localFanoutDriftRes = await fanoutPeers(localRex, localDriftReg, {
+        harnesses: ["local-drift-agent"],
+        mode: "pane",
+        cwd: pkgA,
+        prompt: "Must not deliver after moving from packages/a to packages/b",
+        timeoutMs: 3000,
+        env: localDriftEnv,
+      });
+      localRex.getBlockProcess = origLocalProcForSpawnDrift;
+      localRex.onSubmit = prevLocalSubForSpawnDrift;
+      localRex.onOpenWindow = prevLocalOpenForDrift;
+      assert.equal(localFanoutDriftRes.results[0]?.ok, false);
+      assert.equal(fanoutDriftSubmits, 0, "local pane fanout subdir drift must make zero submissions");
+      assert.match(localFanoutDriftRes.results[0]?.error ?? "", /outside requested scope/);
+      localRex.blocks = localRex.blocks.filter((b) => b.block_id !== "block:local-fanout-subdir-drift");
     } finally {
       process.chdir(prevProcessCwd);
     }
+
+    // Remote pane with empty live cwd + in-scope saved resume record MUST be excluded from scoped
+    // discovery AND record ZERO viewport captures during `peekPeer`!
+    remoteRex.blocks.push({
+      block_id: "block:remote-empty-live-cwd",
+      window_id: "window:remote-empty-live-cwd",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-empty-live-cwd", {
+      foreground: { pid: 66130, name: "claude", cwd: "" },
+    });
+    remoteRex.resumes.set("block:remote-empty-live-cwd", [
+      { program: "claude", cwd: "/srv/resume-only" },
+    ]);
+    remoteRex.statuses.set("block:remote-empty-live-cwd", [
+      { owner: { pid: 66130, name: "claude" }, app: "claude", state: "idle" },
+    ]);
+    remoteRex.screens.set("block:remote-empty-live-cwd", "SECRET_VIEWPORT_SHOULD_NOT_BE_CAPTURED");
+    const emptyLiveDisc = discoverAgents(remoteRex, registry, {
+      cwdFilter: "/srv/resume-only",
+      env,
+    });
+    assert.deepEqual(
+      emptyLiveDisc.agents.map((a) => a.blockId),
+      [],
+      "scoped discovery must not authorize a remote pane from a saved resume cwd when live cwd is empty",
+    );
+    let emptyLiveCaptures = 0;
+    const origRemoteCapture = remoteRex.captureBlock.bind(remoteRex);
+    remoteRex.captureBlock = (bid: string, o?: { trim?: boolean; maxChars?: number }) => {
+      if (bid === "block:remote-empty-live-cwd") emptyLiveCaptures++;
+      return origRemoteCapture(bid, o);
+    };
+    assert.throws(
+      () =>
+        peekPeer(remoteRex, registry, {
+          target: "block:remote-empty-live-cwd",
+          cwdFilter: "/srv/resume-only",
+          env,
+        }),
+      /No peer agent panes found/,
+    );
+    remoteRex.captureBlock = origRemoteCapture;
+    assert.equal(emptyLiveCaptures, 0, "peekPeer must record zero viewport captures when live cwd is empty");
+    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-empty-live-cwd");
 
     // Case 6j-13 (Malformed `scriptPath: ["worker.py"]` JSON manifest fails at load time with a warning
     // instead of crashing discovery for healthy adapters):
