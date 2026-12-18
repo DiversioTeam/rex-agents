@@ -1157,6 +1157,33 @@ console.log("{}");
     assert.equal(headerScrolledOutcome.status, "completed");
     assert.equal(headerScrolledOutcome.replyMarkdown, "Complete answer after long prompt.");
 
+    // 3c-2. Remote reply quoting the request header (`[REX-AGENTS PEER REQUEST | request_id=...]`)
+    //       MUST still complete with the exact quoted answer when both boundary markers are visible!
+    let quotedHeaderReqId = "";
+    remoteRex.onSubmit = (blockId, text) => {
+      quotedHeaderReqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\nThe received header was [REX-AGENTS PEER REQUEST | request_id=${quotedHeaderReqId}].\n${buildReplySentinel(quotedHeaderReqId)}\n❯ `,
+      );
+    };
+    const quotedHeaderAsk = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Echo the header you received",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    const quotedHeaderWaited = await waitForPeerRequest(remoteRex, registry, quotedHeaderAsk.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(quotedHeaderWaited.status, "completed");
+    assert.equal(
+      quotedHeaderWaited.replyMarkdown,
+      `The received header was [REX-AGENTS PEER REQUEST | request_id=${quotedHeaderReqId}].`,
+    );
+
     // 3d. Overlapping remote waiters where one observes complete boundaries and another observes
     //     a truncated capture MUST BOTH return the winning `completed` reply!
     remoteRex.onSubmit = () => {
@@ -2678,6 +2705,163 @@ console.log("{}");
     remoteRex.blocks = remoteRex.blocks.filter(
       (b) => b.block_id !== "block:remote-py-flag" && b.block_id !== "block:remote-py-flag-other",
     );
+
+    // Case 6j-4 (Extensionless script followed by a script-argument path, e.g. `python3 runner templates/format.py`):
+    // `extractConfiguredScript` MUST select `runner` (the first script operand), NOT `templates/format.py`!
+    const pyRunnerAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-runner-agent",
+      displayName: "Python Runner Agent",
+      binaryNames: ["python3"],
+      interactiveArgs: ["runner", "templates/format.py"],
+      readyPromptRegex: "ready>",
+    });
+    const pyRunnerReg = new AdapterRegistry([pyRunnerAdapter], { loadUserDeclarative: false });
+    for (const rp of [
+      { id: "block:remote-py-runner", pid: 66030, script: "/srv/project/runner" },
+      { id: "block:remote-py-template", pid: 66031, script: "/srv/project/templates/format.py" },
+    ]) {
+      remoteRex.blocks.push({
+        block_id: rp.id,
+        window_id: "window:remote-py-runner",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set(rp.id, {
+        foreground: {
+          pid: rp.pid,
+          name: "python3",
+          path: "/usr/bin/python3",
+          script: rp.script,
+          cwd: "/srv/project",
+        },
+      });
+      remoteRex.statuses.set(rp.id, []);
+      remoteRex.screens.set(rp.id, "ready>");
+    }
+    const runnerDisc = discoverAgents(remoteRex, pyRunnerReg, {
+      cwdFilter: "/srv/project",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      runnerDisc.agents.map((a) => a.blockId),
+      ["block:remote-py-runner"],
+      "extensionless script operand `runner` must be selected instead of its template argument `templates/format.py`",
+    );
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-py-runner" && b.block_id !== "block:remote-py-template",
+    );
+
+    // Case 6j-5 (Shell-backed worker `/bin/bash /opt/peer/agent.sh` alongside bare login shell and unrelated script):
+    // Discovery MUST NOT drop a shell carrying script metadata; bare login shell and unrelated scripts stay excluded!
+    const bashAgentAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "bash-agent",
+      displayName: "Bash Agent",
+      binaryNames: ["/bin/bash"],
+      scriptPath: "/opt/peer/agent.sh",
+      interactiveArgs: ["/opt/peer/agent.sh"],
+      readyPromptRegex: "ready>",
+    });
+    const bashAgentReg = new AdapterRegistry([bashAgentAdapter], { loadUserDeclarative: false });
+    const prevRemoteOpenForBash = remoteRex.onOpenWindow;
+    remoteRex.onOpenWindow = () => {
+      remoteRex.blocks.push({
+        block_id: "block:remote-bash-worker",
+        window_id: "window:remote-bash-worker",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-bash-worker", {
+        foreground: {
+          pid: 66040,
+          name: "bash",
+          path: "/bin/bash",
+          script: "/opt/peer/agent.sh",
+          cwd: "/srv/bash-app",
+        },
+      });
+      remoteRex.statuses.set("block:remote-bash-worker", []);
+      remoteRex.screens.set("block:remote-bash-worker", "ready>");
+      return { window_id: "window:remote-bash-worker", block_ids: ["block:remote-bash-worker"] };
+    };
+    await spawnPeerInRex(remoteRex, bashAgentReg, {
+      harness: "bash-agent",
+      cwd: "/srv/bash-app",
+      placement: { kind: "window", name: "bash-worker" },
+      bootTimeoutMs: 4000,
+      env,
+    });
+    remoteRex.onOpenWindow = prevRemoteOpenForBash;
+    // Add a bare login shell and an unrelated bash script in the same cwd.
+    remoteRex.blocks.push(
+      {
+        block_id: "block:remote-bash-login",
+        window_id: "window:remote-bash-worker",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+      {
+        block_id: "block:remote-bash-other",
+        window_id: "window:remote-bash-worker",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+    );
+    remoteRex.processes.set("block:remote-bash-login", {
+      foreground: { pid: 66041, name: "bash", path: "/bin/bash", cwd: "/srv/bash-app" },
+    });
+    remoteRex.statuses.set("block:remote-bash-login", []);
+    remoteRex.screens.set("block:remote-bash-login", "ready>");
+    remoteRex.processes.set("block:remote-bash-other", {
+      foreground: {
+        pid: 66042,
+        name: "bash",
+        path: "/bin/bash",
+        script: "/srv/other/deploy.sh",
+        cwd: "/srv/bash-app",
+      },
+    });
+    remoteRex.statuses.set("block:remote-bash-other", []);
+    remoteRex.screens.set("block:remote-bash-other", "ready>");
+    const bashDisc = discoverAgents(remoteRex, bashAgentReg, {
+      cwdFilter: "/srv/bash-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      bashDisc.agents.map((a) => a.blockId),
+      ["block:remote-bash-worker"],
+      "shell-backed worker must be discovered after boot while bare login shell and unrelated script stay excluded",
+    );
+    const prevRemoteSubmitForBash = remoteRex.onSubmit;
+    remoteRex.onSubmit = (blockId, text) => {
+      if (blockId === "block:remote-bash-worker") {
+        const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+        remoteRex.screens.set(
+          blockId,
+          `${text}\nBash worker reply.\n${buildReplySentinel(reqId)}\nready>`,
+        );
+      }
+    };
+    const bashAsk = await askPeer(remoteRex, bashAgentReg, {
+      target: "bash-agent",
+      cwdFilter: "/srv/bash-app",
+      prompt: "Verify bash worker ask",
+      waitReplyMs: 4000,
+      env,
+    });
+    remoteRex.onSubmit = prevRemoteSubmitForBash;
+    assert.equal(bashAsk.status, "completed");
+    assert.match(bashAsk.replyMarkdown ?? "", /Bash worker reply/);
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-bash-worker"], env });
+    const bashCleanupIds = new Set([
+      "block:remote-bash-worker",
+      "block:remote-bash-login",
+      "block:remote-bash-other",
+    ]);
+    remoteRex.blocks = remoteRex.blocks.filter((b) => !bashCleanupIds.has(b.block_id));
 
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
     // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the

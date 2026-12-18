@@ -105,14 +105,11 @@ const VALUE_TAKING_INTERPRETER_FLAGS = new Set([
   "--with",
 ]);
 
-const SCRIPT_EXT_RE = /\.(?:py|pyw|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh|bash|zsh|lua|jar|ps1|r|jl)$/i;
-
 function extractConfiguredScript(manifest: DeclarativeAdapterManifest): string | null {
   const explicit = manifest.scriptPath?.trim();
   if (explicit) return explicit;
   const args = manifest.interactiveArgs;
   if (!args) return null;
-  let firstPositional: string | null = null;
   let afterDoubleDash = false;
   let skipNext = false;
   for (const raw of args) {
@@ -134,14 +131,12 @@ function extractConfiguredScript(manifest: DeclarativeAdapterManifest): string |
         continue;
       }
     }
-    if (trimmed.includes("/") || SCRIPT_EXT_RE.test(trimmed)) {
-      return trimmed;
-    }
-    if (!firstPositional) {
-      firstPositional = trimmed;
-    }
+    // Preserve the first script operand after recognized interpreter options so a
+    // script's own arguments (e.g. `python3 runner templates/format.py`) are never
+    // mistaken for the worker script. Use `manifest.scriptPath` for custom option grammars.
+    return trimmed;
   }
-  return firstPositional;
+  return null;
 }
 
 function matchesConfiguredScript(configuredScript: string, entryScript: string, paneCwd: string): boolean {

@@ -669,25 +669,21 @@ function tryExtractRemoteScreenReply(
     return { kind: "transient_error" };
   }
   const sentinel = buildReplySentinel(record.requestId);
-  const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
   const endMarker = buildQuestionEndMarker(record.requestId);
-  const headerIdx = rawScreen.lastIndexOf(requestHeader);
-  const endMarkerMatch = findStandaloneLineMatch(
-    rawScreen,
-    endMarker,
-    headerIdx !== -1 ? headerIdx : 0,
-  );
-  const replyRegion =
-    endMarkerMatch !== null ? rawScreen.slice(endMarkerMatch.endIndex) : rawScreen;
-  const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
-
+  const endMarkerMatch = findStandaloneLineMatch(rawScreen, endMarker, 0);
+  if (endMarkerMatch !== null) {
+    const replyRegion = rawScreen.slice(endMarkerMatch.endIndex);
+    const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
+    if (sentinelIdx === -1) {
+      return { kind: "none" };
+    }
+    return { kind: "completed", replyMarkdown: replyRegion.slice(0, sentinelIdx).trim() };
+  }
+  const sentinelIdx = findStandaloneSentinelIndex(rawScreen, sentinel);
   if (sentinelIdx === -1) {
     return { kind: "none" };
   }
-  if (endMarkerMatch === null) {
-    return { kind: "truncated" };
-  }
-  return { kind: "completed", replyMarkdown: replyRegion.slice(0, sentinelIdx).trim() };
+  return { kind: "truncated" };
 }
 
 type LocalRecoveryOutcome =

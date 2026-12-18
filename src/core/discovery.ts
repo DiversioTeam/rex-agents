@@ -221,16 +221,25 @@ export function discoverAgents(
         continue;
       }
 
-      // Skip plain idle login shells.
+      const registration = isForeignHost ? null : readPaneRegistration(blk.block_id, undefined, env);
+
+      // Skip plain idle login shells. Shells executing a script, reporting OSC 7501 app
+      // status, or matching a live local pane registration must still reach adapter detection.
+      const hasShellScript = Boolean(proc.foreground?.script?.trim());
+      const hasMatchingRegistration = Boolean(
+        registration && proc.foreground && registration.pid === proc.foreground.pid,
+      );
       if (
         proc.foreground &&
         isShellProcessName(proc.foreground.name) &&
+        !hasShellScript &&
+        statusRecords.length === 0 &&
+        !hasMatchingRegistration &&
         (!proc.ancestors || proc.ancestors.every((a) => isShellProcessName(a.name)))
       ) {
         continue;
       }
 
-      const registration = isForeignHost ? null : readPaneRegistration(blk.block_id, undefined, env);
       const snapshot: BlockInspectionSnapshot = {
         blockId: blk.block_id,
         hostId: blockHostId,
