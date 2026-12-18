@@ -1391,6 +1391,192 @@ console.log("{}");
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
 
+    // 3l. `last_exit: 1` with no foreground and empty OSC records MUST NOT declare exit while `proc.child`
+    // is still present; request stays resumable and recovers its reply once complete!
+    let childPresentEnvelope = "";
+    remoteRex.onSubmit = (_blockId, text) => {
+      childPresentEnvelope = text;
+    };
+    const childAliveReq = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Still running under proc.child",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    remoteRex.screens.set("block:remote-claude", `${childPresentEnvelope}\nWorking...`);
+    remoteRex.processes.set("block:remote-claude", {
+      last_exit: 1,
+      child: { pid: 9001, name: "claude", cwd: "/srv/remote/project" },
+    });
+    remoteRex.statuses.set("block:remote-claude", []);
+    const childStillAliveWait = await waitForPeerRequest(remoteRex, registry, childAliveReq.requestId, {
+      waitMs: 900,
+      env,
+    });
+    assert.equal(childStillAliveWait.status, "running", "proc.child presence must prevent premature exit failure");
+    // Now worker finishes and exits with complete reply on screen!
+    remoteRex.screens.set(
+      "block:remote-claude",
+      `${childPresentEnvelope}\n\nCompleted after child finished.\n${buildReplySentinel(childAliveReq.requestId)}\n`,
+    );
+    remoteRex.processes.set("block:remote-claude", { last_exit: 0 });
+    const childDoneWait = await waitForPeerRequest(remoteRex, registry, childAliveReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(childDoneWait.status, "completed");
+    assert.equal(childDoneWait.replyMarkdown, "Completed after child finished.");
+    // Restore running remote pane for subsequent checks.
+    remoteRex.processes.set("block:remote-claude", {
+      foreground: { pid: 9001, name: "claude", cwd: "/srv/remote/project" },
+    });
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
+
+    // 3m. Local exited pane: (1) exit 0 with no drop file recovers finalized transcript answer,
+    // (2) exit 1 with partial (no-sentinel) drop file ignores partial file and recovers full transcript answer,
+    // (3) exit 1 with partial (no-sentinel) drop file and no transcript answer fails cleanly!
+    const localTxPath = join(tmp, "local-exit-transcript.jsonl");
+    writeFileSync(localTxPath, "", "utf8");
+    const localExitAdapter: HarnessAdapter = {
+      id: "claude",
+      displayName: "Claude Code",
+      aliases: [],
+      testedVersions: "test",
+      capabilities: {
+        interactiveTui: true,
+        headlessExec: false,
+        structuredTranscript: "jsonl",
+        osc7501Support: "native",
+        sameCwdDisambiguation: "none",
+        enforcesReadOnlyFlags: true,
+        enforcesSubagentFlags: false,
+        subagents: {
+          supported: false,
+          callerDelegationHint: "",
+          calleeEncourageHint: "",
+          calleeForbidHint: "",
+        },
+      },
+      resolveBinary: () => ({ executable: "/usr/local/bin/claude", prefixArgs: [], source: "path" }),
+      detectProcess: (snap) =>
+        snap.process.foreground?.name === "claude"
+          ? { adapterId: "claude", harnessPid: snap.process.foreground.pid, isForegroundItself: true }
+          : null,
+      resolveTranscript: () => ({
+        adapterId: "claude",
+        status: "ready",
+        confidence: "exact",
+        path: localTxPath,
+        evidence: "test",
+      }),
+      readTranscript: (_ref, rOpts) => {
+        const lines = readFileSync(localTxPath, "utf8").split("\n").filter(Boolean);
+        let matched = false;
+        let reply: string | undefined;
+        for (const l of lines) {
+          const obj = JSON.parse(l) as { requestId: string; reply: string };
+          if (rOpts?.requestId && obj.requestId === rOpts.requestId) {
+            matched = true;
+            reply = obj.reply;
+          }
+        }
+        return {
+          turns: [],
+          isIdle: true,
+          hasPendingSubagents: false,
+          matchedRequestTurnSeen: matched,
+          matchedReplyMarkdown: reply,
+          cursor: {},
+        };
+      },
+      classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+      buildInteractiveLaunch: () => ({
+        command: ["/usr/local/bin/claude"],
+        readOnlyEnforced: true,
+        subagentPolicyEnforced: false,
+      }),
+    };
+    const localExitReg = new AdapterRegistry([localExitAdapter], { loadUserDeclarative: false });
+    attachClaudePane(localRex, {
+      blockId: "block:local-exit",
+      windowId: "window:peer",
+      pid: process.pid,
+      cwd,
+      screen: "❯ ",
+    });
+
+    // Case 1: exit 0, no drop file, finalized transcript reply.
+    const exitTxOnlyReq = await askPeer(localRex, localExitReg, {
+      target: "block:local-exit",
+      prompt: "Answer in transcript then exit 0",
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      localTxPath,
+      `${JSON.stringify({ requestId: exitTxOnlyReq.requestId, reply: "Exact transcript answer on exit 0" })}\n`,
+      "utf8",
+    );
+    localRex.processes.set("block:local-exit", { last_exit: 0 });
+    localRex.statuses.set("block:local-exit", []);
+    const exitTxOnlyWait = await waitForPeerRequest(localRex, localExitReg, exitTxOnlyReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(exitTxOnlyWait.status, "completed");
+    assert.equal(exitTxOnlyWait.fidelity, "structured_transcript");
+    assert.equal(exitTxOnlyWait.replyMarkdown, "Exact transcript answer on exit 0");
+    assert.equal(getPeerRequestResult(exitTxOnlyReq.requestId, { env }).status, "completed");
+
+    // Case 2: exit 1, interrupted partial drop file (no EOF sentinel) + full transcript reply.
+    localRex.processes.set("block:local-exit", { foreground: { pid: process.pid, name: "claude", cwd } });
+    localRex.statuses.set("block:local-exit", [{ owner: { pid: process.pid, name: "claude" }, state: "idle" }]);
+    const exitPartialDropReq = await askPeer(localRex, localExitReg, {
+      target: "block:local-exit",
+      prompt: "Interrupted drop file but full transcript",
+      noWait: true,
+      env,
+    });
+    writeFileSync(join(stateDir, "replies", `${exitPartialDropReq.requestId}.md`), "TRUNCATED PARTIAL WRITE", "utf8");
+    writeFileSync(
+      localTxPath,
+      `${JSON.stringify({ requestId: exitPartialDropReq.requestId, reply: "Full transcript answer beating partial drop" })}\n`,
+      "utf8",
+    );
+    localRex.processes.set("block:local-exit", { last_exit: 1 });
+    localRex.statuses.set("block:local-exit", []);
+    const exitPartialDropWait = await waitForPeerRequest(localRex, localExitReg, exitPartialDropReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(exitPartialDropWait.status, "completed");
+    assert.equal(exitPartialDropWait.fidelity, "structured_transcript");
+    assert.equal(exitPartialDropWait.replyMarkdown, "Full transcript answer beating partial drop");
+
+    // Case 3: exit 1, partial drop file (no EOF sentinel), NO transcript match -> MUST fail!
+    localRex.processes.set("block:local-exit", { foreground: { pid: process.pid, name: "claude", cwd } });
+    localRex.statuses.set("block:local-exit", [{ owner: { pid: process.pid, name: "claude" }, state: "idle" }]);
+    const exitPartialOnlyReq = await askPeer(localRex, localExitReg, {
+      target: "block:local-exit",
+      prompt: "Crash mid-file without transcript",
+      noWait: true,
+      env,
+    });
+    writeFileSync(join(stateDir, "replies", `${exitPartialOnlyReq.requestId}.md`), "TRUNCATED ONLY", "utf8");
+    localRex.processes.set("block:local-exit", { last_exit: 1 });
+    localRex.statuses.set("block:local-exit", []);
+    const exitPartialOnlyWait = await waitForPeerRequest(localRex, localExitReg, exitPartialOnlyReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(exitPartialOnlyWait.status, "failed");
+    assert.match(exitPartialOnlyWait.error ?? "", /exited with status 1/);
+    // Remove synthetic local-exit block so later checks remain unaffected.
+    localRex.blocks = localRex.blocks.filter((b) => b.block_id !== "block:local-exit");
+
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
     let capturedEnvelope = "";

@@ -736,12 +736,13 @@ async function pollRequestUntilSettled(
     const st = evaluateProgramStatusTree(statusRecords, proc.foreground?.pid);
 
     // If the worker process has exited and Rex kept the pane open (`last_exit` populated with no
-    // foreground or active child processes), do one final check for a completed reply before
-    // recording the exit as a failure (leaving the request resumable on transient capture errors).
+    // foreground, child, or active OSC child processes), do one final check for a completed reply
+    // before recording the exit as a failure (leaving the request resumable on transient capture errors).
     if (
       proc.last_exit !== null &&
       proc.last_exit !== undefined &&
       !proc.foreground &&
+      !proc.child &&
       st.activeChildTasks.length === 0
     ) {
       if (record.isRemoteServer) {
@@ -787,7 +788,9 @@ async function pollRequestUntilSettled(
           };
         }
       } else {
-        const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, true);
+        // Require the request's EOF sentinel for drop-file recovery on exit so an interrupted
+        // partial write is never accepted as complete; then check the finalized structured transcript.
+        const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, false);
         if (droppedReply !== null) {
           record = {
             ...record,
@@ -797,6 +800,38 @@ async function pollRequestUntilSettled(
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (record.transcriptPath && existsSync(record.transcriptPath)) {
+          const txRef = {
+            adapterId: adapter.id,
+            status: "ready" as const,
+            confidence: record.transcriptConfidence,
+            evidence: "resolved",
+            path: record.transcriptPath,
+            secondaryPath:
+              adapter.id === "agy"
+                ? record.transcriptPath.replace(/transcript\.jsonl$/, "transcript_full.jsonl")
+                : undefined,
+          };
+          const txState = adapter.readTranscript(txRef, {
+            sinceCursor: record.preSendCursor,
+            requestId: record.requestId,
+          });
+          if (
+            txState.matchedRequestTurnSeen &&
+            txState.matchedReplyMarkdown &&
+            txState.isIdle &&
+            !txState.hasPendingSubagents
+          ) {
+            record = {
+              ...record,
+              status: "completed",
+              fidelity: "structured_transcript",
+              replyMarkdown: txState.matchedReplyMarkdown,
+            };
+            record = await saveRequestRecordAtomic(record, opts.env);
+            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+          }
         }
       }
 
