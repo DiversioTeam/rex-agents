@@ -310,10 +310,19 @@ async function main(): Promise<void> {
       return;
     }
 
-    const rex = new CliRexClient();
+    const allowReadOnlyConflict = flags.booleans.has("--dangerous") && flags.booleans.has("--read-only");
+    if (allowReadOnlyConflict) {
+      throw new Error("Cannot combine --dangerous with --read-only.");
+    }
+
+    let rexInstance: CliRexClient | null = null;
+    const getRex = (): CliRexClient => {
+      if (!rexInstance) rexInstance = new CliRexClient();
+      return rexInstance;
+    };
 
     if (cmd === "leases") {
-      const who = rex.whoami();
+      const who = getRex().whoami();
       const leases = listActiveLeases({ serverInstanceId: who.instance_id });
       if (jsonOut) {
         console.log(JSON.stringify({ leases }, null, 2));
@@ -330,7 +339,7 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "list") {
-      const res = discoverAgents(rex, registry, {
+      const res = discoverAgents(getRex(), registry, {
         sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
         harnessFilter: flags.values.get("--harness"),
         cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
@@ -362,7 +371,7 @@ async function main(): Promise<void> {
     if (cmd === "peek") {
       const target = flags.positionals[0];
       if (!target) throw new Error("Usage: rex-agents peek <target> [--turns N] [--search REGEX]");
-      const res = peekPeer(rex, registry, {
+      const res = peekPeer(getRex(), registry, {
         target,
         maxTurns: flags.values.get("--turns") ? Number(flags.values.get("--turns")) : 6,
         searchRegex: flags.values.get("--search"),
@@ -382,7 +391,7 @@ async function main(): Promise<void> {
     if (cmd === "wait") {
       const reqId = flags.positionals[0];
       if (!reqId) throw new Error("Usage: rex-agents wait <request_id> [--for <sec>]");
-      const out = await waitForPeerRequest(rex, registry, reqId, {
+      const out = await waitForPeerRequest(getRex(), registry, reqId, {
         waitMs: parseSecondsToMs(flags.values.get("--for") ?? flags.values.get("--wait"), 180_000),
         redact: !flags.booleans.has("--raw-unredacted"),
       });
@@ -442,7 +451,7 @@ async function main(): Promise<void> {
         }
 
         const keep = flags.booleans.has("--keep");
-        const sp = await spawnPeerInRex(rex, registry, {
+        const sp = await spawnPeerInRex(getRex(), registry, {
           harness: harnessName,
           cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
           model: flags.values.get("--model"),
@@ -456,7 +465,7 @@ async function main(): Promise<void> {
         });
         const outcome = sp.initialAskOutcome!;
         if (!keep && outcome.status === "completed") {
-          await closeLeasedPanes(rex, { blockIds: [sp.blockId] });
+          await closeLeasedPanes(getRex(), { blockIds: [sp.blockId] });
         }
         if (jsonOut) {
           console.log(JSON.stringify({ spawnedBlockId: sp.blockId, kept: keep || outcome.status !== "completed", ...outcome }, null, 2));
@@ -475,7 +484,7 @@ async function main(): Promise<void> {
         );
       }
 
-      const out = await askPeer(rex, registry, {
+      const out = await askPeer(getRex(), registry, {
         target,
         prompt,
         readOnly: allowActions ? false : explicitReadOnly ? true : undefined,
@@ -508,7 +517,7 @@ async function main(): Promise<void> {
       const harnessName = flags.positionals[0];
       if (!harnessName) throw new Error("Usage: rex-agents spawn <harness> [options]");
       const splitDir = flags.values.get("--split") as "right" | "left" | "above" | "below" | undefined;
-      const who = rex.whoami();
+      const who = getRex().whoami();
       const anchor = process.env.REX_BLOCK?.trim() || who.block_id;
 
       const placement = splitDir
@@ -539,7 +548,7 @@ async function main(): Promise<void> {
         defaultProfile: "default",
       });
 
-      const res = await spawnPeerInRex(rex, registry, {
+      const res = await spawnPeerInRex(getRex(), registry, {
         harness: harnessName,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
         placement,
@@ -590,7 +599,7 @@ async function main(): Promise<void> {
         defaultProfile: "read-only",
       });
 
-      const res = await fanoutPeers(rex, registry, {
+      const res = await fanoutPeers(mode === "headless" ? (null as unknown as CliRexClient) : getRex(), registry, {
         harnesses,
         prompt,
         mode,
@@ -625,7 +634,7 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "close") {
-      const res = await closeLeasedPanes(rex, {
+      const res = await closeLeasedPanes(getRex(), {
         blockIds: flags.positionals.length > 0 ? flags.positionals : undefined,
         onlyMine: flags.booleans.has("--mine"),
         includeNeedsHuman: flags.booleans.has("--include-needs-human"),

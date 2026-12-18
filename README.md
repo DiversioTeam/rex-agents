@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-[Install](#install) · [How It Triggers](#how-it-gets-triggered) · [Progressive Examples](#progressive-examples-in-rex) · [Harnesses](#supported-harnesses) · [CLI Reference](#command-reference) · [Security](#security-and-safety) · [Contributing](./CONTRIBUTING.md) · [Agent Guide](./AGENTS.md)
+[See It in Action](#see-it-in-action) · [Install](#install) · [How It Triggers](#how-it-gets-triggered) · [Progressive Examples](#progressive-examples-in-rex) · [Harnesses](#supported-harnesses) · [CLI Reference](#command-reference) · [Security](#security-and-safety) · [Contributing](./CONTRIBUTING.md) · [Agent Guide](./AGENTS.md)
 
 > For agent-oriented repository commands, invariants, and task routes, see [AGENTS.md](./AGENTS.md).
 
@@ -25,6 +25,23 @@ Without a coordination layer, asking one session to consult another means manual
 - **Collision-free two-way messaging (`ask` / `wait` / `result`):** Enforces a 4-part sendable predicate (live foreground PID check, OSC 7501 status tree, dialog detection, and human draft protection), atomic `A -> B -> C -> A` deadlock detection, and resumable request ledgers.
 - **Parallel multi-harness fan-out (`fanout`):** Boots e.g. `claude,codex,agy` inside one dedicated unfocused Rex tab (`--focus=false`) or `--headless`, runs them concurrently in enforced `--read-only` mode, collects clean markdown replies, and auto-closes temporary panes when done.
 - **Two-sided subagent awareness:** Teaches every harness how to delegate slow peer consultations to its own subagents, and how to encourage or forbid subagents inside the target peer (`--subagents allow|encourage|forbid`).
+- **Opt-in autonomous mode (`--dangerous`):** For multi-agent write/test workflows where per-tool prompts across 3–5 panes would stall parallelism, agents ask the user once—showing exact per-harness flags from `rex-agents adapters`—before passing `--dangerous` (with env/config overrides if upstream CLIs rename flags).
+
+---
+
+## See It in Action
+
+### 1. Discover open agents & peek at a busy tab without interrupting it
+
+<p align="center">
+  <img src="./docs/assets/demo-discover-and-peek.gif" alt="rex-agents list, zero-interruption transcript peek, and adapter capability discovery recorded with asciinema" width="960" />
+</p>
+
+### 2. Parallel 3-harness council review (`fanout`) & opt-in `--dangerous` parallel workers
+
+<p align="center">
+  <img src="./docs/assets/demo-fanout-and-autonomous.gif" alt="rex-agents parallel 3-harness read-only fanout and opt-in --dangerous parallel workers recorded with asciinema" width="960" />
+</p>
 
 ---
 

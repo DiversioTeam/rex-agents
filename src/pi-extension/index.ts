@@ -1,6 +1,7 @@
 import { registerPaneSession } from "../rex/state.js";
 
-const SINGLETON_KEY = Symbol.for("diversio.rex-agents.pi-extension.v1");
+const REGISTERED_APIS_KEY = Symbol.for("diversio.rex-agents.pi-extension.registered-apis.v2");
+const ACTIVE_TOKEN_KEY = Symbol.for("diversio.rex-agents.pi-extension.active-token.v2");
 
 interface PiSessionContextLike {
   mode?: string;
@@ -28,16 +29,30 @@ interface PiExtensionApiLike {
  *    `$XDG_STATE_HOME/rex-agents/registry/` directory on session start, turn start, and turn end,
  *    giving `rex-agents list`, `peek`, and `ask` 100% `exact` transcript binding even when
  *    multiple Pi panes share the same directory or switch `/tree` / `/fork` branches.
+ * 3. Uses a per-API `WeakSet` plus a shared `v2` active-owner token cleared on `session_shutdown`
+ *    so `/reload` cleanly re-registers listeners while preventing duplicate registry writes when
+ *    both `agent-skills-marketplace` and `@diversio/rex-agents` are loaded together.
  */
 export default function rexAgentsPiExtension(pi: PiExtensionApiLike): void {
-  const g = globalThis as Record<symbol, boolean | undefined>;
-  if (g[SINGLETON_KEY]) return;
-  g[SINGLETON_KEY] = true;
+  const g = globalThis as Record<symbol, unknown>;
+  let registeredApis = g[REGISTERED_APIS_KEY] as WeakSet<object> | undefined;
+  if (!registeredApis) {
+    registeredApis = new WeakSet<object>();
+    g[REGISTERED_APIS_KEY] = registeredApis;
+  }
+  if (registeredApis.has(pi)) return;
+  registeredApis.add(pi);
+
+  const ownerToken = Symbol("rex-agents-pi-instance");
+  g[ACTIVE_TOKEN_KEY] = ownerToken;
 
   const blockId = process.env.REX_BLOCK?.trim();
   if (!blockId) return;
 
+  let active = true;
+
   const syncRegistration = (ctx?: PiSessionContextLike): void => {
+    if (!active || g[ACTIVE_TOKEN_KEY] !== ownerToken) return;
     if (ctx?.mode && ctx.mode !== "tui" && ctx.mode !== "interactive") return;
     if (!process.stdout.isTTY && !process.stderr.isTTY) return;
 
@@ -62,4 +77,10 @@ export default function rexAgentsPiExtension(pi: PiExtensionApiLike): void {
   pi.on("session_start", (_ev, ctx) => syncRegistration(ctx));
   pi.on("agent_start", (_ev, ctx) => syncRegistration(ctx));
   pi.on("agent_end", (_ev, ctx) => syncRegistration(ctx));
+  pi.on("session_shutdown", () => {
+    active = false;
+    if (g[ACTIVE_TOKEN_KEY] === ownerToken) {
+      g[ACTIVE_TOKEN_KEY] = undefined;
+    }
+  });
 }
