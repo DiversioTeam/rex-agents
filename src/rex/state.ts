@@ -487,13 +487,19 @@ const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", 
 export function saveRequestRecord(rec: PeerRequestRecord, env?: NodeJS.ProcessEnv): void {
   const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
   const filePath = join(dir, `${safeFileKey(rec.requestId)}.json`);
-  // Never let a stale non-terminal status update (e.g. an overlapping wait timing out to
-  // "running") clobber an already-persisted terminal result.
-  if (!TERMINAL_REQUEST_STATUSES.has(rec.status)) {
-    const existing = readJsonIfExists<PeerRequestRecord>(filePath);
-    if (existing && TERMINAL_REQUEST_STATUSES.has(existing.status)) {
-      return;
-    }
+  // Never let a stale update (running timeout, or an overlapping waiter observing pane closure
+  // as "failed") overwrite an already-persisted completed reply, nor let a non-terminal status
+  // regress an already-terminal record.
+  const existing = readJsonIfExists<PeerRequestRecord>(filePath);
+  if (existing?.status === "completed" && rec.status !== "completed") {
+    return;
+  }
+  if (
+    !TERMINAL_REQUEST_STATUSES.has(rec.status) &&
+    existing &&
+    TERMINAL_REQUEST_STATUSES.has(existing.status)
+  ) {
+    return;
   }
   writePrivateJson(filePath, { ...rec, updatedAt: new Date().toISOString() });
 }

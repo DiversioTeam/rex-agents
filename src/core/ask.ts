@@ -641,6 +641,10 @@ async function pollRequestUntilSettled(
       proc = rex.getBlockProcess(record.targetBlockId);
       statusRecords = rex.getBlockProgramStatus(record.targetBlockId);
     } catch (err: unknown) {
+      const latestSaved = readRequestRecord(record.requestId, opts.env);
+      if (latestSaved?.status === "completed" && latestSaved.replyMarkdown !== undefined) {
+        return formatCompletedOutcome(latestSaved, opts.readOnlyMode, opts.redact);
+      }
       const safeErr = sanitizeDiagnostic(
         `Target pane ${record.targetBlockId} closed or became unreachable: ${err instanceof Error ? err.message : String(err)}`,
         opts.redact,

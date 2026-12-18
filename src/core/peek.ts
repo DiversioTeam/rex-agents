@@ -1,6 +1,6 @@
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { NormalizedTurn } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
 import { discoverAgents, resolveTargetPeer } from "./discovery.js";
 
@@ -107,7 +107,8 @@ export function peekPeer(
     };
   }
 
-  const allowScreen = opts.allowScreenFallback ?? Boolean(rex.server);
+  const isEffectivelyRemote = Boolean(rex.server) && !isRexClientSameAsLocal(rex);
+  const allowScreen = opts.allowScreenFallback ?? isEffectivelyRemote;
   if (!allowScreen) {
     throw new Error(
       `Structured transcript is unavailable for ${peer.blockId} (${peer.harness}: ${peer.transcript.evidence}). ` +

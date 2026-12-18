@@ -514,7 +514,13 @@ fs.appendFileSync(${JSON.stringify(argLog)}, JSON.stringify(args) + "\\n");
 if (args.includes("hosts")) {
   console.log(JSON.stringify({ home: null, hosts: [{ label: "mac-mini", endpoint: "10.0.0.5:7421", reached: true }], warnings: [] }));
 } else if (args.includes("whoami")) {
-  console.log(JSON.stringify({ instance_id: "inst-remote", host_id: "host-remote", rex_version: "1.0.2" }));
+  const srvIdx = args.indexOf("--server");
+  const isRemote = srvIdx !== -1;
+  console.log(JSON.stringify({
+    instance_id: isRemote ? "inst-remote" : "inst-local-cli",
+    host_id: isRemote ? "host-remote" : "host-local-cli",
+    rex_version: "1.0.2",
+  }));
 } else if (args.includes("ls") && !args.includes("window") && !args.includes("block")) {
   console.log(JSON.stringify({ sessions: [{ session_id: "session:r1", label: "main" }] }));
 } else if (args.includes("session") && args.includes("inspect")) {
@@ -795,6 +801,15 @@ if (args.includes("hosts")) {
     assert.equal(sameInstanceAsk.status, "completed");
     assert.equal(sameInstanceAsk.fidelity, "file_drop");
     assert.match(sameInstanceAsk.replyMarkdown ?? "", /Local file-drop reply via alias/);
+    // Same-instance labeled peek MUST preserve local `--allow-screen` opt-in when transcript is missing!
+    assert.throws(
+      () =>
+        peekPeer(localAliasRex, registry, {
+          target: "block:local-peer-via-alias",
+          env,
+        }),
+      /Pass --allow-screen/,
+    );
 
     // A labeled remote server listing a block owned by a DIFFERENT host_id MUST refuse delivery
     // with ZERO `submitText` calls!
@@ -1897,11 +1912,67 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     const afterOverlap = getPeerRequestResult(overlapAsk.requestId, { env });
     assert.equal(afterOverlap.status, "completed");
     assert.equal(afterOverlap.replyMarkdown, "Concurrent reply preserved");
-    // Even if a stale waiter attempts to persist `running` after completion, terminal state is preserved!
+    // Even if a stale waiter attempts to persist `running` OR `failed` (after pane closes), completed state is preserved!
     const completedRec = readRequestRecord(overlapAsk.requestId, env)!;
     saveRequestRecord({ ...completedRec, status: "running", replyMarkdown: undefined }, env);
+    saveRequestRecord({ ...completedRec, status: "failed", replyMarkdown: undefined, error: "pane closed" }, env);
     assert.equal(getPeerRequestResult(overlapAsk.requestId, { env }).status, "completed");
     assert.equal(getPeerRequestResult(overlapAsk.requestId, { env }).replyMarkdown, "Concurrent reply preserved");
+
+    // 5g. Compiled MCP stdio server MUST NOT collide local client cache key with a remote host named `__local__`!
+    const cacheArgLog = join(tmp, "mcp-cache-rex.log");
+    const fakeCacheRexBin = join(tmp, "fake-cache-rex");
+    writeFileSync(
+      fakeCacheRexBin,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(cacheArgLog)}, JSON.stringify(args) + "\\n");
+if (args.includes("whoami")) {
+  const srvIdx = args.indexOf("--server");
+  const srv = srvIdx !== -1 ? args[srvIdx + 1] : "local";
+  console.log(JSON.stringify({ instance_id: "inst-" + srv, host_id: "host-" + srv, rex_version: "1.0.2" }));
+} else if (args.includes("ls")) {
+  console.log(JSON.stringify({ sessions: [] }));
+} else {
+  console.log("{}");
+}
+`,
+      "utf8",
+    );
+    chmodSync(fakeCacheRexBin, 0o755);
+    const cliEntryCache = join(process.cwd(), "dist", "src", "cli.js");
+    await new Promise<void>((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, [cliEntryCache, "mcp"], {
+        env: { ...env, REX_CLI_PATH: fakeCacheRexBin, PATH: process.env.PATH },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let errOut = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (d: string) => {
+        errOut += d;
+      });
+      child.on("error", rejectPromise);
+      child.on("close", (code) => {
+        if (code !== 0) rejectPromise(new Error(`mcp exited ${code}: ${errOut}`));
+        else resolvePromise();
+      });
+      child.stdin.write(
+        [
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_agents", arguments: {} } }),
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_agents", arguments: { host: "__local__" } } }),
+        ].join("\n") + "\n",
+      );
+      child.stdin.end();
+    });
+    const mcpRexCalls = readFileSync(cacheArgLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as string[]);
+    assert.ok(
+      mcpRexCalls.some((a) => a[0] === "--server" && a[1] === "__local__"),
+      "host '__local__' must pass --server __local__ instead of reusing the local cache slot",
+    );
 
     // 6. Rejects host="all" on single-host tools.
     const badHost = await dispatch({

@@ -367,14 +367,13 @@ async function main(): Promise<void> {
         `\`${cmd}\` targets one Rex server at a time; pass a specific --host <label> or omit --host.`,
       );
     }
-    const rexCache = new Map<string, CliRexClient>();
+    const rexCache = new Map<string | undefined, CliRexClient>();
     const getRex = (serverOverride?: string): CliRexClient => {
       const effectiveServer = serverOverride ?? (hostOpt && hostOpt.toLowerCase() !== "all" ? hostOpt : undefined);
-      const cacheKey = effectiveServer ?? "__local__";
-      let inst = rexCache.get(cacheKey);
+      let inst = rexCache.get(effectiveServer);
       if (!inst) {
         inst = new CliRexClient({ server: effectiveServer });
-        rexCache.set(cacheKey, inst);
+        rexCache.set(effectiveServer, inst);
       }
       return inst;
     };
