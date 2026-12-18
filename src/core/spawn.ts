@@ -795,7 +795,10 @@ export async function closeLeasedPanes(
       isSameLocalInstance = true;
     } else if (rex.forServer) {
       try {
-        isSameLocalInstance = rex.forServer(undefined).whoami().instance_id === who.instance_id;
+        const localProbe = rex.forServer(undefined);
+        if (localProbe !== rex && !localProbe.server) {
+          isSameLocalInstance = localProbe.whoami().instance_id === who.instance_id;
+        }
       } catch {
         isSameLocalInstance = false;
       }

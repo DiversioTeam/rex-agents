@@ -792,6 +792,8 @@ export async function runMcpStdioServer(
     output.write(`${JSON.stringify(resp)}\n`);
   };
 
+  const inFlight = new Set<Promise<void>>();
+
   for await (const line of rl) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -806,17 +808,25 @@ export async function runMcpStdioServer(
       });
       continue;
     }
-    try {
-      const resp = await dispatch(parsed);
-      if (resp) {
-        writeResponse(resp);
+    const task = (async () => {
+      try {
+        const resp = await dispatch(parsed);
+        if (resp) {
+          writeResponse(resp);
+        }
+      } catch (err: unknown) {
+        writeResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32603, message: formatSanitizedError(err, true) },
+        });
       }
-    } catch (err: unknown) {
-      writeResponse({
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32603, message: formatSanitizedError(err, true) },
-      });
-    }
+    })();
+    inFlight.add(task);
+    void task.finally(() => inFlight.delete(task));
+  }
+
+  if (inFlight.size > 0) {
+    await Promise.allSettled([...inFlight]);
   }
 }

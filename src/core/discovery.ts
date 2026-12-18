@@ -81,6 +81,15 @@ export interface DiscoveredAgentPane {
   statusTree: EvaluatedStatusTree;
 }
 
+const ALL_REGISTERED_ALIASES = Symbol("allRegisteredAliases");
+
+function getAllRegisteredAliases(discovery: DiscoveryResult): readonly PaneAliasRecord[] | undefined {
+  const internal = (discovery as DiscoveryResult & { [ALL_REGISTERED_ALIASES]?: readonly PaneAliasRecord[] })[
+    ALL_REGISTERED_ALIASES
+  ];
+  return internal ?? discovery.registeredAliases;
+}
+
 export interface DiscoveryResult {
   callerBlockId: string | null;
   callerWindowId: string | null;
@@ -144,19 +153,23 @@ export function discoverAgents(
       isSameLocalInstance = true;
     } else if (rex.forServer) {
       try {
-        isSameLocalInstance = rex.forServer(undefined).whoami().instance_id === who.instance_id;
+        const localProbe = rex.forServer(undefined);
+        if (localProbe !== rex && !localProbe.server) {
+          isSameLocalInstance = localProbe.whoami().instance_id === who.instance_id;
+        }
       } catch {
         isSameLocalInstance = false;
       }
     }
   }
+  const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
   const callerBlockId = isSameLocalInstance ? env.REX_BLOCK?.trim() || who.block_id || null : null;
   const callerSessionId = isSameLocalInstance ? who.session_id || null : null;
   const callerWindowId = isSameLocalInstance ? who.window_id || null : null;
   // Always anchor local repository authorization to the caller's actual working directory;
   // `opts.cwdFilter` only narrows results within authorized scope (or scopes a remote host).
   const callerRepo = resolveRepoScope(process.cwd());
-  const localCwdFilter = !isRemoteServer && opts.cwdFilter ? safeRealpath(opts.cwdFilter) : undefined;
+  const localCwdFilter = !isEffectivelyRemote && opts.cwdFilter ? safeRealpath(opts.cwdFilter) : undefined;
 
   const allSessions = rex.listSessions();
   const targetSessions =
@@ -205,7 +218,7 @@ export function discoverAgents(
     for (const blk of rex.listBlocks(sess.session_id)) {
       if (blk.creator_name && !blk.creator_name.includes("terminal")) continue;
       const blockHostId = blk.host_id || who.host_id;
-      const isForeignHost = isRemoteServer || blockHostId !== who.host_id;
+      const isForeignHost = isEffectivelyRemote || blockHostId !== who.host_id;
 
       let proc;
       let statusRecords;
@@ -282,7 +295,7 @@ export function discoverAgents(
         Boolean(paneCwd) &&
         isWithinRepoScope(callerRepo, targetRepo, { allowCrossRepo: false, allowSiblingWorktrees: true });
 
-      if (isRemoteServer) {
+      if (isEffectivelyRemote) {
         if (!opts.allowCrossRepo) {
           if (!opts.cwdFilter || !isWithinRemoteCwdScope(paneCwd, opts.cwdFilter)) {
             continue;
@@ -385,7 +398,8 @@ export function discoverAgents(
     }
   }
 
-  return {
+  const visibleBlockIds = new Set(agents.map((a) => a.blockId));
+  const result: DiscoveryResult = {
     callerBlockId,
     callerWindowId,
     callerSessionId,
@@ -393,9 +407,14 @@ export function discoverAgents(
     server: rex.server,
     serverInstanceId: who.instance_id,
     callerRepo,
-    registeredAliases: activeAliases,
+    registeredAliases: activeAliases.filter((a) => visibleBlockIds.has(a.blockId)),
     agents,
   };
+  Object.defineProperty(result, ALL_REGISTERED_ALIASES, {
+    value: activeAliases,
+    enumerable: false,
+  });
+  return result;
 }
 
 /**
@@ -496,13 +515,15 @@ export function resolveTargetPeer(
   const callerPane = discovery.agents.find((a) => a.isCaller);
   const peers = discovery.agents.filter((a) => !a.isCaller);
 
+  const allRegisteredAliases = getAllRegisteredAliases(discovery);
+
   // 0. Explicit `@alias` mention!
   if (query.startsWith("@")) {
     const alias = normalizeAliasName(query);
     if (callerPane?.aliases?.includes(alias)) {
       throw new Error(`Refusing to target caller's own pane (@${alias} -> ${callerPane.blockId})`);
     }
-    const registeredBinding = discovery.registeredAliases?.find((a) => a.alias === alias);
+    const registeredBinding = allRegisteredAliases?.find((a) => a.alias === alias);
     if (registeredBinding) {
       if (discovery.callerBlockId && registeredBinding.blockId === discovery.callerBlockId) {
         throw new Error(
@@ -520,10 +541,14 @@ export function resolveTargetPeer(
     if (aliasHits.length === 1) return aliasHits[0]!;
     if (aliasHits.length > 1) throw new AmbiguousTargetError(query, aliasHits);
 
-    // Fallback (only for unregistered names): exact window label matching `@alias` or `alias`.
+    // Fallback (only for unregistered names): exact window label matching `@alias` or `alias`,
+    // excluding panes whose lease is still `creating` or `needs_human` (never reached readiness).
     const qLower = query.toLowerCase();
     const labelHits = peers.filter(
-      (p) => p.windowLabel.toLowerCase() === qLower || p.windowLabel.toLowerCase() === alias,
+      (p) =>
+        p.lease?.status !== "creating" &&
+        p.lease?.status !== "needs_human" &&
+        (p.windowLabel.toLowerCase() === qLower || p.windowLabel.toLowerCase() === alias),
     );
     if (labelHits.length === 1) return labelHits[0]!;
     if (labelHits.length > 1) throw new AmbiguousTargetError(query, labelHits);
@@ -535,7 +560,7 @@ export function resolveTargetPeer(
 
   // Check registered bare alias before peers-empty / window-label fallback so stale aliases never misroute.
   const qLowerEarly = query.toLowerCase();
-  const bareRegisteredBinding = discovery.registeredAliases?.find((a) => a.alias === qLowerEarly);
+  const bareRegisteredBinding = allRegisteredAliases?.find((a) => a.alias === qLowerEarly);
   if (bareRegisteredBinding) {
     if (discovery.callerBlockId && bareRegisteredBinding.blockId === discovery.callerBlockId) {
       throw new Error(

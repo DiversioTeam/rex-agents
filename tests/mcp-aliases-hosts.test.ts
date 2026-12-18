@@ -3,6 +3,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
@@ -25,6 +26,7 @@ import {
   buildMcpClientConfigSnippet,
   createMcpDispatcher,
   MCP_TOOLS,
+  runMcpStdioServer,
 } from "../src/mcp/server.js";
 import {
   CliRexClient,
@@ -439,7 +441,9 @@ test("Pane aliases: validation, private storage, stale-alias safety, self refusa
     assert.deepEqual(rex.closedBlocks, ["block:spawned-worker"]);
     assert.equal(listPaneAliases({ blockId: "block:spawned-worker" }, env).length, 0);
 
-    // Spawn boot timeout while harness is still `working` MUST mark lease `needs_human` and register NO alias!
+    // Spawn boot timeout while harness is still `working` MUST mark lease `needs_human`,
+    // register NO alias, AND prevent `peek @slow-boot` via window-label fallback!
+    rex.windows.push({ window_id: "window:slow", label: "@slow-boot" });
     rex.onOpenWindow = () => {
       attachClaudePane(rex, {
         blockId: "block:slow-boot",
@@ -467,6 +471,10 @@ test("Pane aliases: validation, private storage, stale-alias safety, self refusa
     assert.equal(
       listActiveLeases({ blockId: "block:slow-boot" }, env)[0]?.status,
       "needs_human",
+    );
+    assert.throws(
+      () => peekPeer(rex, customReg, { target: "@slow-boot", allowScreenFallback: true, env }),
+      /No peer agent matched alias/,
     );
 
     assert.equal(await removePaneAlias("@reviewer", { serverInstanceId: rex.who.instance_id }, env), true);
@@ -660,6 +668,38 @@ if (args.includes("hosts")) {
     assert.throws(
       () => resolveTargetPeer(aliasSelfDisc, registry, "block:caller-A"),
       /caller's own pane/,
+    );
+    // Same-instance labeled client MUST also enforce local `process.cwd()` repo boundary (no cross-repo via `--cwd`)!
+    const otherLocalDir = join(tmp, "other-local-repo");
+    mkdirSync(otherLocalDir, { recursive: true });
+    attachClaudePane(localAliasRex, {
+      blockId: "block:other-local-via-alias",
+      windowId: "window:remote-1",
+      pid: 1099,
+      cwd: otherLocalDir,
+      screen: "Other repo via local alias\n❯ ",
+    });
+    assert.throws(
+      () =>
+        peekPeer(localAliasRex, registry, {
+          target: "block:other-local-via-alias",
+          cwdFilter: otherLocalDir,
+          allowCrossRepo: false,
+          allowScreenFallback: true,
+          env,
+        }),
+      /No peer agent/,
+    );
+    await assert.rejects(
+      () =>
+        askPeer(localAliasRex, registry, {
+          target: "block:other-local-via-alias",
+          prompt: "Should refuse across repos",
+          cwdFilter: otherLocalDir,
+          allowCrossRepo: false,
+          env,
+        }),
+      /No peer agent/,
     );
 
     attachClaudePane(remoteRex, {
@@ -946,6 +986,43 @@ console.log("{}");
     assert.equal(declSpawned.initialAskOutcome?.status, "completed");
     assert.match(declSpawned.initialAskOutcome?.replyMarkdown ?? "", /Initial remote prompt answered/);
 
+    // 6b. Declarative adapter with absolute `binaryNames: ["/opt/bin/custom-coder-cli"]` detects name-only
+    //     Rex process records (`name: "custom-coder-cli"`) while launching the absolute path directly!
+    const absDeclAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "abs-coder",
+      displayName: "Abs Coder",
+      binaryNames: ["/opt/bin/custom-coder-cli"],
+      readOnlyArgs: ["--readonly"],
+      readyPromptRegex: "ready>",
+    });
+    const absDeclReg = new AdapterRegistry([absDeclAdapter], { loadUserDeclarative: false });
+    remoteRex.onOpenWindow = () => {
+      remoteRex.blocks.push({
+        block_id: "block:remote-abs-decl",
+        window_id: "window:rdecl2",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-abs-decl", {
+        foreground: { pid: 44446, name: "custom-coder-cli", cwd: "/srv/abs-repo" },
+      });
+      remoteRex.statuses.set("block:remote-abs-decl", []);
+      remoteRex.screens.set("block:remote-abs-decl", "ready>");
+      return { window_id: "window:rdecl2", block_ids: ["block:remote-abs-decl"] };
+    };
+    const absSpawned = await spawnPeerInRex(remoteRex, absDeclReg, {
+      harness: "abs-coder",
+      permissionProfile: "read-only",
+      env,
+    });
+    assert.equal(absSpawned.blockId, "block:remote-abs-decl");
+    assert.deepEqual(
+      remoteRex.openedWindows[remoteRex.openedWindows.length - 1]?.command,
+      ["/opt/bin/custom-coder-cli", "--readonly"],
+    );
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-abs-decl"], env });
+
     // 7. Remote replacement-process protection AND missing-PID startup lease protection!
     const startupLease = await createPreSpawnLease(
       {
@@ -1005,13 +1082,14 @@ console.log("{}");
     });
 
     // Without $REX_BLOCK, `onlyMine: true` MUST throw instead of widening to all leases!
+    const closedBeforeNoBlock = remoteRex.closedBlocks.length;
     const envNoBlock = { ...env };
     delete envNoBlock.REX_BLOCK;
     await assert.rejects(
       () => closeLeasedPanes(remoteRex, { onlyMine: true, env: envNoBlock }),
       /unable to identify the originating Rex pane/,
     );
-    assert.equal(remoteRex.closedBlocks.length, 0);
+    assert.equal(remoteRex.closedBlocks.length, closedBeforeNoBlock);
 
     // Caller A running `onlyMine: true` closes ONLY Caller A's verifiable remote lease, leaving Caller B's untouched!
     const closeMineA = await closeLeasedPanes(remoteRex, { onlyMine: true, env });
@@ -1384,7 +1462,8 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     assert.equal(ephemGonePayload.cleanupWarning, undefined);
     localRex.onCloseBlock = undefined;
 
-    // 5d. Local `--cwd` override pointing at another checkout MUST NOT authorize cross-repo peek/ask!
+    // 5d. Local `--cwd` override pointing at another checkout MUST NOT authorize cross-repo peek/ask,
+    //     AND scoped `list_agents` MUST NOT serialize aliases belonging to hidden other-repo panes!
     const otherCheckout = join(tmp, "other-checkout");
     mkdirSync(otherCheckout, { recursive: true });
     attachClaudePane(localRex, {
@@ -1394,6 +1473,33 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       cwd: otherCheckout,
       screen: "Secret other checkout\n❯ ",
     });
+    await setPaneAlias(
+      {
+        alias: "@other-secret",
+        blockId: "block:other-repo-pane",
+        serverInstanceId: localRex.who.instance_id,
+        hostId: localRex.who.host_id,
+        harness: "claude",
+      },
+      env,
+    );
+    const scopedDisc = discoverAgents(localRex, registry, { includeSelf: true, env });
+    assert.ok(!JSON.stringify(scopedDisc).includes("other-secret"), "scoped discovery must not leak other-repo alias");
+    assert.ok(!JSON.stringify(scopedDisc).includes("block:other-repo-pane"), "scoped discovery must not leak other-repo blockId");
+    // Yet resolver still recognizes `@other-secret` as an out-of-scope registered binding!
+    assert.throws(
+      () => resolveTargetPeer(scopedDisc, registry, "@other-secret"),
+      /closed or outside current discovery scope/,
+    );
+    const mcpScopedList = await dispatch({
+      jsonrpc: "2.0",
+      id: 731,
+      method: "tools/call",
+      params: { name: "list_agents", arguments: {} },
+    });
+    const mcpListText = (mcpScopedList?.result as { content: Array<{ text: string }> }).content[0]!.text;
+    assert.ok(!mcpListText.includes("other-secret"), "MCP list_agents must not leak out-of-scope aliases");
+
     assert.throws(
       () =>
         peekPeer(localRex, registry, {
@@ -1436,6 +1542,53 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       },
     });
     assert.equal((mcpCrossAsk?.result as { isError: boolean }).isError, true);
+
+    // 5e. Concurrent MCP stdio dispatch: a `ping` sent right after a 1s `wait_request` finishes FIRST!
+    const slowAsk = await askPeer(localRex, registry, {
+      target: "block:peer-mcp",
+      prompt: "Long wait test",
+      noWait: true,
+      env,
+    });
+    const inStream = new PassThrough();
+    const outStream = new PassThrough();
+    const responseIds: Array<number | string | null> = [];
+    let outBuf = "";
+    outStream.setEncoding("utf8");
+    outStream.on("data", (chunk: string) => {
+      outBuf += chunk;
+      let nl: number;
+      while ((nl = outBuf.indexOf("\n")) !== -1) {
+        const line = outBuf.slice(0, nl).trim();
+        outBuf = outBuf.slice(nl + 1);
+        if (line) {
+          responseIds.push((JSON.parse(line) as { id: number | string | null }).id);
+        }
+      }
+    });
+    const srvPromise = runMcpStdioServer(
+      {
+        registry,
+        getRex: () => localRex,
+        version: "0.3.0-test",
+        env,
+      },
+      { input: inStream, output: outStream },
+    );
+    inStream.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 200,
+        method: "tools/call",
+        params: { name: "wait_request", arguments: { request_id: slowAsk.requestId, wait_seconds: 1 } },
+      }) +
+        "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id: 201, method: "ping" }) +
+        "\n",
+    );
+    inStream.end();
+    await srvPromise;
+    assert.deepEqual(responseIds, [201, 200], "ping must complete before pending wait_request");
 
     // 6. Rejects host="all" on single-host tools.
     const badHost = await dispatch({

@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getDangerousArgsEnvVar,
@@ -35,7 +36,13 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
   const readyRe = manifest.readyPromptRegex ? new RegExp(manifest.readyPromptRegex, "m") : null;
   const blockedRe = manifest.dialogBlockedRegex ? new RegExp(manifest.dialogBlockedRegex, "im") : null;
   const oscApps = new Set(manifest.osc7501AppNames ?? []);
-  const binSet = new Set(manifest.binaryNames.map((b) => b.toLowerCase()));
+  const binSet = new Set<string>();
+  for (const b of manifest.binaryNames) {
+    const lower = b.toLowerCase();
+    binSet.add(lower);
+    const base = basename(b).toLowerCase();
+    if (base) binSet.add(base);
+  }
   const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
   const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
   const dangerousEnvVar = getDangerousArgsEnvVar(manifest.id);
