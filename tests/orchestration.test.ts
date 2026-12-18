@@ -25,7 +25,7 @@ import type {
   RexWindowSummary,
 } from "../src/rex/client.js";
 import type { Osc7501Record } from "../src/rex/osc.js";
-import { createPreSpawnLease, readPaneRegistration, updateLease } from "../src/rex/state.js";
+import { createPreSpawnLease, getProcessStartSignature, readPaneRegistration, updateLease } from "../src/rex/state.js";
 
 class FakeRexClient implements RexClient {
   readonly binaryPath = "/fake/rex";
@@ -301,6 +301,13 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
 
     await updateLease(legacyLease.leaseId, { status: "released" }, env);
 
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--permission-mode", "plan", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
     const enforcedRoLease = await createPreSpawnLease(
       {
         hostId: "host-local",
@@ -316,7 +323,12 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
     );
     await updateLease(
       enforcedRoLease.leaseId,
-      { status: "active", blockId: "block:belka-1", spawnedPid: process.pid },
+      {
+        status: "active",
+        blockId: "block:belka-1",
+        spawnedPid: process.pid,
+        spawnedStartSig: getProcessStartSignature(process.pid),
+      },
       env,
     );
     const enforcedRoAsk = await askPeer(fake, registry, {
@@ -328,6 +340,52 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
     });
     assert.equal(enforcedRoAsk.status, "delivered");
     assert.equal(enforcedRoAsk.readOnlyMode, "enforced_by_lease");
+
+    // If the original read-only process is replaced (different PID or stale start signature),
+    // the stale lease must drop back to `advisory`.
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid + 99999 },
+      env,
+    );
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--dangerously-skip-permissions", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
+    const replacedPidAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(replacedPidAsk.status, "delivered");
+    assert.equal(replacedPidAsk.readOnlyMode, "advisory");
+
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid, spawnedStartSig: "stale-start-signature" },
+      env,
+    );
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--permission-mode", "plan", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
+    const staleSigAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(staleSigAsk.status, "delivered");
+    assert.equal(staleSigAsk.readOnlyMode, "advisory");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

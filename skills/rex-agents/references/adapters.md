@@ -1,6 +1,6 @@
 # Built-In Harness Adapters & Capabilities (`rex-agents`)
 
-Run `rex-agents adapters` (or `rex-agents adapters --json`) or `rex-agents doctor` at any time to inspect installed harnesses, exact capabilities, and effective `--dangerous` mode flags on the current machine.
+Run `rex-agents adapters` (or `rex-agents adapters --json`) at any time to inspect installed harnesses, exact capabilities, and effective interactive and headless `--dangerous` mode flags on the current machine. Run `rex-agents doctor` to check Rex connectivity and binary/skill installation status.
 
 | Adapter ID | Display Name | OSC 7501 Status | Structured Transcript | Headless Mode | Enforced `--read-only` | Autonomous `--dangerous` (Opt-In) | Subagents |
 | --- | --- | --- | --- | --- | --- | --- | --- |
