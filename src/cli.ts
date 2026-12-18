@@ -185,11 +185,11 @@ async function main(): Promise<void> {
     return;
   }
 
-  const flags = parseArgs(argv.slice(1));
-  const jsonOut = flags.booleans.has("--json");
+  const jsonOut = argv.slice(1).includes("--json");
   const registry = new AdapterRegistry();
 
   try {
+    const flags = parseArgs(argv.slice(1));
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
         const bin = a.resolveBinary();
@@ -553,20 +553,22 @@ async function main(): Promise<void> {
         : discoverAgents(getRex(), registry, discoverOpts);
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
-      } else if (res.agents.length === 0) {
-        console.log(
-          "No agent panes found in current repository scope. (Pass --allow-cross-repo or --host all to see panes in other repositories/hosts.)",
-        );
       } else {
-        for (const a of res.agents) {
-          const aliasTag = a.aliases && a.aliases.length > 0 ? ` [${a.aliases.map((al) => `@${al}`).join(",")}]` : "";
-          const hostTag = a.server ? ` [host=${a.server}]` : "";
-          const tag = a.isCaller ? " [SELF]" : a.lease ? ` [LEASED:${a.lease.leaseId}]` : "";
+        if (res.agents.length === 0) {
           console.log(
-            `${a.blockId} | ${a.harness.padEnd(8)} | state=${a.state.padEnd(7)} | tab="${a.windowLabel}" | tx=${a.transcript.confidence} | priv=${a.privilege} | cwd=${a.cwd}${aliasTag}${hostTag}${tag}`,
+            "No agent panes found in current repository scope. (Pass --allow-cross-repo or --host all to see panes in other repositories/hosts.)",
           );
-          if (a.title || a.statusMessage) {
-            console.log(`    ${[a.title, a.statusMessage].filter(Boolean).join(" — ")}`);
+        } else {
+          for (const a of res.agents) {
+            const aliasTag = a.aliases && a.aliases.length > 0 ? ` [${a.aliases.map((al) => `@${al}`).join(",")}]` : "";
+            const hostTag = a.server ? ` [host=${a.server}]` : "";
+            const tag = a.isCaller ? " [SELF]" : a.lease ? ` [LEASED:${a.lease.leaseId}]` : "";
+            console.log(
+              `${a.blockId} | ${a.harness.padEnd(8)} | state=${a.state.padEnd(7)} | tab="${a.windowLabel}" | tx=${a.transcript.confidence} | priv=${a.privilege} | cwd=${a.cwd}${aliasTag}${hostTag}${tag}`,
+            );
+            if (a.title || a.statusMessage) {
+              console.log(`    ${[a.title, a.statusMessage].filter(Boolean).join(" — ")}`);
+            }
           }
         }
         if ("hostErrors" in res && res.hostErrors.length > 0) {
@@ -686,7 +688,10 @@ async function main(): Promise<void> {
         let cleanupWarning: string | undefined;
         if (!keep && outcome.status === "completed") {
           const closed = await closeLeasedPanes(getRex(), { blockIds: [sp.blockId] });
-          if (!closed.closedBlocks.includes(sp.blockId)) {
+          const isGone =
+            closed.closedBlocks.includes(sp.blockId) ||
+            closed.alreadyClosedBlocks.includes(sp.blockId);
+          if (!isGone) {
             kept = true;
             cleanupWarning =
               closed.skipped.find((s) => s.blockId === sp.blockId)?.reason ??

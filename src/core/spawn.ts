@@ -339,6 +339,7 @@ export async function spawnPeerInRex(
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
   const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
   let spawnedPid: number | undefined;
+  let reachedReady = false;
   let observedCwd = targetCwd;
 
   while (Date.now() < bootDeadline) {
@@ -408,6 +409,7 @@ export async function spawnPeerInRex(
         if (procCwd?.trim()) {
           observedCwd = procCwd.trim();
         }
+        reachedReady = true;
         break;
       }
     } else if (proc.foreground && isShellProcessName(proc.foreground.name)) {
@@ -419,8 +421,20 @@ export async function spawnPeerInRex(
     }
   }
 
-  if (!spawnedPid) {
-    await updateLease(lease.leaseId, { status: "needs_human" }, env);
+  if (!reachedReady || !spawnedPid) {
+    await updateLease(
+      lease.leaseId,
+      {
+        status: "needs_human",
+        ...(spawnedPid
+          ? {
+              spawnedPid,
+              spawnedStartSig: isRemoteServer ? null : getProcessStartSignature(spawnedPid),
+            }
+          : {}),
+      },
+      env,
+    );
     throw new Error(
       `Timed out waiting for ${adapter.displayName} (${blockId}) to reach ready state. Leaving pane open for inspection.`,
     );
@@ -767,7 +781,11 @@ export async function closeLeasedPanes(
     includeNeedsHuman?: boolean;
     env?: NodeJS.ProcessEnv;
   } = {},
-): Promise<{ closedBlocks: string[]; skipped: Array<{ blockId: string; reason: string }> }> {
+): Promise<{
+  closedBlocks: string[];
+  alreadyClosedBlocks: string[];
+  skipped: Array<{ blockId: string; reason: string }>;
+}> {
   const env = opts.env ?? process.env;
   const isRemoteServer = Boolean(rex.server);
   const who = rex.whoami();
@@ -827,6 +845,7 @@ export async function closeLeasedPanes(
         .map((l) => ({ blockId: l.blockId!, lease: l }));
 
   const closedBlocks: string[] = [];
+  const alreadyClosedBlocks: string[] = [];
   const skipped: Array<{ blockId: string; reason: string }> = [];
 
   for (const item of targets) {
@@ -901,6 +920,7 @@ export async function closeLeasedPanes(
       if (isConfirmedBlockMissingError(err)) {
         await updateLease(lease.leaseId, { status: "released" }, env);
         await removeAliasesForBlock(blockId, who.instance_id, env);
+        alreadyClosedBlocks.push(blockId);
         skipped.push({
           blockId,
           reason: `Already closed: ${formatSanitizedError(err, true)}`,
@@ -914,5 +934,5 @@ export async function closeLeasedPanes(
     }
   }
 
-  return { closedBlocks, skipped };
+  return { closedBlocks, alreadyClosedBlocks, skipped };
 }

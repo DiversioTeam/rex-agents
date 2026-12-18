@@ -486,7 +486,10 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         let cleanupWarning: string | undefined;
         if (!keep && outcome.status === "completed") {
           const closed = await closeLeasedPanes(rex, { blockIds: [sp.blockId], env });
-          if (!closed.closedBlocks.includes(sp.blockId)) {
+          const isGone =
+            closed.closedBlocks.includes(sp.blockId) ||
+            closed.alreadyClosedBlocks.includes(sp.blockId);
+          if (!isGone) {
             kept = true;
             cleanupWarning =
               closed.skipped.find((s) => s.blockId === sp.blockId)?.reason ??

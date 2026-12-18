@@ -15,6 +15,7 @@ import {
   detectPrivilegePosture,
   isWithinRepoScope,
   resolveRepoScope,
+  safeRealpath,
   type PrivilegePosture,
   type RepoScopeIdentity,
 } from "../security/policy.js";
@@ -152,7 +153,10 @@ export function discoverAgents(
   const callerBlockId = isSameLocalInstance ? env.REX_BLOCK?.trim() || who.block_id || null : null;
   const callerSessionId = isSameLocalInstance ? who.session_id || null : null;
   const callerWindowId = isSameLocalInstance ? who.window_id || null : null;
-  const callerRepo = resolveRepoScope(opts.cwdFilter || process.cwd());
+  // Always anchor local repository authorization to the caller's actual working directory;
+  // `opts.cwdFilter` only narrows results within authorized scope (or scopes a remote host).
+  const callerRepo = resolveRepoScope(process.cwd());
+  const localCwdFilter = !isRemoteServer && opts.cwdFilter ? safeRealpath(opts.cwdFilter) : undefined;
 
   const allSessions = rex.listSessions();
   const targetSessions =
@@ -283,15 +287,22 @@ export function discoverAgents(
           if (!opts.cwdFilter || !isWithinRemoteCwdScope(paneCwd, opts.cwdFilter)) {
             continue;
           }
+        } else if (opts.cwdFilter && !isWithinRemoteCwdScope(paneCwd, opts.cwdFilter)) {
+          continue;
         }
-      } else if (
-        !opts.allowCrossRepo &&
-        !isWithinRepoScope(callerRepo, targetRepo, {
-          allowCrossRepo: false,
-          allowSiblingWorktrees: opts.allowSiblingWorktrees ?? true,
-        })
-      ) {
-        continue;
+      } else {
+        if (
+          !opts.allowCrossRepo &&
+          !isWithinRepoScope(callerRepo, targetRepo, {
+            allowCrossRepo: false,
+            allowSiblingWorktrees: opts.allowSiblingWorktrees ?? true,
+          })
+        ) {
+          continue;
+        }
+        if (localCwdFilter && !isWithinRemoteCwdScope(targetRepo.canonicalCwd, localCwdFilter)) {
+          continue;
+        }
       }
 
       const statusTree = evaluateProgramStatusTree(statusRecords, detected.harnessPid);

@@ -726,21 +726,12 @@ async function pollRequestUntilSettled(
             ? rawScreen.slice(afterCurrentPromptIdx + endMarker.length)
             : rawScreen;
         const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
-        const hasStandaloneSentinel = sentinelIdx !== -1;
 
-        // Without the standalone request sentinel, only complete via OSC working->resting
-        // when the current request_id header + end marker are present AND non-empty reply text
-        // follows them (never matching a prior turn's marker or a footer-only viewport change).
-        const hasVerifiedOscReply =
-          !isNonOsc &&
-          isQuiescent &&
-          sawWorkingTransition &&
-          headerIdx !== -1 &&
-          afterCurrentPromptIdx !== -1 &&
-          replyRegion.trim().length > 0;
-
-        if (hasStandaloneSentinel || hasVerifiedOscReply) {
-          const extracted = hasStandaloneSentinel ? replyRegion.slice(0, sentinelIdx) : replyRegion;
+        // Remote completion strictly requires the request-specific standalone reply sentinel
+        // (requested in the remote envelope) so terminal chrome, prompts, or footers can never
+        // be mistaken for an answer or trigger premature ephemeral cleanup.
+        if (sentinelIdx !== -1) {
+          const extracted = replyRegion.slice(0, sentinelIdx);
           record = {
             ...record,
             status: "completed",

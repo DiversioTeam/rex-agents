@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -439,6 +439,36 @@ test("Pane aliases: validation, private storage, stale-alias safety, self refusa
     assert.deepEqual(rex.closedBlocks, ["block:spawned-worker"]);
     assert.equal(listPaneAliases({ blockId: "block:spawned-worker" }, env).length, 0);
 
+    // Spawn boot timeout while harness is still `working` MUST mark lease `needs_human` and register NO alias!
+    rex.onOpenWindow = () => {
+      attachClaudePane(rex, {
+        blockId: "block:slow-boot",
+        windowId: "window:slow",
+        pid: process.pid,
+        cwd,
+        state: "working",
+        screen: "Starting...",
+      });
+      return { window_id: "window:slow", block_ids: ["block:slow-boot"] };
+    };
+    await assert.rejects(
+      () =>
+        spawnPeerInRex(rex, customReg, {
+          harness: "claude",
+          alias: "@slow-boot",
+          permissionProfile: "read-only",
+          cwd,
+          bootTimeoutMs: 600,
+          env,
+        }),
+      /Timed out waiting/,
+    );
+    assert.equal(listPaneAliases({ blockId: "block:slow-boot" }, env).length, 0);
+    assert.equal(
+      listActiveLeases({ blockId: "block:slow-boot" }, env)[0]?.status,
+      "needs_human",
+    );
+
     assert.equal(await removePaneAlias("@reviewer", { serverInstanceId: rex.who.instance_id }, env), true);
     assert.equal(await removePaneAlias("@reviewer", { serverInstanceId: rex.who.instance_id }, env), false);
   } finally {
@@ -547,6 +577,47 @@ if (args.includes("hosts")) {
     }
     const callsAfterBadHost = readFileSync(argLog, "utf8").trim().split("\n").length;
     assert.equal(callsAfterBadHost, callsBeforeBadHost, "missing host flag must make zero Rex calls");
+
+    // Verify `close --json --host` routes parser errors through the JSON formatter with zero Rex calls!
+    const badJsonRun = spawnSync(process.execPath, [cliEntry, "close", "--json", "--host"], {
+      env: { ...env, REX_CLI_PATH: fakeRexBin },
+      encoding: "utf8",
+    });
+    assert.equal(badJsonRun.status, 1);
+    const badJsonParsed = JSON.parse(badJsonRun.stdout) as { ok: boolean; error: string };
+    assert.equal(badJsonParsed.ok, false);
+    assert.match(badJsonParsed.error, /requires a value/);
+    assert.equal(readFileSync(argLog, "utf8").trim().split("\n").length, callsBeforeBadHost);
+
+    // Verify `list --host all` prints unreachable-host warnings even when 0 agents are found!
+    const fakeEmptyMultiBin = join(tmp, "fake-empty-multi-rex");
+    writeFileSync(
+      fakeEmptyMultiBin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--server")) {
+  process.stderr.write("dial tcp 10.0.0.9:7421: connection refused\\n");
+  process.exit(1);
+}
+if (args.includes("hosts")) {
+  console.log(JSON.stringify({ home: null, hosts: [{ label: "offline-box", endpoint: "10.0.0.9:7421", reached: false }], warnings: [] }));
+} else if (args.includes("whoami")) {
+  console.log(JSON.stringify({ instance_id: "inst-empty-local", host_id: "host-local", rex_version: "1.0.2" }));
+} else if (args.includes("ls")) {
+  console.log(JSON.stringify({ sessions: [] }));
+} else {
+  console.log("{}");
+}
+`,
+      "utf8",
+    );
+    chmodSync(fakeEmptyMultiBin, 0o755);
+    const emptyMultiRun = spawnSync(process.execPath, [cliEntry, "list", "--host", "all"], {
+      env: { ...env, REX_CLI_PATH: fakeEmptyMultiBin },
+      encoding: "utf8",
+    });
+    assert.equal(emptyMultiRun.status, 0);
+    assert.match(emptyMultiRun.stderr, /Warning: host "offline-box" unreachable/);
 
     // Verify compiled CLI `rex-agents peek @peer --host mac-mini --allow-cross-repo` works WITHOUT `--allow-screen`!
     await setPaneAlias(
@@ -711,17 +782,14 @@ console.log("{}");
     assert.equal(listActiveLeases({ blockId: "block:w-missing" }, env).length, 0);
     assert.equal(listPaneAliases({ blockId: "block:w-missing" }, env).length, 0);
 
-    // 3. Footer-only viewport change + OSC working->done with an OLD `--- END PEER QUESTION ---` marker
-    //    MUST NOT complete with `Previous turn only`!
-    remoteRex.onSubmit = (blockId) => {
+    // 3. Echoing the current envelope + terminal prompt/footer + OSC working->done WITHOUT the standalone
+    //    reply sentinel MUST stay `running` (never complete with terminal chrome)!
+    remoteRex.onSubmit = (blockId, text) => {
       remoteRex.statuses.set(blockId, [
         { owner: { pid: 9001, name: "claude" }, id: "root", state: "working", msg: "thinking" },
       ]);
       setTimeout(() => {
-        remoteRex.screens.set(
-          blockId,
-          "--- END PEER QUESTION ---\nPrevious turn only\n❯ \ncontext: 84% remaining",
-        );
+        remoteRex.screens.set(blockId, `${text}\n❯ \ncontext: 84% remaining`);
         remoteRex.statuses.set(blockId, [
           { owner: { pid: 9001, name: "claude" }, id: "root", state: "done", msg: "done" },
         ]);
@@ -1286,7 +1354,88 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     assert.equal(ephemPayload.status, "completed");
     assert.equal(ephemPayload.kept, true);
     assert.match(ephemPayload.cleanupWarning ?? "", /retained/);
+
+    // 5c. Confirmed-absent pane (`no such block`) during ephemeral cleanup reports `kept: false` with no warning!
+    localRex.onOpenWindow = () => {
+      attachClaudePane(localRex, {
+        blockId: "block:ephem-gone",
+        windowId: "window:ephem2",
+        pid: process.pid,
+        cwd,
+        state: "idle",
+        screen: "❯ ",
+      });
+      return { window_id: "window:ephem2", block_ids: ["block:ephem-gone"] };
+    };
+    localRex.onCloseBlock = () => {
+      throw new Error("Error: no such block");
+    };
+    const ephemGoneAsk = await ephemDispatch({
+      jsonrpc: "2.0",
+      id: 73,
+      method: "tools/call",
+      params: { name: "ask_agent", arguments: { target: "new:claude", prompt: "Quick check 2" } },
+    });
+    const ephemGonePayload = JSON.parse(
+      (ephemGoneAsk?.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { status: string; kept: boolean; cleanupWarning?: string };
+    assert.equal(ephemGonePayload.status, "completed");
+    assert.equal(ephemGonePayload.kept, false);
+    assert.equal(ephemGonePayload.cleanupWarning, undefined);
     localRex.onCloseBlock = undefined;
+
+    // 5d. Local `--cwd` override pointing at another checkout MUST NOT authorize cross-repo peek/ask!
+    const otherCheckout = join(tmp, "other-checkout");
+    mkdirSync(otherCheckout, { recursive: true });
+    attachClaudePane(localRex, {
+      blockId: "block:other-repo-pane",
+      windowId: "window:peer",
+      pid: 2099,
+      cwd: otherCheckout,
+      screen: "Secret other checkout\n❯ ",
+    });
+    assert.throws(
+      () =>
+        peekPeer(localRex, registry, {
+          target: "block:other-repo-pane",
+          cwdFilter: otherCheckout,
+          allowCrossRepo: false,
+          allowScreenFallback: true,
+          env,
+        }),
+      /No peer agent/,
+    );
+    await assert.rejects(
+      () =>
+        askPeer(localRex, registry, {
+          target: "block:other-repo-pane",
+          prompt: "Should refuse",
+          cwdFilter: otherCheckout,
+          allowCrossRepo: false,
+          env,
+        }),
+      /No peer agent/,
+    );
+    const mcpCrossPeek = await dispatch({
+      jsonrpc: "2.0",
+      id: 74,
+      method: "tools/call",
+      params: {
+        name: "peek_agent",
+        arguments: { target: "block:other-repo-pane", cwd: otherCheckout, allow_screen: true },
+      },
+    });
+    assert.equal((mcpCrossPeek?.result as { isError: boolean }).isError, true);
+    const mcpCrossAsk = await dispatch({
+      jsonrpc: "2.0",
+      id: 75,
+      method: "tools/call",
+      params: {
+        name: "ask_agent",
+        arguments: { target: "block:other-repo-pane", prompt: "Should refuse", cwd: otherCheckout },
+      },
+    });
+    assert.equal((mcpCrossAsk?.result as { isError: boolean }).isError, true);
 
     // 6. Rejects host="all" on single-host tools.
     const badHost = await dispatch({
