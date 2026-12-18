@@ -1010,6 +1010,24 @@ export async function runMcpStdioServer(
             });
             return;
           }
+          const containsInitialize = parsed.some(
+            (item) =>
+              item !== null &&
+              typeof item === "object" &&
+              !Array.isArray(item) &&
+              (item as JsonRpcRequest).method === "initialize",
+          );
+          if (containsInitialize) {
+            writeResponse({
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32600,
+                message: "MCP initialize request must be sent as a standalone request, not inside a JSON-RPC batch",
+              },
+            });
+            return;
+          }
           const batchResponses = (await Promise.all(parsed.map((item) => dispatch(item)))).filter(
             (r): r is JsonRpcResponse => r !== null,
           );

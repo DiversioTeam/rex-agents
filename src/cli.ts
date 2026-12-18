@@ -947,6 +947,11 @@ async function main(): Promise<void> {
           throw new Error(`Unknown flag ${k} for \`close\`.`);
         }
       }
+      if (flags.positionals.length === 0 && !flags.booleans.has("--mine")) {
+        throw new Error(
+          "`close` requires one or more target block IDs / @aliases or `--mine` (e.g. `rex-agents close @reviewer` or `rex-agents close --mine`).",
+        );
+      }
       const res = await closeLeasedPanes(getRex(), {
         blockIds: flags.positionals.length > 0 ? flags.positionals : undefined,
         onlyMine: flags.booleans.has("--mine"),

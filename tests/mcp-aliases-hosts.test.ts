@@ -3950,6 +3950,24 @@ console.log("{}");
     );
     assert.equal(remoteRex.closedBlocks.length, closedBeforeNoBlock);
 
+    // Remote close with neither explicit targets nor `--mine` MUST fail with a usage error and
+    // zero close calls (both via direct `closeLeasedPanes` and via `rex-agents close --host ...`)!
+    await assert.rejects(
+      () => closeLeasedPanes(remoteRex, { env }),
+      /Remote close requires explicit block IDs/,
+    );
+    assert.equal(remoteRex.closedBlocks.length, closedBeforeNoBlock);
+    const cliCloseNoSelector = spawnSync(
+      process.execPath,
+      [join(process.cwd(), "dist", "src", "cli.js"), "close", "--host", "mac-mini"],
+      { encoding: "utf8", env },
+    );
+    assert.notEqual(cliCloseNoSelector.status, 0);
+    assert.match(cliCloseNoSelector.stderr, /requires one or more target block IDs.*--mine/);
+    assert.equal(remoteRex.closedBlocks.length, closedBeforeNoBlock);
+    assert.equal(listActiveLeases({ blockId: "block:remote-decl" }, env).length, 1);
+    assert.equal(listActiveLeases({ blockId: "block:remote-owner-B" }, env).length, 1);
+
     // Caller A running `onlyMine: true` closes ONLY Caller A's verifiable remote lease, leaving Caller B's untouched!
     const closeMineA = await closeLeasedPanes(remoteRex, { onlyMine: true, env });
     assert.deepEqual(closeMineA.closedBlocks, ["block:remote-decl"]);
@@ -5428,8 +5446,10 @@ if (args.includes("whoami")) {
     }
     assert.equal(invalidIdGetRexCalls, 0, "malformed arguments envelope must reject before invoking any tool");
 
-    // Negotiating MCP `2025-06-18` MUST reject JSON-RPC batches with -32600 (id: null) and ZERO
-    // member/tool invocations, while subsequent single requests still succeed!
+    // Batched `initialize` MUST be rejected with -32600 (id: null) and ZERO member invocations;
+    // a subsequent standalone `initialize` for MCP `2025-06-18` on the SAME connection MUST then
+    // negotiate `2025-06-18` and reject later JSON-RPC batches with -32600 and ZERO tool invocations,
+    // while subsequent single requests still succeed!
     let juneBatchGetRexCalls = 0;
     const juneIn = new PassThrough();
     const juneOut = new PassThrough();
@@ -5452,7 +5472,12 @@ if (args.includes("whoami")) {
     );
     juneIn.write(
       [
-        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
+          { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "list_agents", arguments: {} } },
+        ]),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
         JSON.stringify([
           { jsonrpc: "2.0", id: 10, method: "ping" },
           { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "list_agents", arguments: {} } },
@@ -5467,13 +5492,15 @@ if (args.includes("whoami")) {
       .split("\n")
       .filter(Boolean)
       .map((l) => JSON.parse(l) as { id: number | null; result?: { protocolVersion?: string }; error?: { code: number } });
-    assert.equal(juneFrames.length, 3);
-    assert.equal(juneFrames[0]?.id, 1);
-    assert.equal(juneFrames[0]?.result?.protocolVersion, "2025-06-18");
-    assert.equal(juneFrames[1]?.id, null);
-    assert.equal(juneFrames[1]?.error?.code, -32600);
-    assert.equal(juneBatchGetRexCalls, 0, "2025-06-18 batch rejection must execute zero tools");
-    assert.deepEqual(juneFrames[2], { jsonrpc: "2.0", id: 12, result: {} });
+    assert.equal(juneFrames.length, 4);
+    assert.equal(juneFrames[0]?.id, null);
+    assert.equal(juneFrames[0]?.error?.code, -32600);
+    assert.equal(juneFrames[1]?.id, 2);
+    assert.equal(juneFrames[1]?.result?.protocolVersion, "2025-06-18");
+    assert.equal(juneFrames[2]?.id, null);
+    assert.equal(juneFrames[2]?.error?.code, -32600);
+    assert.equal(juneBatchGetRexCalls, 0, "batched initialize and 2025-06-18 batch rejection must execute zero tools");
+    assert.deepEqual(juneFrames[3], { jsonrpc: "2.0", id: 12, result: {} });
 
     // `mcp --print-config` MUST preserve `--host <label>` as separate argv elements when supplied,
     // and emit `["mcp"]` when omitted!

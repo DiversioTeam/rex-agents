@@ -768,6 +768,11 @@ export async function closeLeasedPanes(
       "Refusing --mine cleanup: unable to identify the originating Rex pane ($REX_BLOCK). Pass explicit block IDs or @aliases instead.",
     );
   }
+  if (isRemoteServer && !isSameLocalInstance && !opts.onlyMine && (!opts.blockIds || opts.blockIds.length === 0)) {
+    throw new Error(
+      "Remote close requires explicit block IDs / @aliases or `onlyMine: true` (`--mine`) so panes owned by other callers are not closed.",
+    );
+  }
 
   const active = listActiveLeases(
     {
