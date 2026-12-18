@@ -369,6 +369,12 @@ export interface HeadlessRunResult {
  * Run a one-shot headless peer consultation in an isolated detached POSIX process group,
  * reaping `-pgid` cleanly on timeout or cancellation.
  */
+function formatHeadlessError(raw: string | undefined, doRedact: boolean): string | undefined {
+  if (raw === undefined) return undefined;
+  const clean = stripTerminalControls(raw);
+  return doRedact ? redactSecrets(clean) : clean;
+}
+
 export async function runHeadlessPeer(
   registry: AdapterRegistry,
   opts: {
@@ -466,6 +472,8 @@ export async function runHeadlessPeer(
     }
     child.stdin.end();
 
+    const doRedact = opts.redact !== false;
+
     child.on("error", (err) => {
       clearTimeout(timer);
       resolvePromise({
@@ -479,7 +487,7 @@ export async function runHeadlessPeer(
         dangerousFlagsUsed,
         replyMarkdown: "",
         framedReply: "",
-        error: err.message,
+        error: formatHeadlessError(err instanceof Error ? err.message : String(err), doRedact),
       });
     });
 
@@ -505,7 +513,6 @@ export async function runHeadlessPeer(
 
       try {
         const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
-        const doRedact = opts.redact !== false;
         const clean = stripTerminalControls(parsed.replyMarkdown || "");
         const safeBody = doRedact ? redactSecrets(clean) : clean;
 
@@ -528,7 +535,7 @@ export async function runHeadlessPeer(
             content: safeBody,
             redact: doRedact,
           }),
-          error: parsed.error,
+          error: formatHeadlessError(parsed.error, doRedact),
         });
       } catch (err: unknown) {
         resolvePromise({
@@ -542,7 +549,7 @@ export async function runHeadlessPeer(
           dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
-          error: err instanceof Error ? err.message : String(err),
+          error: formatHeadlessError(err instanceof Error ? err.message : String(err), doRedact),
         });
       }
     });

@@ -3,7 +3,14 @@ import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
 import { safeRealpath } from "../security/policy.js";
+import { redactSecrets, stripTerminalControls } from "../security/redact.js";
 import { askPeer } from "./ask.js";
+
+function formatWorkerError(err: unknown, doRedact: boolean): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const clean = stripTerminalControls(raw);
+  return doRedact ? redactSecrets(clean) : clean;
+}
 import { assertWithinLaunchScope, closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./spawn.js";
 
 export interface FanoutOptions {
@@ -139,7 +146,7 @@ export async function fanoutPeers(
             dangerousFlagsUsed: [],
             replyMarkdown: "",
             framedReply: "",
-            error: (err as Error).message,
+            error: formatWorkerError(err, opts.redact !== false),
           };
         }
       }),
@@ -240,7 +247,7 @@ export async function fanoutPeers(
         readOnlyEnforced: false,
         dangerousModeApplied: false,
         dangerousFlagsUsed: [],
-        bootError: (err as Error).message,
+        bootError: formatWorkerError(err, opts.redact !== false),
       });
     }
   }
@@ -306,7 +313,7 @@ export async function fanoutPeers(
           dangerousFlagsUsed: entry.dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
-          error: (err as Error).message,
+          error: formatWorkerError(err, opts.redact !== false),
         };
       }
     }),

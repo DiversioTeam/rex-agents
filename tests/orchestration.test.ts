@@ -426,7 +426,10 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
     assert.equal(allowed.dangerousModeApplied, true);
     assert.equal(existsSync(markerFile), true);
 
-    // If one headless worker's parseOutput throws, fanout settles with both the parser error and sibling's reply
+    // If one headless worker's parseOutput throws (with ANSI + synthetic credential) or another throws a
+    // non-Error value (`null`) during launch-plan construction, fanout settles with sanitized diagnostics
+    // and preserves sibling outcomes.
+    const synthToken = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456";
     const throwingParseAdapter: HarnessAdapter = {
       ...stubAdapter,
       id: "stub-parse-throw",
@@ -440,25 +443,50 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
         dangerousModeApplied: false,
         dangerousFlagsUsed: [],
         parseOutput: () => {
-          throw new Error("boom from parseOutput");
+          throw new Error(`\x1b[31mboom from parseOutput: ${synthToken}\x1b[0m`);
         },
       }),
     };
-    const batchRegistry = new AdapterRegistry([stubAdapter, throwingParseAdapter]);
+    const throwingNullPlanAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-null-throw",
+      displayName: "Stub Null Throw",
+      buildHeadlessExec: () => {
+        throw null;
+      },
+    };
+    const batchRegistry = new AdapterRegistry([stubAdapter, throwingParseAdapter, throwingNullPlanAdapter]);
     const batchRes = await fanoutPeers(null as unknown as RexClient, batchRegistry, {
-      harnesses: ["stub-headless", "stub-parse-throw"],
+      harnesses: ["stub-headless", "stub-parse-throw", "stub-null-throw"],
       mode: "headless",
       cwd: repoA,
       prompt: "hello",
       permissionProfile: "read-only",
     });
-    assert.equal(batchRes.results.length, 2);
+    assert.equal(batchRes.results.length, 3);
     const okWorker = batchRes.results.find((r) => r.harness === "stub-headless");
     const badWorker = batchRes.results.find((r) => r.harness === "stub-parse-throw");
+    const nullWorker = batchRes.results.find((r) => r.harness === "stub-null-throw");
     assert.equal(okWorker?.ok, true);
     assert.equal(okWorker?.replyMarkdown, "stub-ok");
     assert.equal(badWorker?.ok, false);
     assert.match(badWorker?.error ?? "", /boom from parseOutput/);
+    assert.equal(badWorker?.error?.includes(synthToken), false, "default redaction must scrub credentials in error");
+    assert.equal(badWorker?.error?.includes("\x1b"), false, "terminal controls must be stripped from error");
+    assert.equal(nullWorker?.ok, false);
+    assert.equal(nullWorker?.error, "null");
+
+    // With `redact: false`, raw error diagnostics preserve the token (still ANSI-stripped)
+    const rawDiag = await runHeadlessPeer(batchRegistry, {
+      harness: "stub-parse-throw",
+      cwd: repoA,
+      prompt: "hello",
+      permissionProfile: "read-only",
+      redact: false,
+    });
+    assert.equal(rawDiag.ok, false);
+    assert.ok(rawDiag.error?.includes(synthToken));
+    assert.equal(rawDiag.error?.includes("\x1b"), false);
   } finally {
     process.chdir(prevCwd);
     rmSync(tmp, { recursive: true, force: true });
