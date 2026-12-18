@@ -329,7 +329,7 @@ export function discoverAgents(
       if (statusTree.isBlocked) derivedState = "blocked";
 
       const isReadyToReceive =
-        (!isForeignHost || isRemoteServer) &&
+        blockHostId === who.host_id &&
         !detected.isRemoteSsh &&
         detected.isForegroundItself &&
         !statusTree.isBlocked &&

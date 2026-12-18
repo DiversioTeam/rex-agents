@@ -769,6 +769,59 @@ if (args.includes("hosts")) {
     );
     assert.equal(localAliasRex.openedWindows.length, 0, "refused local-alias launch must make zero Rex open calls");
 
+    // Same-instance labeled client MUST preserve local `file_drop` reply collection (not switch to screen-only)!
+    attachClaudePane(localAliasRex, {
+      blockId: "block:local-peer-via-alias",
+      windowId: "window:remote-1",
+      pid: 1088,
+      cwd,
+      screen: "❯ ",
+    });
+    localAliasRex.onSubmit = (_blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      const dropPath = join(stateDir, "replies", `${reqId}.md`);
+      writeFileSync(dropPath, `Local file-drop reply via alias\n${buildReplySentinel(reqId)}\n`, "utf8");
+    };
+    const sameInstanceAsk = await askPeer(localAliasRex, registry, {
+      target: "block:local-peer-via-alias",
+      prompt: "Verify local file_drop through label",
+      waitReplyMs: 4000,
+      env,
+    });
+    assert.equal(sameInstanceAsk.status, "completed");
+    assert.equal(sameInstanceAsk.fidelity, "file_drop");
+    assert.match(sameInstanceAsk.replyMarkdown ?? "", /Local file-drop reply via alias/);
+
+    // A labeled remote server listing a block owned by a DIFFERENT host_id MUST refuse delivery
+    // with ZERO `submitText` calls!
+    remoteRex.blocks.push({
+      block_id: "block:foreign-host-block",
+      window_id: "window:remote-1",
+      creator_name: "com.superlogical.terminal",
+      host_id: "host-other-machine",
+    });
+    remoteRex.processes.set("block:foreign-host-block", {
+      foreground: { pid: 9099, name: "claude", cwd: "/srv/remote/project" },
+    });
+    remoteRex.statuses.set("block:foreign-host-block", [
+      { owner: { pid: 9099, name: "claude" }, id: "root", state: "idle", msg: "ready" },
+    ]);
+    remoteRex.screens.set("block:foreign-host-block", "❯ ");
+    let foreignSubmits = 0;
+    remoteRex.onSubmit = () => {
+      foreignSubmits++;
+    };
+    const foreignAsk = await askPeer(remoteRex, registry, {
+      target: "block:foreign-host-block",
+      prompt: "Must not send across mismatched host_id",
+      cwdFilter: "/srv/remote/project",
+      env,
+    });
+    assert.equal(foreignAsk.status, "failed");
+    assert.match(foreignAsk.error ?? "", /foreign Rex host/);
+    assert.equal(foreignSubmits, 0, "mismatched host_id block must receive zero submitText calls");
+    remoteRex.blocks.pop();
+
     attachClaudePane(remoteRex, {
       blockId: "block:remote-claude",
       windowId: "window:remote-1",
@@ -1021,7 +1074,7 @@ console.log("{}");
     });
     const declReg = new AdapterRegistry([declAdapter], { loadUserDeclarative: false });
 
-    // Without REX_AGENTS_REMOTE_BIN_CUSTOM_CODER (and with non-absolute binaryNames[0]), remote spawn refuses cleanly!
+    // Without REX_AGENTS_REMOTE_BIN_CUSTOM_2D_CODER (and with non-absolute binaryNames[0]), remote spawn refuses cleanly!
     await assert.rejects(
       () =>
         spawnPeerInRex(remoteRex, declReg, {
@@ -1029,8 +1082,51 @@ console.log("{}");
           permissionProfile: "read-only",
           env,
         }),
-      /REX_AGENTS_REMOTE_BIN_CUSTOM_CODER=\/abs\/path\/to\/custom-coder-cli/,
+      /REX_AGENTS_REMOTE_BIN_CUSTOM_2D_CODER=\/abs\/path\/to\/custom-coder-cli/,
     );
+
+    // Distinct valid adapter IDs (`custom-coder` vs `custom_coder`) MUST resolve distinct remote binary env vars!
+    const underDeclAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "custom_coder",
+      displayName: "Custom Coder Underscore",
+      binaryNames: ["custom-under-cli"],
+      readOnlyArgs: ["--readonly"],
+      readyPromptRegex: "ready>",
+    });
+    const bothDeclReg = new AdapterRegistry([declAdapter, underDeclAdapter], {
+      loadUserDeclarative: false,
+    });
+    const remoteBinEnv: NodeJS.ProcessEnv = {
+      ...env,
+      REX_AGENTS_REMOTE_BIN_CUSTOM_2D_CODER: "/opt/bin/custom-coder-cli",
+      REX_AGENTS_REMOTE_BIN_CUSTOM_5F_CODER: "/opt/bin/custom-under-cli",
+    };
+
+    remoteRex.onOpenWindow = () => {
+      remoteRex.blocks.push({
+        block_id: "block:remote-under",
+        window_id: "window:runder",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-under", {
+        foreground: { pid: 44443, name: "custom-under-cli", cwd: "/srv/under-repo" },
+      });
+      remoteRex.statuses.set("block:remote-under", []);
+      remoteRex.screens.set("block:remote-under", "ready>");
+      return { window_id: "window:runder", block_ids: ["block:remote-under"] };
+    };
+    await spawnPeerInRex(remoteRex, bothDeclReg, {
+      harness: "custom_coder",
+      permissionProfile: "read-only",
+      env: remoteBinEnv,
+    });
+    assert.equal(
+      remoteRex.openedWindows[remoteRex.openedWindows.length - 1]?.command?.[0],
+      "/opt/bin/custom-under-cli",
+    );
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-under"], env: remoteBinEnv });
 
     // Relative explicit remote `--cwd` (e.g. "project") MUST be refused before opening any pane
     // so harnesses like Codex (`-C <cwd>`) never resolve relative paths twice!
@@ -1056,11 +1152,6 @@ console.log("{}");
     );
     assert.equal(remoteRex.openedWindows.length, opensBeforeRelCwd);
 
-    const remoteBinEnv: NodeJS.ProcessEnv = {
-      ...env,
-      REX_AGENTS_REMOTE_BIN_CUSTOM_CODER: "/opt/bin/custom-coder-cli",
-    };
-
     remoteRex.onOpenWindow = () => {
       remoteRex.blocks.push({
         block_id: "block:remote-decl",
@@ -1083,7 +1174,7 @@ console.log("{}");
       );
     };
     // Deliberately omit `cwd` (defaults to ".") while remote process reports "/srv/decl-repo"!
-    const declSpawned = await spawnPeerInRex(remoteRex, declReg, {
+    const declSpawned = await spawnPeerInRex(remoteRex, bothDeclReg, {
       harness: "custom-coder",
       alias: "@custom-peer",
       permissionProfile: "read-only",
@@ -1093,7 +1184,10 @@ console.log("{}");
     });
     assert.equal(declSpawned.server, "mac-mini");
     assert.equal(declSpawned.cwd, "/srv/decl-repo");
-    assert.deepEqual(remoteRex.openedWindows[0]?.command, ["/opt/bin/custom-coder-cli", "--readonly"]);
+    assert.deepEqual(
+      remoteRex.openedWindows[remoteRex.openedWindows.length - 1]?.command,
+      ["/opt/bin/custom-coder-cli", "--readonly"],
+    );
     assert.equal(declSpawned.initialAskOutcome?.status, "completed");
     assert.match(declSpawned.initialAskOutcome?.replyMarkdown ?? "", /Initial remote prompt answered/);
 
@@ -1679,6 +1773,30 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       params: { name: "ask_agent", arguments: { target: "block:peer-mcp", prompt: "ok at 600", wait_seconds: 600, no_wait: true } },
     });
     assert.equal((atMax?.result as { isError: boolean }).isError, false, "ask_agent must accept 600");
+
+    // 5d3. MCP `fanout_agents` rejects typo mode ("headles") BEFORE selecting a Rex client!
+    let fanoutGetRexCalls = 0;
+    const typoDispatch = createMcpDispatcher({
+      registry,
+      getRex: () => {
+        fanoutGetRexCalls++;
+        return localRex;
+      },
+      version: "0.3.0-test",
+      env,
+    });
+    const typoModeRes = await typoDispatch({
+      jsonrpc: "2.0",
+      id: 78,
+      method: "tools/call",
+      params: { name: "fanout_agents", arguments: { harnesses: ["claude"], prompt: "hi", mode: "headles" } },
+    });
+    assert.equal((typoModeRes?.result as { isError: boolean }).isError, true);
+    assert.match(
+      (typoModeRes?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      /Invalid fanout_agents mode/,
+    );
+    assert.equal(fanoutGetRexCalls, 0, "invalid fanout mode must make zero Rex client calls");
 
     // 5e. Concurrent MCP stdio dispatch: a `ping` sent right after a 1s `wait_request` finishes FIRST!
     const slowAsk = await askPeer(localRex, registry, {

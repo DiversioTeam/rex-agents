@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { inspect } from "node:util";
 import type { AdapterRegistry } from "../adapters/registry.js";
-import { isShellProcessName } from "../adapters/helpers.js";
+import { getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
@@ -124,7 +124,7 @@ function getRemoteAbsoluteBinaryPath(
   server: string,
   env: NodeJS.ProcessEnv,
 ): string {
-  const envKey = `REX_AGENTS_REMOTE_BIN_${adapter.id.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  const envKey = getRemoteBinaryEnvVar(adapter.id);
   const override = env[envKey]?.trim();
   const preferredName = adapter.primaryBinaryName?.trim() || adapter.id;
   if (override) {

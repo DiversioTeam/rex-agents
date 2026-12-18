@@ -250,13 +250,20 @@ export function getUserConfigPath(env: NodeJS.ProcessEnv = process.env): string 
   return join(xdgConfig, "rex-agents", "config.json");
 }
 
-export function getDangerousArgsEnvVar(adapterId: string): string {
-  const encoded = Array.from(adapterId.toLowerCase(), (ch) =>
+function encodeAdapterIdForEnvVar(adapterId: string): string {
+  return Array.from(adapterId.toLowerCase(), (ch) =>
     /^[a-z0-9]$/.test(ch)
       ? ch.toUpperCase()
       : `_${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(2, "0")}_`,
   ).join("");
-  return `REX_AGENTS_DANGEROUS_ARGS_${encoded}`;
+}
+
+export function getDangerousArgsEnvVar(adapterId: string): string {
+  return `REX_AGENTS_DANGEROUS_ARGS_${encodeAdapterIdForEnvVar(adapterId)}`;
+}
+
+export function getRemoteBinaryEnvVar(adapterId: string): string {
+  return `REX_AGENTS_REMOTE_BIN_${encodeAdapterIdForEnvVar(adapterId)}`;
 }
 
 /**

@@ -540,7 +540,11 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       }
       const prompt = typeof args.prompt === "string" ? args.prompt : "";
       if (!prompt.trim()) throw new Error("fanout_agents requires a non-empty prompt");
-      const mode = args.mode === "headless" ? "headless" : "pane";
+      const rawMode = args.mode;
+      if (rawMode !== undefined && rawMode !== "pane" && rawMode !== "headless") {
+        throw new Error(`Invalid fanout_agents mode "${String(rawMode)}" (expected "pane" or "headless").`);
+      }
+      const mode: "pane" | "headless" = rawMode ?? "pane";
       const host = parseOptionalHostArg(args.host, "fanout_agents");
       if (mode === "headless" && host) {
         throw new Error("Cannot combine host with mode='headless'; headless runs locally.");

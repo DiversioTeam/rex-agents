@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { SubagentPolicy } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
@@ -145,10 +145,10 @@ function parseDepthAndChain(env: NodeJS.ProcessEnv): { depth: number; maxDepth: 
   return { depth, maxDepth, chain };
 }
 
-function isReadOnlyEnforcedByActiveLease(peer: DiscoveredAgentPane): boolean {
+function isReadOnlyEnforcedByActiveLease(peer: DiscoveredAgentPane, isEffectivelyRemote: boolean): boolean {
   const lease = peer.lease;
   if (!lease || lease.readOnlyEnforced !== true) return false;
-  if (peer.server) return false;
+  if (isEffectivelyRemote) return false;
   if (lease.harness !== peer.harness) return false;
   if (!lease.spawnedPid || lease.spawnedPid !== peer.harnessPid) return false;
   if (peer.privilege === "bypass") return false;
@@ -165,7 +165,7 @@ function verifySendableNow(
   rex: RexClient,
   registry: AdapterRegistry,
   peer: DiscoveredAgentPane,
-  opts: { forceSend?: boolean },
+  opts: { forceSend?: boolean; serverHostId: string },
 ): { ok: true } | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
   if (peer.isRemoteSsh) {
     return {
@@ -174,11 +174,11 @@ function verifySendableNow(
       reason: `Target ${peer.blockId} runs inside an interactive SSH shell; cross-host PTY delivery requires --host <rex-host>.`,
     };
   }
-  if (peer.isForeignHost && !rex.server) {
+  if (peer.hostId !== opts.serverHostId) {
     return {
       ok: false,
       permanent: true,
-      reason: `Target ${peer.blockId} belongs to a foreign Rex host; pass --host <label> to target that server explicitly.`,
+      reason: `Target ${peer.blockId} belongs to foreign Rex host "${peer.hostId}", not the selected server host "${opts.serverHostId}"; pass --host for that block's host explicitly.`,
     };
   }
 
@@ -320,9 +320,10 @@ export async function askPeer(
     );
   }
 
+  const isEffectivelyRemote = Boolean(rex.server) && !isRexClientSameAsLocal(rex);
   const readOnly = opts.readOnly ?? !peer.lease;
   const readOnlyMode: AskOutcome["readOnlyMode"] = readOnly
-    ? isReadOnlyEnforcedByActiveLease(peer)
+    ? isReadOnlyEnforcedByActiveLease(peer, isEffectivelyRemote)
       ? "enforced_by_lease"
       : "advisory"
     : "off";
@@ -351,7 +352,6 @@ export async function askPeer(
     env,
   );
 
-  const isRemoteServer = Boolean(rex.server);
   let record: PeerRequestRecord = {
     requestId,
     callerBlockId: discovery.callerBlockId,
@@ -365,7 +365,7 @@ export async function askPeer(
     replyFilePath,
     readOnlyMode,
     server: rex.server,
-    isRemoteServer,
+    isRemoteServer: isEffectivelyRemote,
     status: "queued",
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -382,7 +382,10 @@ export async function askPeer(
     // 2. Wait for the 4-part Sendable Predicate to pass.
     const idleDeadline = Date.now() + waitIdleMs;
     while (true) {
-      const check = verifySendableNow(rex, registry, peer, { forceSend: opts.forceSend });
+      const check = verifySendableNow(rex, registry, peer, {
+        forceSend: opts.forceSend,
+        serverHostId: discovery.callerHostId,
+      });
       if (check.ok) break;
       if (check.permanent) {
         const safeReason = sanitizeDiagnostic(check.reason, opts.redact);
@@ -433,7 +436,7 @@ export async function askPeer(
       peer.transcript.confidence !== "none"
         ? adapter.readTranscript(peer.transcript, { maxTurns: 1 })
         : null;
-    const preSendScreen = isRemoteServer
+    const preSendScreen = isEffectivelyRemote
       ? stripTerminalControls(rex.captureBlock(peer.blockId, { trim: true, maxChars: 16_000 }))
       : undefined;
 
@@ -451,8 +454,8 @@ export async function askPeer(
       callerHarness: sanitizeSingleLine(callerPane?.harness || "peer", 32),
       callerBlockId: discovery.callerBlockId,
       targetHarness: peer.harness,
-      replyFilePath: isRemoteServer ? undefined : replyFilePath,
-      isRemoteServer,
+      replyFilePath: isEffectivelyRemote ? undefined : replyFilePath,
+      isRemoteServer: isEffectivelyRemote,
       depth: depth + 1,
       maxDepth: effectiveMaxDepth,
       chain: nextChain,
