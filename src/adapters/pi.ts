@@ -7,6 +7,8 @@ import {
   compareSemverDesc,
   isSshForeground,
   listOpenFilesForProcessTree,
+  matchesActiveBinaryOverride,
+  matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
@@ -140,14 +142,16 @@ export const piAdapter: HarnessAdapter = {
       return null;
     }
 
-    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-      tokens.some(
-        (t) =>
-          t === "pi" ||
-          t.endsWith("/pi") ||
-          t.includes("pi-coding-agent") ||
-          /\/pi-\d+\.\d+\.\d+\//.test(t),
-      ),
+    const hit = matchProcessInHierarchy(
+      snapshot.process,
+      (tokens, entry) =>
+        tokens.some(
+          (t) =>
+            t === "pi" ||
+            t.endsWith("/pi") ||
+            t.includes("pi-coding-agent") ||
+            /\/pi-\d+\.\d+\.\d+\//.test(t),
+        ) || matchesActiveBinaryOverride(entry, snapshot, "pi", "PI_CLI_PATH"),
     );
     if (!hit) return null;
 
@@ -306,6 +310,8 @@ export const piAdapter: HarnessAdapter = {
     let matchedRequestTurnSeen = false;
     let collectingForRequest = false;
     let latestFinalReply: string | undefined;
+    let requestFinalized = false;
+    let requestFailureReason: string | undefined;
 
     for (const entry of activeBranch) {
       if (entry.type !== "message" || !entry.message) continue;
@@ -320,17 +326,20 @@ export const piAdapter: HarnessAdapter = {
           text,
           timestamp: entry.timestamp,
         });
-        if (opts?.requestId && entry.lineIdx >= prevEntryCount && text.includes(opts.requestId)) {
+        if (opts?.requestId && entry.lineIdx >= prevEntryCount && matchesPeerRequestTurn(text, opts.requestId)) {
           matchedRequestTurnSeen = true;
           collectingForRequest = true;
           latestFinalReply = undefined;
+          requestFinalized = false;
+          requestFailureReason = undefined;
         } else if (collectingForRequest) {
           collectingForRequest = false;
         }
       } else if (role === "assistant") {
         const stopReason = entry.message.stopReason;
-        const isTerminal = stopReason !== "toolUse";
-        isIdle = isTerminal;
+        const isSuccessfulFinish =
+          stopReason === undefined || stopReason === "stop" || stopReason === "end_turn";
+        isIdle = stopReason !== "toolUse";
         const text = extractPiText(entry.message.content);
         if (text) {
           turns.push({
@@ -338,18 +347,43 @@ export const piAdapter: HarnessAdapter = {
             role: "assistant",
             text,
             timestamp: entry.timestamp,
-            isFinalAnswer: isTerminal,
+            isFinalAnswer: isSuccessfulFinish,
           });
-          if (collectingForRequest && isTerminal) {
-            latestFinalReply = text;
+          if (collectingForRequest) {
+            if (isSuccessfulFinish) {
+              latestFinalReply = text;
+              requestFinalized = true;
+              requestFailureReason = undefined;
+            } else if (stopReason === "toolUse") {
+              latestFinalReply = undefined;
+              requestFinalized = false;
+              requestFailureReason = undefined;
+            } else {
+              latestFinalReply = undefined;
+              requestFinalized = false;
+              requestFailureReason = `Pi ended turn without completing (stopReason="${stopReason}")`;
+            }
           }
+        } else if (collectingForRequest && !isSuccessfulFinish) {
+          latestFinalReply = undefined;
+          requestFinalized = false;
+          requestFailureReason =
+            stopReason === "toolUse"
+              ? undefined
+              : `Pi ended turn without completing (stopReason="${stopReason}")`;
         }
       } else if (role === "toolResult") {
         isIdle = false;
+        if (collectingForRequest) {
+          requestFinalized = false;
+          requestFailureReason = undefined;
+        }
       }
     }
 
     const maxTurns = opts?.maxTurns ?? 20;
+    const matchedReplyFinalized =
+      matchedRequestTurnSeen && requestFinalized && Boolean(latestFinalReply);
     return {
       cursor: {
         entryCount: lines.length,
@@ -360,8 +394,9 @@ export const piAdapter: HarnessAdapter = {
       isIdle,
       hasPendingSubagents: false,
       matchedRequestTurnSeen,
-      matchedReplyMarkdown:
-        matchedRequestTurnSeen && isIdle ? latestFinalReply : undefined,
+      matchedReplyFinalized,
+      matchedReplyMarkdown: matchedReplyFinalized ? latestFinalReply : undefined,
+      matchedReplyError: matchedRequestTurnSeen && !matchedReplyFinalized ? requestFailureReason : undefined,
     };
   },
 

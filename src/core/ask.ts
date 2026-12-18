@@ -1,26 +1,40 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { AdapterRegistry } from "../adapters/registry.js";
-import type { SubagentPolicy } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import type { HarnessAdapter, SubagentPolicy } from "../adapters/types.js";
+import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
   getReplyFilePath,
+  isRequestRecordDelivered,
   newRequestId,
+  readPaneRegistration,
   readRequestRecord,
   registerPaneSession,
   releaseWaitEdge,
   reserveWaitEdge,
-  saveRequestRecord,
+  saveRequestRecordAtomic,
   waitForTargetTurnOrder,
   type PeerRequestRecord,
 } from "../rex/state.js";
+import {
+  isWithinRepoScope,
+  resolveRepoScope,
+  safeRealpath,
+  type RepoScopeIdentity,
+} from "../security/policy.js";
 import { frameUntrustedPeerOutput, redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
-import { discoverAgents, resolveTargetPeer, type DiscoveredAgentPane } from "./discovery.js";
+import {
+  discoverAgents,
+  isWithinRemoteCwdScope,
+  resolveTargetPeer,
+  type DiscoveredAgentPane,
+} from "./discovery.js";
 
 export interface AskOptions {
   target: string;
   prompt: string;
+  cwdFilter?: string;
   readOnly?: boolean;
   subagents?: SubagentPolicy;
   allowCrossRepo?: boolean;
@@ -50,8 +64,41 @@ export interface AskOutcome {
   resumeCommand?: string;
 }
 
+function sanitizeDiagnostic(raw: string | undefined, redact?: boolean): string | undefined {
+  if (raw === undefined) return undefined;
+  const clean = stripTerminalControls(raw);
+  return redact !== false ? redactSecrets(clean) : clean;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findStandaloneLineMatch(
+  text: string,
+  literal: string,
+  fromIndex = 0,
+): { index: number; endIndex: number } | null {
+  const slice = fromIndex > 0 ? text.slice(fromIndex) : text;
+  const re = new RegExp(`^\\s*${escapeRegExp(literal)}\\s*$`, "gm");
+  let lastMatch: { index: number; endIndex: number } | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(slice)) !== null) {
+    lastMatch = { index: fromIndex + m.index, endIndex: fromIndex + m.index + m[0].length };
+  }
+  return lastMatch;
+}
+
+function findStandaloneSentinelIndex(text: string, sentinel: string): number {
+  return findStandaloneLineMatch(text, sentinel)?.index ?? -1;
+}
+
 export function buildReplySentinel(requestId: string): string {
   return `<!-- REX_AGENTS_EOF:${requestId} -->`;
+}
+
+export function buildQuestionEndMarker(requestId: string): string {
+  return `--- END PEER QUESTION | request_id=${requestId} ---`;
 }
 
 export function buildPeerRequestEnvelope(opts: {
@@ -59,7 +106,8 @@ export function buildPeerRequestEnvelope(opts: {
   callerHarness: string;
   callerBlockId: string | null;
   targetHarness: string;
-  replyFilePath: string;
+  replyFilePath?: string;
+  isRemoteServer?: boolean;
   depth: number;
   maxDepth: number;
   chain: readonly string[];
@@ -91,9 +139,15 @@ export function buildPeerRequestEnvelope(opts: {
     );
   }
 
-  directives.push(
-    `REPLY DELIVERY: You may either write your complete markdown answer to \`${opts.replyFilePath}\` ending with \`${sentinel}\` on its own final line (preferred when file writes are permitted), OR output your complete markdown answer directly in your final chat response.`,
-  );
+  if (opts.isRemoteServer || !opts.replyFilePath) {
+    directives.push(
+      `REPLY DELIVERY: Output your complete markdown answer directly in your final chat response, ending with \`${sentinel}\` on its own final line.`,
+    );
+  } else {
+    directives.push(
+      `REPLY DELIVERY: You may either write your complete markdown answer to \`${opts.replyFilePath}\` ending with \`${sentinel}\` on its own final line (preferred when file writes are permitted), OR output your complete markdown answer directly in your final chat response.`,
+    );
+  }
 
   // Always start with a fixed bracket literal so prompts starting with `/`, `!`, `#`, or `@`
   // are never interpreted as TUI slash/shell commands.
@@ -103,7 +157,7 @@ export function buildPeerRequestEnvelope(opts: {
     "",
     "--- PEER QUESTION ---",
     opts.prompt.trim(),
-    "--- END PEER QUESTION ---",
+    buildQuestionEndMarker(opts.requestId),
   ].join("\n");
 }
 
@@ -117,9 +171,10 @@ function parseDepthAndChain(env: NodeJS.ProcessEnv): { depth: number; maxDepth: 
   return { depth, maxDepth, chain };
 }
 
-function isReadOnlyEnforcedByActiveLease(peer: DiscoveredAgentPane): boolean {
+function isReadOnlyEnforcedByActiveLease(peer: DiscoveredAgentPane, isEffectivelyRemote: boolean): boolean {
   const lease = peer.lease;
   if (!lease || lease.readOnlyEnforced !== true) return false;
+  if (isEffectivelyRemote) return false;
   if (lease.harness !== peer.harness) return false;
   if (!lease.spawnedPid || lease.spawnedPid !== peer.harnessPid) return false;
   if (peer.privilege === "bypass") return false;
@@ -136,13 +191,31 @@ function verifySendableNow(
   rex: RexClient,
   registry: AdapterRegistry,
   peer: DiscoveredAgentPane,
-  opts: { forceSend?: boolean },
-): { ok: true } | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
-  if (peer.isForeignHost || peer.isRemoteSsh) {
+  opts: {
+    forceSend?: boolean;
+    serverHostId: string;
+    isForeignHost?: boolean;
+    cwdFilter?: string;
+    allowCrossRepo?: boolean;
+    allowSiblingWorktrees?: boolean;
+    callerRepo?: RepoScopeIdentity;
+    env?: NodeJS.ProcessEnv;
+  },
+):
+  | { ok: true; statusTree: ReturnType<typeof evaluateProgramStatusTree> }
+  | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
+  if (peer.isRemoteSsh) {
     return {
       ok: false,
       permanent: true,
-      reason: `Target ${peer.blockId} runs on a foreign/SSH host; cross-host PTY delivery is disabled.`,
+      reason: `Target ${peer.blockId} runs inside an interactive SSH shell; cross-host PTY delivery requires --host <rex-host>.`,
+    };
+  }
+  if (peer.hostId !== opts.serverHostId) {
+    return {
+      ok: false,
+      permanent: true,
+      reason: `Target ${peer.blockId} belongs to foreign Rex host "${peer.hostId}", not the selected server host "${opts.serverHostId}"; pass --host for that block's host explicitly.`,
     };
   }
 
@@ -154,12 +227,18 @@ function verifySendableNow(
   const proc = rex.getBlockProcess(peer.blockId);
   const statusRecords = rex.getBlockProgramStatus(peer.blockId);
   const resumeRecords = rex.getBlockResumeRecords(peer.blockId);
+  const isForeignHost = Boolean(opts.isForeignHost || peer.hostId !== opts.serverHostId);
+  const registration = isForeignHost ? null : readPaneRegistration(peer.blockId, peer.harnessPid, opts.env);
   const detected = adapter.detectProcess({
     blockId: peer.blockId,
+    hostId: peer.hostId,
     title: peer.title,
     process: proc,
     statusRecords,
     resumeRecords,
+    registration,
+    env: opts.env,
+    isRemoteHost: isForeignHost,
   });
 
   if (!detected || detected.harnessPid !== peer.harnessPid) {
@@ -168,6 +247,66 @@ function verifySendableNow(
       permanent: true,
       reason: `Target ${peer.blockId} is no longer running ${peer.harness} PID ${peer.harnessPid} (pane exited to shell or changed process).`,
     };
+  }
+
+  // Re-verify the original directory/repository scope against the live harness PID's current cwd
+  // (never falling back to a stale saved resume record) so a worker that changed checkouts or
+  // lacks a verifiable live cwd while queued cannot receive a scoped prompt.
+  const harnessEntry =
+    proc.foreground?.pid === detected.harnessPid
+      ? proc.foreground
+      : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
+  const currentCwd = (harnessEntry?.cwd || "").trim();
+  if (isForeignHost) {
+    if (!opts.allowCrossRepo) {
+      if (!opts.cwdFilter || !isWithinRemoteCwdScope(currentCwd, opts.cwdFilter)) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} changed working directory to "${currentCwd || "(unknown)"}", outside requested remote scope "${opts.cwdFilter ?? "(none)"}".`,
+        };
+      }
+    } else if (opts.cwdFilter && !isWithinRemoteCwdScope(currentCwd, opts.cwdFilter)) {
+      return {
+        ok: false,
+        permanent: true,
+        reason: `Target ${peer.blockId} changed working directory to "${currentCwd || "(unknown)"}", outside requested remote scope "${opts.cwdFilter}".`,
+      };
+    }
+  } else {
+    const isScopedLocalAsk = !opts.allowCrossRepo || Boolean(opts.cwdFilter);
+    if (!currentCwd) {
+      if (isScopedLocalAsk) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} has no verifiable current working directory; refusing delivery for scoped ask.`,
+        };
+      }
+    } else {
+      const targetRepo = resolveRepoScope(currentCwd);
+      if (
+        !opts.allowCrossRepo &&
+        opts.callerRepo &&
+        !isWithinRepoScope(opts.callerRepo, targetRepo, {
+          allowCrossRepo: false,
+          allowSiblingWorktrees: opts.allowSiblingWorktrees ?? false,
+        })
+      ) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside caller repository scope.`,
+        };
+      }
+      if (opts.cwdFilter && !isWithinRemoteCwdScope(targetRepo.canonicalCwd, safeRealpath(opts.cwdFilter))) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside requested scope "${opts.cwdFilter}".`,
+        };
+      }
+    }
   }
 
   if (!detected.isForegroundItself) {
@@ -227,7 +366,7 @@ function verifySendableNow(
     }
   }
 
-  return { ok: true };
+  return { ok: true, statusTree: st };
 }
 
 function checkReplyDropFile(
@@ -239,8 +378,13 @@ function checkReplyDropFile(
   try {
     const raw = readFileSync(replyFilePath, "utf8");
     const sentinel = buildReplySentinel(requestId);
-    if (raw.includes(sentinel)) {
-      return raw.split(sentinel)[0]!.trim();
+    const lines = raw.split(/\r?\n/);
+    let lastNonBlank = lines.length - 1;
+    while (lastNonBlank >= 0 && lines[lastNonBlank]!.trim() === "") {
+      lastNonBlank--;
+    }
+    if (lastNonBlank >= 0 && lines[lastNonBlank]!.trim() === sentinel) {
+      return lines.slice(0, lastNonBlank).join("\n").trim();
     }
     if (isTargetResting && raw.trim().length > 0) {
       return raw.trim();
@@ -269,6 +413,7 @@ export async function askPeer(
 
   const discovery = discoverAgents(rex, registry, {
     sessionId: opts.sessionId ?? "all",
+    cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,
     allowSiblingWorktrees: opts.allowCrossRepo ?? false,
     includeSelf: true,
@@ -283,9 +428,10 @@ export async function askPeer(
     );
   }
 
+  const isEffectivelyRemote = Boolean(rex.server) && !isRexClientSameAsLocal(rex);
   const readOnly = opts.readOnly ?? !peer.lease;
   const readOnlyMode: AskOutcome["readOnlyMode"] = readOnly
-    ? isReadOnlyEnforcedByActiveLease(peer)
+    ? isReadOnlyEnforcedByActiveLease(peer, isEffectivelyRemote)
       ? "enforced_by_lease"
       : "advisory"
     : "off";
@@ -325,11 +471,14 @@ export async function askPeer(
     transcriptConfidence: peer.transcript.confidence,
     preSendCursor: null,
     replyFilePath,
+    readOnlyMode,
+    server: rex.server,
+    isRemoteServer: isEffectivelyRemote,
     status: "queued",
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
-  saveRequestRecord(record, env);
+  record = await saveRequestRecordAtomic(record, env);
 
   const waitIdleMs = opts.waitIdleMs ?? 120_000;
   let holdEdgeAfterReturn = false;
@@ -340,17 +489,39 @@ export async function askPeer(
 
     // 2. Wait for the 4-part Sendable Predicate to pass.
     const idleDeadline = Date.now() + waitIdleMs;
+    let preSendStatus: PeerRequestRecord["preSendStatus"] = null;
     while (true) {
-      const check = verifySendableNow(rex, registry, peer, { forceSend: opts.forceSend });
-      if (check.ok) break;
+      const check = verifySendableNow(rex, registry, peer, {
+        forceSend: opts.forceSend,
+        serverHostId: discovery.callerHostId,
+        isForeignHost: isEffectivelyRemote,
+        cwdFilter: opts.cwdFilter,
+        allowCrossRepo: opts.allowCrossRepo,
+        allowSiblingWorktrees: opts.allowCrossRepo ?? false,
+        callerRepo: discovery.callerRepo,
+        env,
+      });
+      if (check.ok) {
+        preSendStatus = {
+          rootState: check.statusTree.rootState,
+          rootMessage: check.statusTree.rootMessage,
+          updatedAt: check.statusTree.rootUpdatedAt,
+        };
+        break;
+      }
       if (check.permanent) {
+        const suffix = check.blockedKind
+          ? " The question was not delivered; submit a fresh ask once the prompt is cleared."
+          : "";
+        const safeReason = sanitizeDiagnostic(`${check.reason}${suffix}`, opts.redact);
         record = {
           ...record,
           status: check.blockedKind ? "blocked" : "failed",
+          deliveredAt: null,
           blockedKind: check.blockedKind ?? null,
-          error: check.reason,
+          error: safeReason,
         };
-        saveRequestRecord(record, env);
+        record = await saveRequestRecordAtomic(record, env);
         return {
           requestId,
           status: record.status,
@@ -359,16 +530,20 @@ export async function askPeer(
           targetCwd: peer.cwd,
           readOnlyMode,
           blockedKind: record.blockedKind,
-          error: check.reason,
+          error: safeReason,
         };
       }
       if (Date.now() >= idleDeadline) {
+        const safeTimeout = sanitizeDiagnostic(
+          `Timed out after ${Math.round(waitIdleMs / 1000)}s waiting for ${peer.blockId} to become idle (${check.reason}). The question was not delivered; submit a fresh ask once the pane is idle.`,
+          opts.redact,
+        );
         record = {
           ...record,
           status: "timed_out",
-          error: `Timed out after ${Math.round(waitIdleMs / 1000)}s waiting for ${peer.blockId} to become idle (${check.reason})`,
+          error: safeTimeout,
         };
-        saveRequestRecord(record, env);
+        record = await saveRequestRecordAtomic(record, env);
         return {
           requestId,
           status: "timed_out",
@@ -376,7 +551,7 @@ export async function askPeer(
           targetHarness: peer.harness,
           targetCwd: peer.cwd,
           readOnlyMode,
-          error: record.error,
+          error: safeTimeout,
         };
       }
       await new Promise((r) => setTimeout(r, 400));
@@ -402,7 +577,8 @@ export async function askPeer(
       callerHarness: sanitizeSingleLine(callerPane?.harness || "peer", 32),
       callerBlockId: discovery.callerBlockId,
       targetHarness: peer.harness,
-      replyFilePath,
+      replyFilePath: isEffectivelyRemote ? undefined : replyFilePath,
+      isRemoteServer: isEffectivelyRemote,
       depth: depth + 1,
       maxDepth: effectiveMaxDepth,
       chain: nextChain,
@@ -418,9 +594,11 @@ export async function askPeer(
     record = {
       ...record,
       status: "delivered",
+      deliveredAt: new Date().toISOString(),
       preSendCursor: preRead?.cursor ?? null,
+      preSendStatus,
     };
-    saveRequestRecord(record, env);
+    record = await saveRequestRecordAtomic(record, env);
 
     if (opts.noWait) {
       return {
@@ -459,15 +637,59 @@ export async function waitForPeerRequest(
   if (!record) {
     throw new Error(`Unknown request_id "${requestId}"`);
   }
-  if (record.status === "completed" && record.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(record, "advisory", opts?.redact);
+  const savedReadOnlyMode = record.readOnlyMode ?? "advisory";
+  if (
+    (record.status === "completed" && record.replyMarkdown !== undefined) ||
+    record.status === "failed" ||
+    record.status === "timed_out" ||
+    (record.status === "blocked" && !isRequestRecordDelivered(record))
+  ) {
+    return formatStoredOutcome(record, savedReadOnlyMode, opts?.redact);
   }
-  return pollRequestUntilSettled(rex, registry, record, {
+  const targetServer = record.server ?? undefined;
+  const currentServer = rex.server ?? undefined;
+  let effectiveRex = rex;
+  if (currentServer !== targetServer) {
+    if (rex.forServer) {
+      effectiveRex = rex.forServer(targetServer);
+    } else {
+      throw new Error(
+        `Request "${requestId}" targets ${targetServer ? `remote host "${targetServer}"` : "the local Rex server"}, ` +
+          `but the provided Rex client is bound to ${currentServer ? `remote host "${currentServer}"` : "the local Rex server"} and cannot switch servers.`,
+      );
+    }
+  }
+  return pollRequestUntilSettled(effectiveRex, registry, record, {
     waitMs: opts?.waitMs ?? 180_000,
-    readOnlyMode: "advisory",
+    readOnlyMode: savedReadOnlyMode,
     redact: opts?.redact,
     env,
   });
+}
+
+function formatStoredOutcome(
+  record: PeerRequestRecord,
+  readOnlyMode: AskOutcome["readOnlyMode"],
+  redact?: boolean,
+): AskOutcome {
+  if (record.status === "completed" && record.replyMarkdown !== undefined) {
+    return formatCompletedOutcome(record, readOnlyMode, redact);
+  }
+  return {
+    requestId: record.requestId,
+    status: record.status,
+    targetBlockId: record.targetBlockId,
+    targetHarness: record.targetHarness,
+    targetCwd: record.targetCwd,
+    readOnlyMode,
+    fidelity: record.fidelity,
+    blockedKind: record.blockedKind,
+    error: sanitizeDiagnostic(record.error, redact),
+    resumeCommand:
+      record.status === "delivered" || record.status === "running"
+        ? `rex-agents wait ${record.requestId} --for 180`
+        : undefined,
+  };
 }
 
 export function getPeerRequestResult(
@@ -478,23 +700,8 @@ export function getPeerRequestResult(
   if (!record) {
     throw new Error(`Unknown request_id "${requestId}"`);
   }
-  if (record.status === "completed" && record.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(record, "advisory", opts?.redact);
-  }
-  return {
-    requestId: record.requestId,
-    status: record.status,
-    targetBlockId: record.targetBlockId,
-    targetHarness: record.targetHarness,
-    targetCwd: record.targetCwd,
-    readOnlyMode: "advisory",
-    blockedKind: record.blockedKind,
-    error: record.error,
-    resumeCommand:
-      record.status === "delivered" || record.status === "running" || record.status === "timed_out"
-        ? `rex-agents wait ${record.requestId} --for 180`
-        : undefined,
-  };
+  const savedReadOnlyMode = record.readOnlyMode ?? "advisory";
+  return formatStoredOutcome(record, savedReadOnlyMode, opts?.redact);
 }
 
 function formatCompletedOutcome(
@@ -525,6 +732,94 @@ function formatCompletedOutcome(
       redact: doRedact,
     }),
   };
+}
+
+type RemoteScreenExtractResult =
+  | { kind: "completed"; replyMarkdown: string }
+  | { kind: "truncated" }
+  | { kind: "transient_error" }
+  | { kind: "none" };
+
+function tryExtractRemoteScreenReply(
+  rex: RexClient,
+  record: PeerRequestRecord,
+): RemoteScreenExtractResult {
+  let rawScreen: string;
+  try {
+    rawScreen = stripTerminalControls(
+      rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 }),
+    );
+  } catch {
+    return { kind: "transient_error" };
+  }
+  const sentinel = buildReplySentinel(record.requestId);
+  const endMarker = buildQuestionEndMarker(record.requestId);
+  const endMarkerMatch = findStandaloneLineMatch(rawScreen, endMarker, 0);
+  if (endMarkerMatch !== null) {
+    const replyRegion = rawScreen.slice(endMarkerMatch.endIndex);
+    const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
+    if (sentinelIdx === -1) {
+      return { kind: "none" };
+    }
+    return { kind: "completed", replyMarkdown: replyRegion.slice(0, sentinelIdx).trim() };
+  }
+  const sentinelIdx = findStandaloneSentinelIndex(rawScreen, sentinel);
+  if (sentinelIdx === -1) {
+    return { kind: "none" };
+  }
+  return { kind: "truncated" };
+}
+
+type LocalRecoveryOutcome =
+  | { kind: "completed"; fidelity: "file_drop" | "structured_transcript"; replyMarkdown: string }
+  | { kind: "failed"; error: string };
+
+function tryRecoverLocalTranscriptOutcome(
+  adapter: HarnessAdapter,
+  record: PeerRequestRecord,
+  redact?: boolean,
+): LocalRecoveryOutcome | null {
+  // Require the request's EOF sentinel for drop-file recovery so an interrupted partial write
+  // is never accepted as complete; then check the request-matched structured transcript for
+  // either a finalized reply or a matched terminal failure (e.g. Pi `aborted`/`error`).
+  const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, false);
+  if (droppedReply !== null) {
+    return { kind: "completed", fidelity: "file_drop", replyMarkdown: droppedReply };
+  }
+  if (record.transcriptPath && existsSync(record.transcriptPath)) {
+    const txRef = {
+      adapterId: adapter.id,
+      status: "ready" as const,
+      confidence: record.transcriptConfidence,
+      evidence: "resolved",
+      path: record.transcriptPath,
+      secondaryPath:
+        adapter.id === "agy"
+          ? record.transcriptPath.replace(/transcript\.jsonl$/, "transcript_full.jsonl")
+          : undefined,
+    };
+    const txState = adapter.readTranscript(txRef, {
+      sinceCursor: record.preSendCursor,
+      requestId: record.requestId,
+    });
+    const requestIsFinal =
+      txState.matchedReplyFinalized === true ||
+      (txState.matchedReplyFinalized === undefined && txState.isIdle && !txState.hasPendingSubagents);
+    if (txState.matchedRequestTurnSeen && txState.matchedReplyMarkdown && requestIsFinal) {
+      return { kind: "completed", fidelity: "structured_transcript", replyMarkdown: txState.matchedReplyMarkdown };
+    }
+    if (txState.matchedRequestTurnSeen && !requestIsFinal && txState.matchedReplyError) {
+      return {
+        kind: "failed",
+        error:
+          sanitizeDiagnostic(
+            `Target ${record.targetBlockId} (${record.targetHarness}) failed in transcript: ${txState.matchedReplyError}`,
+            redact,
+          ) ?? txState.matchedReplyError,
+      };
+    }
+  }
+  return null;
 }
 
 async function pollRequestUntilSettled(
@@ -558,57 +853,283 @@ async function pollRequestUntilSettled(
       proc = rex.getBlockProcess(record.targetBlockId);
       statusRecords = rex.getBlockProgramStatus(record.targetBlockId);
     } catch (err: unknown) {
+      const latestSaved = readRequestRecord(record.requestId, opts.env);
+      if (latestSaved?.status === "completed" && latestSaved.replyMarkdown !== undefined) {
+        return formatCompletedOutcome(latestSaved, opts.readOnlyMode, opts.redact);
+      }
+      // Keep delivered requests resumable across transient Rex socket/network read failures;
+      // only mark terminal `failed` when Rex confirms the block itself no longer exists.
+      if (!isConfirmedBlockMissingError(err)) {
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+      // If a local pane closed after writing its completed reply (drop file with EOF sentinel or
+      // finalized structured transcript) or a matched transcript failure before the first wait,
+      // recover that request-specific outcome instead of overwriting it with pane closure.
+      if (!record.isRemoteServer) {
+        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
+        if (recovered?.kind === "completed") {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: recovered.fidelity,
+            replyMarkdown: recovered.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (recovered?.kind === "failed") {
+          record = await saveRequestRecordAtomic(
+            { ...record, status: "failed", error: recovered.error },
+            opts.env,
+          );
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      }
+      const safeErr = sanitizeDiagnostic(
+        `Target pane ${record.targetBlockId} closed or became unreachable: ${err instanceof Error ? err.message : String(err)}`,
+        opts.redact,
+      );
       record = {
         ...record,
         status: "failed",
-        error: `Target pane ${record.targetBlockId} closed or became unreachable: ${(err as Error).message}`,
+        error: safeErr,
       };
-      saveRequestRecord(record, opts.env);
-      return {
-        requestId: record.requestId,
-        status: "failed",
-        targetBlockId: record.targetBlockId,
-        targetHarness: record.targetHarness,
-        targetCwd: record.targetCwd,
-        readOnlyMode: opts.readOnlyMode,
-        error: record.error,
-      };
+      const winning = await saveRequestRecordAtomic(record, opts.env);
+      return formatStoredOutcome(winning, opts.readOnlyMode, opts.redact);
     }
 
     const st = evaluateProgramStatusTree(statusRecords, proc.foreground?.pid);
-    if (st.rootState === "working") {
+
+    // If the worker process has exited and Rex kept the pane open (`last_exit` populated with no
+    // foreground, child, or active OSC child processes), do one final check for a completed reply
+    // before recording the exit as a failure (leaving the request resumable on transient capture errors).
+    if (
+      proc.last_exit !== null &&
+      proc.last_exit !== undefined &&
+      !proc.foreground &&
+      !proc.child &&
+      st.activeChildTasks.length === 0
+    ) {
+      if (record.isRemoteServer) {
+        const extracted = tryExtractRemoteScreenReply(rex, record);
+        if (extracted.kind === "transient_error") {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        if (extracted.kind === "completed") {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: "screen_advisory",
+            replyMarkdown: extracted.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (extracted.kind === "truncated") {
+          const safeTruncErr = sanitizeDiagnostic(
+            `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+            opts.redact,
+          );
+          record = {
+            ...record,
+            status: "failed",
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      } else {
+        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
+        if (recovered?.kind === "completed") {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: recovered.fidelity,
+            replyMarkdown: recovered.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (recovered?.kind === "failed") {
+          record = await saveRequestRecordAtomic(
+            { ...record, status: "failed", error: recovered.error },
+            opts.env,
+          );
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      }
+
+      const safeExitErr = sanitizeDiagnostic(
+        `Target ${record.targetBlockId} (${record.targetHarness}) exited with status ${proc.last_exit} before completing the reply.`,
+        opts.redact,
+      );
+      record = {
+        ...record,
+        status: "failed",
+        error: safeExitErr,
+      };
+      record = await saveRequestRecordAtomic(record, opts.env);
+      return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+    }
+
+    if (st.isBlocked) {
+      // Check for a completed reply (or matched transcript failure) for THIS request BEFORE
+      // attributing a pane-wide approval prompt, so a later turn's blocked state never hides an
+      // already-settled request. Also evaluate `st.isBlocked` BEFORE `st.rootState === "working"`
+      // so a working root with a blocked child task never clears a pending approval prompt.
+      if (record.isRemoteServer) {
+        const extracted = tryExtractRemoteScreenReply(rex, record);
+        if (extracted.kind === "transient_error") {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        if (extracted.kind === "completed") {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: "screen_advisory",
+            replyMarkdown: extracted.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (extracted.kind === "truncated") {
+          const safeTruncErr = sanitizeDiagnostic(
+            `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+            opts.redact,
+          );
+          record = {
+            ...record,
+            status: "failed",
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      } else {
+        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
+        if (recovered?.kind === "completed") {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: recovered.fidelity,
+            replyMarkdown: recovered.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (recovered?.kind === "failed") {
+          record = await saveRequestRecordAtomic(
+            { ...record, status: "failed", error: recovered.error },
+            opts.env,
+          );
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      }
+      const safeBlocked = sanitizeDiagnostic(
+        `Target ${record.targetBlockId} blocked mid-turn on user input (kind=${st.blockedKind ?? "unknown"}: ${st.blockedMessage})`,
+        opts.redact,
+      );
+      record = await saveRequestRecordAtomic(
+        {
+          ...record,
+          status: "blocked",
+          blockedKind: st.blockedKind,
+          error: safeBlocked,
+        },
+        opts.env,
+      );
+      return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+    } else if (st.rootState === "working") {
       sawWorkingTransition = true;
       restingStreak = 0;
       if (record.status !== "running") {
-        record = { ...record, status: "running" };
-        saveRequestRecord(record, opts.env);
+        record = await saveRequestRecordAtomic(
+          { ...record, status: "running", blockedKind: null, error: undefined },
+          opts.env,
+          { allowUnblock: true },
+        );
+        if (record.status === "completed" && record.replyMarkdown !== undefined) {
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
       }
-    } else if (st.isBlocked) {
-      record = {
-        ...record,
-        status: "blocked",
-        blockedKind: st.blockedKind,
-        error: `Target ${record.targetBlockId} blocked mid-turn on user input (kind=${st.blockedKind ?? "unknown"}: ${st.blockedMessage})`,
-      };
-      saveRequestRecord(record, opts.env);
-      return {
-        requestId: record.requestId,
-        status: "blocked",
-        targetBlockId: record.targetBlockId,
-        targetHarness: record.targetHarness,
-        targetCwd: record.targetCwd,
-        readOnlyMode: opts.readOnlyMode,
-        blockedKind: st.blockedKind,
-        error: record.error,
-      };
     } else if (st.isResting || st.rootState === "error") {
       restingStreak++;
     }
 
+    const isNonOsc = adapter.capabilities.osc7501Support === "none";
     const isQuiescent =
-      (st.isResting || st.rootState === "error" || adapter.capabilities.osc7501Support === "none") &&
+      (st.isResting || st.rootState === "error" || isNonOsc) &&
       st.activeChildTasks.length === 0 &&
       restingStreak >= 2;
+
+    // 0. Remote Rex server completion: local reply drop files & JSONL logs aren't on the remote machine,
+    // so require verifiable turn evidence (both request-specific end marker and standalone reply sentinel).
+    // Check on every poll (even while a later turn is working) so a later turn never hides or scrolls away
+    // an already-completed reply for this request. Never complete an unchanged idle pane on a timer.
+    if (record.isRemoteServer) {
+      const isFreshOscError =
+        sawWorkingTransition ||
+        (record.preSendStatus != null &&
+          (record.preSendStatus.rootState !== "error" ||
+            st.rootMessage !== record.preSendStatus.rootMessage ||
+            (Boolean(st.rootUpdatedAt) && st.rootUpdatedAt !== record.preSendStatus.updatedAt)));
+      const extracted = tryExtractRemoteScreenReply(rex, record);
+      if (extracted.kind === "transient_error") {
+        // Transient post-delivery capture failure: retry until deadline so the caller keeps
+        // its resumable request_id handle instead of losing it and re-submitting work.
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
+
+      // Remote completion strictly requires BOTH the current request's post-prompt start boundary
+      // AND its standalone reply sentinel. Checking request-specific markers BEFORE attributing a
+      // pane-wide OSC error ensures a later turn's error never hides an earlier turn's complete reply.
+      if (extracted.kind === "truncated") {
+        const safeTruncErr = sanitizeDiagnostic(
+          `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+          opts.redact,
+        );
+        record = {
+          ...record,
+          status: "failed",
+          fidelity: "screen_advisory",
+          error: safeTruncErr,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+      }
+      if (extracted.kind === "completed") {
+        record = {
+          ...record,
+          status: "completed",
+          fidelity: "screen_advisory",
+          replyMarkdown: extracted.replyMarkdown,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+      }
+
+      if (st.rootState === "error" && isFreshOscError && isQuiescent && st.activeChildTasks.length === 0) {
+        const safeOscErr = sanitizeDiagnostic(
+          `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+          opts.redact,
+        );
+        record = {
+          ...record,
+          status: "failed",
+          error: safeOscErr,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
+      }
+      await new Promise((r) => setTimeout(r, 450));
+      continue;
+    }
 
     // 1. Primary completion check: explicit reply drop file!
     const fileReply = checkReplyDropFile(
@@ -627,7 +1148,7 @@ async function pollRequestUntilSettled(
         fidelity: "file_drop",
         replyMarkdown: fileReply,
       };
-      saveRequestRecord(record, opts.env);
+      record = await saveRequestRecordAtomic(record, opts.env);
       return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
     }
 
@@ -635,35 +1156,62 @@ async function pollRequestUntilSettled(
     // Re-resolve transcript if it started in `pending_first_turn` (e.g. fresh pane before Turn 1!).
     let txPath = record.transcriptPath;
     let txConfidence = record.transcriptConfidence;
-    if (!txPath || !existsSync(txPath)) {
-      const resumeRecords = rex.getBlockResumeRecords(record.targetBlockId);
-      const detected = adapter.detectProcess({
-        blockId: record.targetBlockId,
-        title: "",
-        process: proc,
-        statusRecords,
-        resumeRecords,
-      });
-      if (detected) {
-        const refreshed = adapter.resolveTranscript(
-          {
-            blockId: record.targetBlockId,
-            title: "",
-            process: proc,
-            statusRecords,
-            resumeRecords,
-          },
-          detected,
-          {
-            env: opts.env,
-            captureScreen: () => rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 }),
-          },
-        );
-        if (refreshed.path && existsSync(refreshed.path)) {
-          txPath = refreshed.path;
-          txConfidence = refreshed.confidence;
-          record = { ...record, transcriptPath: txPath, transcriptConfidence: txConfidence };
-          saveRequestRecord(record, opts.env);
+    if (adapter.capabilities.structuredTranscript !== "none" && (!txPath || !existsSync(txPath))) {
+      let resumeRecords: ReturnType<RexClient["getBlockResumeRecords"]> | null = null;
+      try {
+        resumeRecords = rex.getBlockResumeRecords(record.targetBlockId);
+      } catch (err) {
+        if (isConfirmedBlockMissingError(err)) {
+          // Confirmed pane closure will be handled cleanly at the top of the next poll tick
+          // (including final local drop-file/transcript recovery).
+          continue;
+        }
+        // Transient Rex read error (e.g. connection reset): never throw post-delivery and lose
+        // the caller's requestId; skip transcript refresh for this tick and retry cleanly.
+        resumeRecords = null;
+      }
+      if (resumeRecords !== null) {
+        const registration = record.isRemoteServer
+          ? null
+          : readPaneRegistration(record.targetBlockId, undefined, opts.env);
+        const detected = adapter.detectProcess({
+          blockId: record.targetBlockId,
+          title: "",
+          process: proc,
+          statusRecords,
+          resumeRecords,
+          registration,
+          env: opts.env,
+          isRemoteHost: record.isRemoteServer,
+        });
+        if (detected) {
+          const refreshed = adapter.resolveTranscript(
+            {
+              blockId: record.targetBlockId,
+              title: "",
+              process: proc,
+              statusRecords,
+              resumeRecords,
+              registration,
+            },
+            detected,
+            {
+              env: opts.env,
+              captureScreen: () => {
+                try {
+                  return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });
+                } catch {
+                  return "";
+                }
+              },
+            },
+          );
+          if (refreshed.path && existsSync(refreshed.path)) {
+            txPath = refreshed.path;
+            txConfidence = refreshed.confidence;
+            record = { ...record, transcriptPath: txPath, transcriptConfidence: txConfidence };
+            record = await saveRequestRecordAtomic(record, opts.env);
+          }
         }
       }
     }
@@ -702,58 +1250,57 @@ async function pollRequestUntilSettled(
         }
       }
 
-      if (
-        sawRequestInTranscript &&
-        txState.matchedReplyMarkdown &&
-        txState.isIdle &&
-        !txState.hasPendingSubagents &&
-        (isQuiescent || adapter.capabilities.osc7501Support === "none")
-      ) {
+      const requestIsFinal =
+        txState.matchedReplyFinalized === true ||
+        (txState.matchedReplyFinalized === undefined &&
+          txState.isIdle &&
+          !txState.hasPendingSubagents &&
+          (isQuiescent || adapter.capabilities.osc7501Support === "none"));
+      if (sawRequestInTranscript && txState.matchedReplyMarkdown && requestIsFinal) {
         record = {
           ...record,
           status: "completed",
           fidelity: "structured_transcript",
           replyMarkdown: txState.matchedReplyMarkdown,
         };
-        saveRequestRecord(record, opts.env);
+        record = await saveRequestRecordAtomic(record, opts.env);
         return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+      }
+
+      if (sawRequestInTranscript && !requestIsFinal && txState.matchedReplyError) {
+        const safeTxErr = sanitizeDiagnostic(
+          `Target ${record.targetBlockId} (${record.targetHarness}) failed in transcript: ${txState.matchedReplyError}`,
+          opts.redact,
+        );
+        record = {
+          ...record,
+          status: "failed",
+          error: safeTxErr,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
       }
     }
 
     if (st.rootState === "error" && sawWorkingTransition && isQuiescent) {
+      const safeOscErr = sanitizeDiagnostic(
+        `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+        opts.redact,
+      );
       record = {
         ...record,
         status: "failed",
-        error: `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+        error: safeOscErr,
       };
-      saveRequestRecord(record, opts.env);
-      return {
-        requestId: record.requestId,
-        status: "failed",
-        targetBlockId: record.targetBlockId,
-        targetHarness: record.targetHarness,
-        targetCwd: record.targetCwd,
-        readOnlyMode: opts.readOnlyMode,
-        error: record.error,
-      };
+      record = await saveRequestRecordAtomic(record, opts.env);
+      return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
     }
 
     await new Promise((r) => setTimeout(r, 450));
   }
 
-  // Bounded wait window expired while peer is still working — return resumable handle!
-  record = {
-    ...record,
-    status: "running",
-  };
-  saveRequestRecord(record, opts.env);
-  return {
-    requestId: record.requestId,
-    status: "running",
-    targetBlockId: record.targetBlockId,
-    targetHarness: record.targetHarness,
-    targetCwd: record.targetCwd,
-    readOnlyMode: opts.readOnlyMode,
-    resumeCommand: `rex-agents wait ${record.requestId} --for 180`,
-  };
+  // Bounded wait window expired while peer is still working — atomically preserve any
+  // terminal result (`completed`, `blocked`, or `failed`) recorded concurrently by another waiter!
+  const winning = await saveRequestRecordAtomic({ ...record, status: "running" }, opts.env);
+  return formatStoredOutcome(winning, opts.readOnlyMode, opts.redact);
 }

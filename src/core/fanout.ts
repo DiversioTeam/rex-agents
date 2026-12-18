@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { safeRealpath } from "../security/policy.js";
 import { askPeer } from "./ask.js";
 import {
@@ -53,6 +53,7 @@ export interface FanoutResult {
   windowId?: string;
   keptPanes: string[];
   closedPanes: string[];
+  cleanupWarning?: string;
   advisory?: string;
   results: FanoutPeerOutcome[];
 }
@@ -73,7 +74,25 @@ export async function fanoutPeers(
   const env = opts.env ?? process.env;
   const fanoutId = randomBytes(4).toString("hex");
   const mode = opts.mode ?? "pane";
-  const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  if (mode === "headless" && Boolean(rex?.server)) {
+    throw new Error(
+      `Cannot combine host "${rex.server}" with mode="headless"; headless runs locally. Use mode="pane" for remote hosts or pass a local RexClient.`,
+    );
+  }
+  const isRemoteServer = mode === "pane" && Boolean(rex?.server);
+  const isEffectivelyRemote = isRemoteServer && !isRexClientSameAsLocal(rex);
+  let targetCwd: string;
+  if (isEffectivelyRemote) {
+    const rawRemoteCwd = opts.cwd?.trim();
+    if (rawRemoteCwd && rawRemoteCwd !== "." && !rawRemoteCwd.startsWith("/")) {
+      throw new Error(
+        `Invalid remote --cwd "${opts.cwd}": explicit remote working directories must be absolute POSIX paths (e.g. /srv/project) so harnesses do not resolve relative paths twice.`,
+      );
+    }
+    targetCwd = rawRemoteCwd || ".";
+  } else {
+    targetCwd = safeRealpath(opts.cwd || process.cwd());
+  }
   const permissionProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
   const subagents: SubagentPolicy = opts.subagents ?? "allow";
   const timeoutMs = opts.timeoutMs ?? 240_000;
@@ -86,9 +105,11 @@ export async function fanoutPeers(
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
     }
-    const bin = ad.resolveBinary(env);
-    if (!bin) {
-      throw new Error(`Harness "${ad.id}" (${ad.displayName}) is not installed on this machine`);
+    if (!isEffectivelyRemote) {
+      const bin = ad.resolveBinary(env);
+      if (!bin) {
+        throw new Error(`Harness "${ad.id}" (${ad.displayName}) is not installed on this machine`);
+      }
     }
     if (mode === "headless" && !ad.buildHeadlessExec) {
       throw new Error(`Harness "${ad.id}" (${ad.displayName}) does not support --headless execution`);
@@ -99,12 +120,14 @@ export async function fanoutPeers(
       );
     }
   }
-  assertWithinLaunchScope(
-    targetCwd,
-    opts.harnesses.join(","),
-    opts.allowCrossRepo,
-    mode === "headless" ? "run headless" : "spawn",
-  );
+  if (!isEffectivelyRemote) {
+    assertWithinLaunchScope(
+      targetCwd,
+      opts.harnesses.join(","),
+      opts.allowCrossRepo,
+      mode === "headless" ? "run headless" : "spawn",
+    );
+  }
 
   if (mode === "headless") {
     const runs = await Promise.all(
@@ -170,6 +193,7 @@ export async function fanoutPeers(
     harness: string;
     blockId?: string;
     windowId?: string;
+    cwd?: string;
     readOnlyEnforced: boolean;
     dangerousModeApplied: boolean;
     dangerousFlagsUsed: readonly string[];
@@ -229,10 +253,10 @@ export async function fanoutPeers(
         env,
       });
 
-      if (idx === 0) {
+      if (!firstBlockId) {
         sharedWindowId = sp.windowId;
         firstBlockId = sp.blockId;
-      } else if (idx === 1) {
+      } else if (!secondBlockId) {
         secondBlockId = sp.blockId;
       }
 
@@ -240,6 +264,7 @@ export async function fanoutPeers(
         harness: sp.harness,
         blockId: sp.blockId,
         windowId: sp.windowId ?? sharedWindowId,
+        cwd: sp.cwd,
         readOnlyEnforced: sp.readOnlyEnforced,
         dangerousModeApplied: sp.dangerousModeApplied,
         dangerousFlagsUsed: sp.dangerousFlagsUsed,
@@ -280,6 +305,13 @@ export async function fanoutPeers(
         const askRes = await askPeer(rex, registry, {
           target: entry.blockId,
           prompt: opts.prompt,
+          cwdFilter: isEffectivelyRemote
+            ? targetCwd !== "."
+              ? targetCwd
+              : entry.cwd || targetCwd
+            : opts.cwd?.trim()
+              ? targetCwd
+              : undefined,
           readOnly: permissionProfile === "read-only",
           subagents,
           allowCrossRepo: opts.allowCrossRepo,
@@ -324,6 +356,7 @@ export async function fanoutPeers(
 
   const closedPanes: string[] = [];
   const keptPanes: string[] = [];
+  let cleanupWarning: string | undefined;
 
   if (opts.keepPanes) {
     for (const r of results) {
@@ -339,9 +372,24 @@ export async function fanoutPeers(
     keptPanes.push(...failedBlocks);
 
     if (cleanCompletedBlocks.length > 0) {
-      const closed = await closeLeasedPanes(rex, { blockIds: cleanCompletedBlocks, env });
-      closedPanes.push(...closed.closedBlocks);
-      for (const sk of closed.skipped) keptPanes.push(sk.blockId);
+      try {
+        const closed = await closeLeasedPanes(rex, {
+          blockIds: cleanCompletedBlocks,
+          skipIfBusy: true,
+          registry,
+          env,
+        });
+        closedPanes.push(...closed.closedBlocks, ...closed.alreadyClosedBlocks);
+        const alreadyClosedSet = new Set(closed.alreadyClosedBlocks);
+        for (const sk of closed.skipped) {
+          if (!alreadyClosedSet.has(sk.blockId)) {
+            keptPanes.push(sk.blockId);
+          }
+        }
+      } catch (err: unknown) {
+        keptPanes.push(...cleanCompletedBlocks);
+        cleanupWarning = `Cleanup failed (panes retained): ${formatWorkerError(err, opts.redact !== false)}`;
+      }
     }
   }
 
@@ -357,6 +405,7 @@ export async function fanoutPeers(
     windowId: sharedWindowId,
     keptPanes,
     closedPanes,
+    ...(cleanupWarning ? { cleanupWarning } : {}),
     advisory,
     results,
   };

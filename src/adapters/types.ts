@@ -40,6 +40,8 @@ export interface BlockInspectionSnapshot {
   statusRecords: Osc7501Record[];
   resumeRecords: RexResumeRecord[];
   registration?: PaneSessionRegistration | null;
+  env?: NodeJS.ProcessEnv;
+  isRemoteHost?: boolean;
 }
 
 export interface DetectedHarness {
@@ -81,7 +83,9 @@ export interface TranscriptReadResult {
   isIdle: boolean;
   hasPendingSubagents: boolean;
   matchedRequestTurnSeen?: boolean;
+  matchedReplyFinalized?: boolean;
   matchedReplyMarkdown?: string;
+  matchedReplyError?: string;
 }
 
 export interface ScreenClassification {
@@ -139,6 +143,7 @@ export interface HarnessAdapter {
   readonly id: string;
   readonly displayName: string;
   readonly aliases: readonly string[];
+  readonly primaryBinaryName?: string;
   readonly testedVersions: string;
   readonly capabilities: HarnessCapabilities;
 
@@ -174,6 +179,12 @@ export interface DeclarativeAdapterManifest {
   binaryNames: string[];
   envOverrideVar?: string;
   osc7501AppNames?: string[];
+  /**
+   * Optional explicit script path for interpreter-backed harnesses (e.g. Python/Node
+   * wrappers where `interactiveArgs` also includes interpreter options). When omitted,
+   * rex-agents infers the script path from `interactiveArgs`.
+   */
+  scriptPath?: string;
   interactiveArgs?: string[];
   readOnlyArgs?: string[];
   dangerousArgs?: string[];

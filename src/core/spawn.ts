@@ -1,17 +1,23 @@
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
+import { basename } from "node:path";
 import { inspect } from "node:util";
-import type { AdapterRegistry } from "../adapters/registry.js";
-import { isShellProcessName } from "../adapters/helpers.js";
-import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { AdapterRegistry } from "../adapters/registry.js";
+import { getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
+import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
+import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   createPreSpawnLease,
   getProcessStartSignature,
   isProcessInstanceAlive,
   listActiveLeases,
+  listPaneAliases,
+  normalizeAliasName,
+  readPaneRegistration,
   registerPaneSession,
+  removeAliasesForBlock,
+  setPaneAlias,
   updateLease,
   type PaneLease,
 } from "../rex/state.js";
@@ -22,6 +28,7 @@ import { askPeer, type AskOutcome } from "./ask.js";
 export interface SpawnOptions {
   harness: string;
   cwd?: string;
+  alias?: string;
   placement?:
     | { kind: "window"; name?: string; sessionId?: string }
     | { kind: "split"; anchorBlockId: string; direction: "right" | "left" | "above" | "below"; ratio?: number };
@@ -34,6 +41,8 @@ export interface SpawnOptions {
   allowCrossRepo?: boolean;
   initialPrompt?: string;
   waitReplyMs?: number;
+  noWait?: boolean;
+  redact?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -41,6 +50,8 @@ export interface SpawnResult {
   lease: PaneLease;
   blockId: string;
   windowId?: string;
+  server?: string;
+  alias?: string;
   harness: string;
   cwd: string;
   permissionProfile: PermissionProfile;
@@ -109,12 +120,40 @@ export function assertWithinLaunchScope(
   }
 }
 
+function getRemoteAbsoluteBinaryPath(
+  adapter: HarnessAdapter,
+  server: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  const envKey = getRemoteBinaryEnvVar(adapter.id);
+  const override = env[envKey]?.trim();
+  const preferredName = adapter.primaryBinaryName?.trim() || adapter.id;
+  const hasDisallowedControlChar = (p: string): boolean => /[\0\r\n\t\v\f]/.test(p);
+  if (override) {
+    if (!override.startsWith("/") || hasDisallowedControlChar(override)) {
+      throw new Error(
+        `Invalid ${envKey}="${override}": remote launches require an absolute POSIX executable path without control characters (for example /usr/local/bin/${basename(preferredName)}).`,
+      );
+    }
+    return override;
+  }
+  if (preferredName.startsWith("/") && !hasDisallowedControlChar(preferredName)) {
+    return preferredName;
+  }
+  throw new Error(
+    `Remote spawn on "${server}" requires an absolute executable path so --shell=none never relies on remote PATH or shell aliases. ` +
+      `Set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
+  );
+}
+
 export async function spawnPeerInRex(
   rex: RexClient,
   registry: AdapterRegistry,
   opts: SpawnOptions,
 ): Promise<SpawnResult> {
   const env = opts.env ?? process.env;
+  const isRemoteServer = Boolean(rex.server);
+  const normalizedAlias = opts.alias ? normalizeAliasName(opts.alias) : undefined;
   const adapter = registry.get(opts.harness);
   if (!adapter) {
     throw new Error(
@@ -125,8 +164,23 @@ export async function spawnPeerInRex(
     );
   }
 
-  const targetCwd = safeRealpath(opts.cwd || process.cwd());
-  assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
+  const who = rex.whoami();
+  const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
+  const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
+
+  let targetCwd: string;
+  if (isEffectivelyRemote) {
+    const rawRemoteCwd = opts.cwd?.trim();
+    if (rawRemoteCwd && rawRemoteCwd !== "." && !rawRemoteCwd.startsWith("/")) {
+      throw new Error(
+        `Invalid remote --cwd "${opts.cwd}": explicit remote working directories must be absolute POSIX paths (e.g. /srv/project) so harnesses do not resolve relative paths twice.`,
+      );
+    }
+    targetCwd = rawRemoteCwd || ".";
+  } else {
+    targetCwd = safeRealpath(opts.cwd || process.cwd());
+    assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
+  }
 
   const permissionProfile: PermissionProfile = opts.permissionProfile ?? "default";
   if (permissionProfile === "dangerous" && !adapter.capabilities.dangerousMode?.supported) {
@@ -135,28 +189,50 @@ export async function spawnPeerInRex(
     );
   }
 
-  const who = rex.whoami();
-  const callerBlockId = env.REX_BLOCK?.trim() || who.block_id || null;
+  // Preserve the originating local pane ID even when spawning onto a remote Rex server so
+  // `close --host <label> --mine` stays scoped strictly to leases created by this caller.
+  const callerBlockId = isEffectivelyRemote
+    ? env.REX_BLOCK?.trim() || null
+    : env.REX_BLOCK?.trim() || who.block_id || null;
   const sessionId =
     (opts.placement?.kind === "window" ? opts.placement.sessionId : undefined) ||
-    who.session_id ||
+    (!isEffectivelyRemote ? who.session_id : undefined) ||
     rex.listSessions()[0]?.session_id;
   if (!sessionId) {
-    throw new Error("No active Rex session found to spawn peer pane into.");
+    throw new Error(
+      isEffectivelyRemote
+        ? `No active Rex session found on remote host "${rex.server}" to spawn peer pane into.`
+        : "No active Rex session found to spawn peer pane into.",
+    );
   }
 
   const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
-  const plan = adapter.buildInteractiveLaunch({
+  const remoteAbsBin = isEffectivelyRemote
+    ? getRemoteAbsoluteBinaryPath(adapter, rex.server!, env)
+    : undefined;
+  const launchAdapter: HarnessAdapter = isEffectivelyRemote
+    ? Object.assign(Object.create(adapter) as HarnessAdapter, {
+        resolveBinary: () => ({
+          executable: remoteAbsBin!,
+          prefixArgs: [] as string[],
+          source: "env_override" as const,
+        }),
+      })
+    : adapter;
+  const plan = launchAdapter.buildInteractiveLaunch({
     cwd: targetCwd,
     model: opts.model,
     permissionProfile,
     subagentPolicy,
     env,
   });
+  const launchCommand = isEffectivelyRemote
+    ? [remoteAbsBin!, ...plan.command.slice(1)]
+    : plan.command;
 
   const placement = opts.placement ?? {
     kind: "window",
-    name: `Peer: ${adapter.displayName}`,
+    name: normalizedAlias ? `@${normalizedAlias}` : `Peer: ${adapter.displayName}`,
     sessionId,
   };
   const ownsWindow = placement.kind === "window";
@@ -179,7 +255,8 @@ export async function spawnPeerInRex(
     env,
   );
 
-  // 2. Open pane with direct `--shell=none` argv (zero shell aliases, zero prompt secrets on argv).
+  // 2. Open pane via direct `--shell=none` execution on both local and remote Rex servers
+  // so shell aliases (e.g. `alias pi='pnpm install'`) can never hijack harness launches.
   const created =
     placement.kind === "split"
       ? rex.openSplit({
@@ -190,16 +267,16 @@ export async function spawnPeerInRex(
           label: lease.labelTag,
           focus: opts.focus ?? false,
           keepOpen: true,
-          command: plan.command,
+          command: launchCommand,
         })
       : rex.openWindow({
           sessionId,
-          name: placement.name || `Peer: ${adapter.displayName}`,
+          name: placement.name || (normalizedAlias ? `@${normalizedAlias}` : `Peer: ${adapter.displayName}`),
           cwd: targetCwd,
           label: lease.labelTag,
           focus: opts.focus ?? false,
           keepOpen: true,
-          command: plan.command,
+          command: launchCommand,
         });
 
   const blockId = created.block_ids[0];
@@ -221,6 +298,8 @@ export async function spawnPeerInRex(
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
   const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
   let spawnedPid: number | undefined;
+  let reachedReady = false;
+  let observedCwd = targetCwd;
 
   while (Date.now() < bootDeadline) {
     await new Promise((r) => setTimeout(r, 450));
@@ -235,12 +314,16 @@ export async function spawnPeerInRex(
 
     const statusRecords = rex.getBlockProgramStatus(blockId);
     const resumeRecords = rex.getBlockResumeRecords(blockId);
+    const registration = isEffectivelyRemote ? null : readPaneRegistration(blockId, undefined, env);
     const detected = adapter.detectProcess({
       blockId,
       title: "",
       process: proc,
       statusRecords,
       resumeRecords,
+      registration,
+      env,
+      isRemoteHost: isEffectivelyRemote,
     });
 
     if (detected) {
@@ -252,7 +335,7 @@ export async function spawnPeerInRex(
           {
             status: "needs_human",
             spawnedPid,
-            spawnedStartSig: getProcessStartSignature(spawnedPid),
+            spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
           },
           env,
         );
@@ -269,7 +352,7 @@ export async function spawnPeerInRex(
           {
             status: "needs_human",
             spawnedPid,
-            spawnedStartSig: getProcessStartSignature(spawnedPid),
+            spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
           },
           env,
         );
@@ -282,6 +365,18 @@ export async function spawnPeerInRex(
       const readyByScreen =
         adapter.capabilities.osc7501Support === "none" && classified.state === "ready";
       if (readyByOsc || readyByScreen) {
+        const harnessEntry =
+          proc.foreground?.pid === detected.harnessPid
+            ? proc.foreground
+            : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
+        const procCwd =
+          harnessEntry?.cwd ||
+          (detected.isForegroundItself ? proc.foreground?.cwd : undefined) ||
+          resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd;
+        if (procCwd?.trim()) {
+          observedCwd = procCwd.trim();
+        }
+        reachedReady = true;
         break;
       }
     } else if (proc.foreground && isShellProcessName(proc.foreground.name)) {
@@ -293,8 +388,20 @@ export async function spawnPeerInRex(
     }
   }
 
-  if (!spawnedPid) {
-    await updateLease(lease.leaseId, { status: "needs_human" }, env);
+  if (!reachedReady || !spawnedPid) {
+    await updateLease(
+      lease.leaseId,
+      {
+        status: "needs_human",
+        ...(spawnedPid
+          ? {
+              spawnedPid,
+              spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
+            }
+          : {}),
+      },
+      env,
+    );
     throw new Error(
       `Timed out waiting for ${adapter.displayName} (${blockId}) to reach ready state. Leaving pane open for inspection.`,
     );
@@ -305,13 +412,14 @@ export async function spawnPeerInRex(
       lease.leaseId,
       {
         status: "active",
+        cwd: observedCwd,
         spawnedPid,
-        spawnedStartSig: getProcessStartSignature(spawnedPid),
+        spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
       },
       env,
     )) ?? lease;
 
-  if (plan.sessionUuid) {
+  if (!isEffectivelyRemote && plan.sessionUuid) {
     registerPaneSession(
       {
         hostId: who.host_id,
@@ -325,15 +433,38 @@ export async function spawnPeerInRex(
     );
   }
 
+  if (normalizedAlias) {
+    await setPaneAlias(
+      {
+        alias: normalizedAlias,
+        blockId,
+        serverInstanceId: who.instance_id,
+        hostId: who.host_id,
+        server: rex.server,
+        harness: adapter.id,
+      },
+      env,
+    );
+  }
+
   let initialAskOutcome: AskOutcome | undefined;
   if (opts.initialPrompt) {
     initialAskOutcome = await askPeer(rex, registry, {
       target: blockId,
       prompt: opts.initialPrompt,
+      cwdFilter: isEffectivelyRemote
+        ? targetCwd !== "."
+          ? targetCwd
+          : observedCwd
+        : opts.cwd?.trim()
+          ? targetCwd
+          : undefined,
       readOnly: permissionProfile === "read-only",
       subagents: subagentPolicy,
       allowCrossRepo: opts.allowCrossRepo,
       waitReplyMs: opts.waitReplyMs,
+      noWait: opts.noWait,
+      redact: opts.redact,
       env,
     });
   }
@@ -342,8 +473,10 @@ export async function spawnPeerInRex(
     lease,
     blockId,
     windowId: created.window_id,
+    server: rex.server,
+    alias: normalizedAlias,
     harness: adapter.id,
-    cwd: targetCwd,
+    cwd: observedCwd,
     permissionProfile,
     readOnlyEnforced: plan.readOnlyEnforced,
     subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -619,35 +752,80 @@ export async function closeLeasedPanes(
     blockIds?: readonly string[];
     onlyMine?: boolean;
     includeNeedsHuman?: boolean;
+    skipIfBusy?: boolean;
+    registry?: AdapterRegistry;
     env?: NodeJS.ProcessEnv;
   } = {},
-): Promise<{ closedBlocks: string[]; skipped: Array<{ blockId: string; reason: string }> }> {
+): Promise<{
+  closedBlocks: string[];
+  alreadyClosedBlocks: string[];
+  skipped: Array<{ blockId: string; reason: string }>;
+}> {
   const env = opts.env ?? process.env;
+  const isRemoteServer = Boolean(rex.server);
   const who = rex.whoami();
-  const callerBlockId = env.REX_BLOCK?.trim() || who.block_id || null;
+  const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
+  const callerBlockId = isRemoteServer
+    ? env.REX_BLOCK?.trim() || (isSameLocalInstance ? who.block_id || null : null)
+    : env.REX_BLOCK?.trim() || who.block_id || null;
+  const localSelfBlockId = isSameLocalInstance ? callerBlockId : null;
+
+  if (opts.onlyMine && !callerBlockId) {
+    throw new Error(
+      "Refusing --mine cleanup: unable to identify the originating Rex pane ($REX_BLOCK). Pass explicit block IDs or @aliases instead.",
+    );
+  }
+  if (isRemoteServer && !isSameLocalInstance && !opts.onlyMine && (!opts.blockIds || opts.blockIds.length === 0)) {
+    throw new Error(
+      "Remote close requires explicit block IDs / @aliases or `onlyMine: true` (`--mine`) so panes owned by other callers are not closed.",
+    );
+  }
 
   const active = listActiveLeases(
     {
       serverInstanceId: who.instance_id,
-      ownerBlockId: opts.onlyMine && callerBlockId ? callerBlockId : undefined,
+      ownerBlockId: opts.onlyMine ? callerBlockId! : undefined,
     },
     env,
   );
+  const aliases = listPaneAliases({ serverInstanceId: who.instance_id }, env);
+
+  const resolveInputTarget = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("@")) {
+      const want = normalizeAliasName(trimmed);
+      const hit = aliases.find((a) => a.alias === want);
+      return hit ? hit.blockId : trimmed;
+    }
+    const bareHit = aliases.find((a) => a.alias === trimmed.toLowerCase());
+    return bareHit ? bareHit.blockId : trimmed;
+  };
 
   const targets = opts.blockIds?.length
-    ? opts.blockIds.map((bid) => ({
-        blockId: bid,
-        lease: active.find((l) => l.blockId === bid) ?? null,
-      }))
+    ? opts.blockIds.map((raw) => {
+        const bid = resolveInputTarget(raw);
+        return {
+          blockId: bid,
+          lease: active.find((l) => l.blockId === bid) ?? null,
+        };
+      })
     : active
         .filter((l) => Boolean(l.blockId))
         .map((l) => ({ blockId: l.blockId!, lease: l }));
 
   const closedBlocks: string[] = [];
+  const alreadyClosedBlocks: string[] = [];
   const skipped: Array<{ blockId: string; reason: string }> = [];
 
   for (const item of targets) {
     const { blockId, lease } = item;
+    if (localSelfBlockId && blockId === localSelfBlockId) {
+      skipped.push({
+        blockId,
+        reason: "Refusing to close caller's own active Rex pane",
+      });
+      continue;
+    }
     if (!lease) {
       skipped.push({
         blockId,
@@ -665,7 +843,33 @@ export async function closeLeasedPanes(
 
     try {
       const proc = rex.getBlockProcess(blockId);
-      if (
+      const cleanlyExitedWithNoReplacement =
+        proc.last_exit !== null &&
+        proc.last_exit !== undefined &&
+        !proc.foreground &&
+        !proc.child;
+      if (!lease.spawnedPid && !cleanlyExitedWithNoReplacement) {
+        skipped.push({
+          blockId,
+          reason: `Lease ${lease.leaseId} has no recorded spawnedPid to verify the running process; preserving pane`,
+        });
+        continue;
+      }
+      if (isRemoteServer) {
+        if (lease.spawnedPid) {
+          const pidStillPresent =
+            proc.foreground?.pid === lease.spawnedPid ||
+            proc.child?.pid === lease.spawnedPid ||
+            (proc.ancestors ?? []).some((a) => a.pid === lease.spawnedPid);
+          if (!pidStillPresent && !cleanlyExitedWithNoReplacement) {
+            skipped.push({
+              blockId,
+              reason: `Original spawned remote process (PID ${lease.spawnedPid}) is no longer present or could not be verified; preserving pane`,
+            });
+            continue;
+          }
+        }
+      } else if (
         lease.spawnedPid &&
         proc.foreground?.pid &&
         proc.foreground.pid !== lease.spawnedPid &&
@@ -677,15 +881,60 @@ export async function closeLeasedPanes(
         });
         continue;
       }
+      if (opts.skipIfBusy && !cleanlyExitedWithNoReplacement) {
+        const statusRecords = rex.getBlockProgramStatus(blockId);
+        const st = evaluateProgramStatusTree(statusRecords, proc.foreground?.pid ?? lease.spawnedPid);
+        if (st.rootState === "working" || st.isBlocked || st.activeChildTasks.length > 0) {
+          skipped.push({
+            blockId,
+            reason: `Pane is currently busy (${st.rootState}${st.activeChildTasks.length > 0 ? `, ${st.activeChildTasks.length} active child task(s)` : ""}); preserving pane`,
+          });
+          continue;
+        }
+        const effectiveRegistry =
+          opts.registry ?? new AdapterRegistry(undefined, { loadUserDeclarative: false });
+        const adapter = effectiveRegistry.get(lease.harness);
+        if (adapter) {
+          const screen = rex.captureBlock(blockId, { trim: true, maxChars: 6000 });
+          const modes = rex.getBlockModes(blockId);
+          const classified = adapter.classifyScreen(screen, modes);
+          if (
+            classified.state === "working" ||
+            classified.state === "dialog_blocked" ||
+            classified.hasUnsentDraft
+          ) {
+            const detail = classified.hasUnsentDraft
+              ? "unsent draft in composer"
+              : `${classified.state}${classified.reason ? `: ${classified.reason}` : ""}`;
+            skipped.push({
+              blockId,
+              reason: `Pane is currently busy (${detail}); preserving pane`,
+            });
+            continue;
+          }
+        }
+      }
       rex.closeBlock(blockId);
       closedBlocks.push(blockId);
       await updateLease(lease.leaseId, { status: "released" }, env);
+      await removeAliasesForBlock(blockId, who.instance_id, env);
     } catch (err: unknown) {
-      // Block may already have been closed by the user.
-      await updateLease(lease.leaseId, { status: "released" }, env);
-      skipped.push({ blockId, reason: `Already closed or unreachable: ${(err as Error).message}` });
+      if (isConfirmedBlockMissingError(err)) {
+        await updateLease(lease.leaseId, { status: "released" }, env);
+        await removeAliasesForBlock(blockId, who.instance_id, env);
+        alreadyClosedBlocks.push(blockId);
+        skipped.push({
+          blockId,
+          reason: `Already closed: ${formatSanitizedError(err, true)}`,
+        });
+      } else {
+        skipped.push({
+          blockId,
+          reason: `Transient error inspecting/closing pane (lease and alias retained): ${formatSanitizedError(err, true)}`,
+        });
+      }
     }
   }
 
-  return { closedBlocks, skipped };
+  return { closedBlocks, alreadyClosedBlocks, skipped };
 }

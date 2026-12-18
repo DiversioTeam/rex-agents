@@ -1,6 +1,6 @@
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { NormalizedTurn } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
 import { discoverAgents, resolveTargetPeer } from "./discovery.js";
 
@@ -8,6 +8,7 @@ export interface PeekOptions {
   target: string;
   maxTurns?: number;
   searchRegex?: string;
+  cwdFilter?: string;
   allowCrossRepo?: boolean;
   allowScreenFallback?: boolean;
   redact?: boolean;
@@ -17,6 +18,8 @@ export interface PeekOptions {
 
 export interface PeekResult {
   blockId: string;
+  server?: string;
+  aliases?: string[];
   harness: string;
   windowLabel: string;
   cwd: string;
@@ -39,6 +42,7 @@ export function peekPeer(
 ): PeekResult {
   const discovery = discoverAgents(rex, registry, {
     sessionId: opts.sessionId ?? "all",
+    cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,
     allowSiblingWorktrees: true,
     includeSelf: true,
@@ -47,6 +51,11 @@ export function peekPeer(
   });
 
   const peer = resolveTargetPeer(discovery, registry, opts.target);
+  if (peer.hostId !== discovery.callerHostId) {
+    throw new Error(
+      `Target ${peer.blockId} belongs to foreign Rex host "${peer.hostId}", not the selected server host "${discovery.callerHostId}"; pass --host for that block's host explicitly.`,
+    );
+  }
   const adapter = registry.get(peer.harness);
   if (!adapter) {
     throw new Error(`Unknown harness adapter "${peer.harness}"`);
@@ -77,6 +86,8 @@ export function peekPeer(
 
     return {
       blockId: peer.blockId,
+      server: peer.server,
+      aliases: peer.aliases,
       harness: peer.harness,
       windowLabel: peer.windowLabel,
       cwd: peer.cwd,
@@ -96,7 +107,9 @@ export function peekPeer(
     };
   }
 
-  if (!opts.allowScreenFallback) {
+  const isEffectivelyRemote = Boolean(rex.server) && !isRexClientSameAsLocal(rex);
+  const allowScreen = opts.allowScreenFallback ?? isEffectivelyRemote;
+  if (!allowScreen) {
     throw new Error(
       `Structured transcript is unavailable for ${peer.blockId} (${peer.harness}: ${peer.transcript.evidence}). ` +
         `Pass --allow-screen to read an advisory terminal viewport excerpt.`,
@@ -110,6 +123,8 @@ export function peekPeer(
 
   return {
     blockId: peer.blockId,
+    server: peer.server,
+    aliases: peer.aliases,
     harness: peer.harness,
     windowLabel: peer.windowLabel,
     cwd: peer.cwd,

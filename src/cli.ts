@@ -5,13 +5,21 @@ import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/he
 import { AdapterRegistry } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
-import { discoverAgents } from "./core/discovery.js";
+import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
 import { fanoutPeers } from "./core/fanout.js";
 import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
-import { closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
-import { CliRexClient, RexSandboxError } from "./rex/client.js";
-import { listActiveLeases, registerPaneSession } from "./rex/state.js";
+import { closeLeasedPanes, formatSanitizedError, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
+import { buildMcpClientConfigSnippet, runMcpStdioServer } from "./mcp/server.js";
+import { CliRexClient, isRexClientSameAsLocal, RexSandboxError } from "./rex/client.js";
+import {
+  listActiveLeases,
+  listPaneAliases,
+  normalizeAliasName,
+  registerPaneSession,
+  removePaneAlias,
+  setPaneAlias,
+} from "./rex/state.js";
 
 interface ParsedFlags {
   positionals: string[];
@@ -41,7 +49,27 @@ const VALUE_FLAGS = new Set([
   "--max-depth",
   "--session-id",
   "--transcript",
+  "--host",
+  "--server",
+  "-H",
+  "--as",
+  "--alias",
 ]);
+
+const HYPHEN_VALUE_FLAGS = new Set(["--search"]);
+
+function hasPreSeparatorJsonFlag(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--") return false;
+    if (HYPHEN_VALUE_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (arg === "--json") return true;
+  }
+  return false;
+}
 
 function parseArgs(argv: readonly string[]): ParsedFlags {
   const positionals: string[] = [];
@@ -60,10 +88,19 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
     }
     const eqIdx = arg.indexOf("=");
     if (eqIdx !== -1) {
-      values.set(arg.slice(0, eqIdx), arg.slice(eqIdx + 1));
+      const flagName = arg.slice(0, eqIdx);
+      const flagVal = arg.slice(eqIdx + 1);
+      if (VALUE_FLAGS.has(flagName) && !flagVal.trim()) {
+        throw new Error(`Flag ${flagName} requires a non-empty value.`);
+      }
+      values.set(flagName, flagVal);
       continue;
     }
-    if (VALUE_FLAGS.has(arg) && i + 1 < argv.length) {
+    if (VALUE_FLAGS.has(arg)) {
+      const next = argv[i + 1];
+      if (next === undefined || (!HYPHEN_VALUE_FLAGS.has(arg) && next.startsWith("-") && next !== "-")) {
+        throw new Error(`Flag ${arg} requires a value.`);
+      }
       values.set(arg, argv[++i]!);
       continue;
     }
@@ -121,21 +158,25 @@ function resolveLaunchPermissionProfile(opts: {
 }
 
 function printHelp(): void {
-  console.log(`rex-agents — Cross-harness peer discovery, messaging, spawning & fan-out for Rex
+  console.log(`rex-agents — Cross-harness peer discovery, messaging, spawning, MCP & fan-out for Rex
 
 Usage:
-  rex-agents list [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
-  rex-agents peek <target> [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
-  rex-agents ask <target|new:harness> <prompt|--prompt-file <path>|-> [--read-only|--allow-actions|--dangerous]
-                 [--subagents allow|encourage|forbid] [--wait <sec>] [--no-wait] [--keep] [--headless] [--json]
-  rex-agents wait <request_id> [--for <sec>] [--json]
+  rex-agents list [--host <label|all>] [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
+  rex-agents hosts [--json]
+  rex-agents alias <set <@name> [target|self] | list | rm <@name>> [--host <label>] [--json]
+  rex-agents peek <@alias|target> [--host <label>] [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
+  rex-agents ask <@alias|target|new:harness> <prompt|--prompt-file <path>|-> [--host <label>]
+                 [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid]
+                 [--wait <sec>] [--no-wait] [--keep] [--headless] [--json]
+  rex-agents wait <request_id> [--host <label>] [--for <sec>] [--json]
   rex-agents result <request_id> [--json]
-  rex-agents spawn <harness> [--window <name> | --split right|below|left|above] [--cwd <dir>]
-                   [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--prompt <p>] [--json]
-  rex-agents fanout --harnesses claude,codex,agy [--mode pane|headless] [--cwd <dir>]
+  rex-agents spawn <harness> [--as <@alias>] [--host <label>] [--window <name> | --split right|below|left|above]
+                   [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
+  rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] [--cwd <dir>]
                     [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
-  rex-agents close [<block_id...> | --mine] [--json]
-  rex-agents leases [--json]
+  rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--json]
+  rex-agents leases [--host <label>] [--json]
+  rex-agents mcp [--print-config]
   rex-agents adapters [--json]
   rex-agents setup [--dry-run] [--force] [--json]
   rex-agents status [--json]
@@ -159,11 +200,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  const flags = parseArgs(argv.slice(1));
-  const jsonOut = flags.booleans.has("--json");
+  const subArgv = argv.slice(1);
+  let jsonOut = hasPreSeparatorJsonFlag(subArgv);
   const registry = new AdapterRegistry();
 
   try {
+    const flags = parseArgs(subArgv);
+    jsonOut = flags.booleans.has("--json");
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
         const bin = a.resolveBinary();
@@ -328,11 +371,182 @@ async function main(): Promise<void> {
       throw new Error("Cannot combine --dangerous with --read-only.");
     }
 
-    let rexInstance: CliRexClient | null = null;
-    const getRex = (): CliRexClient => {
-      if (!rexInstance) rexInstance = new CliRexClient();
-      return rexInstance;
+    if (flags.booleans.has("--host") || flags.booleans.has("--server") || flags.booleans.has("-H")) {
+      throw new Error("Flag --host / --server / -H requires a Rex host label or address.");
+    }
+    const rawHostOpt = flags.values.get("--host") ?? flags.values.get("--server") ?? flags.values.get("-H");
+    if (rawHostOpt !== undefined && !rawHostOpt.trim()) {
+      throw new Error("Flag --host / --server / -H requires a non-empty Rex host label or address.");
+    }
+    const hostOpt = rawHostOpt?.trim();
+    if (hostOpt?.toLowerCase() === "all" && cmd !== "list") {
+      throw new Error(
+        `\`${cmd}\` targets one Rex server at a time; pass a specific --host <label> or omit --host.`,
+      );
+    }
+    const defaultHost = hostOpt && hostOpt.toLowerCase() !== "all" ? hostOpt : undefined;
+    const rexCache = new Map<string | undefined, CliRexClient>();
+    const getLocalRex = (): CliRexClient => {
+      let inst = rexCache.get(undefined);
+      if (!inst) {
+        inst = new CliRexClient({ server: undefined });
+        rexCache.set(undefined, inst);
+      }
+      return inst;
     };
+    const getRex = (serverOverride?: string): CliRexClient => {
+      const effectiveServer = serverOverride ?? defaultHost;
+      if (effectiveServer === undefined) return getLocalRex();
+      let inst = rexCache.get(effectiveServer);
+      if (!inst) {
+        inst = new CliRexClient({ server: effectiveServer });
+        rexCache.set(effectiveServer, inst);
+      }
+      return inst;
+    };
+
+    if (cmd === "mcp") {
+      if (flags.booleans.has("--print-config")) {
+        console.log(JSON.stringify(buildMcpClientConfigSnippet("rex-agents", { host: defaultHost }), null, 2));
+        return;
+      }
+      const pkg = JSON.parse(readFileSync(join(resolvePackageRoot(), "package.json"), "utf8")) as {
+        version?: string;
+      };
+      await runMcpStdioServer({
+        registry,
+        getRex: (srv) => getRex(srv),
+        getLocalRex,
+        defaultHost,
+        version: pkg.version ?? "0.0.0",
+      });
+      return;
+    }
+
+    if (cmd === "hosts") {
+      const localRex = getLocalRex();
+      const who = localRex.whoami();
+      const hostsResp = localRex.listHosts();
+      if (jsonOut) {
+        console.log(
+          JSON.stringify(
+            {
+              local: {
+                hostId: who.host_id,
+                serverInstanceId: who.instance_id,
+                rexVersion: who.rex_version,
+                endpoint: who.endpoint,
+              },
+              ...hostsResp,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(`local      | ${who.endpoint ?? "unix"} | rex=${who.rex_version ?? "unknown"} [THIS MACHINE]`);
+        for (const h of hostsResp.hosts ?? []) {
+          const status = h.reached === false ? "unreachable" : "configured ";
+          console.log(
+            `${(h.label || "(unnamed)").padEnd(10)} | ${h.endpoint ?? h.address ?? ""} | ${status}${h.this_machine ? " [THIS MACHINE]" : ""}`,
+          );
+        }
+        if ((hostsResp.hosts ?? []).length === 0) {
+          console.log("(No remote Rex hosts configured. Run `rex hosts add` to connect remote machines.)");
+        }
+      }
+      return;
+    }
+
+    if (cmd === "alias") {
+      const sub = flags.positionals[0] ?? "list";
+      if (hostOpt?.toLowerCase() === "all") {
+        throw new Error("`alias` targets one Rex server at a time; pass a specific --host <label> or omit --host.");
+      }
+      const rex = getRex();
+      const who = rex.whoami();
+
+      if (sub === "list" || sub === "ls") {
+        const aliases = listPaneAliases({ serverInstanceId: who.instance_id });
+        if (jsonOut) {
+          console.log(JSON.stringify({ aliases }, null, 2));
+        } else if (aliases.length === 0) {
+          console.log("No pane aliases registered on this Rex server.");
+        } else {
+          for (const a of aliases) {
+            console.log(
+              `@${a.alias.padEnd(16)} -> ${a.blockId}${a.harness ? ` (${a.harness})` : ""}${a.server ? ` [host=${a.server}]` : ""}`,
+            );
+          }
+        }
+        return;
+      }
+
+      if (sub === "rm" || sub === "remove" || sub === "delete") {
+        const rawName = flags.positionals[1];
+        if (!rawName) throw new Error("Usage: rex-agents alias rm <@name>");
+        const normalized = normalizeAliasName(rawName);
+        const removed = await removePaneAlias(normalized, { serverInstanceId: who.instance_id });
+        if (jsonOut) {
+          console.log(JSON.stringify({ alias: normalized, removed }, null, 2));
+        } else {
+          console.log(removed ? `Removed alias @${normalized}` : `Alias @${normalized} was not set`);
+        }
+        return;
+      }
+
+      if (sub === "set") {
+        const rawName = flags.positionals[1];
+        if (!rawName) throw new Error("Usage: rex-agents alias set <@name> [target|self]");
+        const target = flags.positionals[2] ?? "self";
+        let blockId: string;
+        let harness: string | undefined;
+        if (target === "self") {
+          if (!isRexClientSameAsLocal(rex, who)) {
+            throw new Error("Cannot alias `self` on a remote host; pass an explicit target block_id or window label.");
+          }
+          const selfBlock = process.env.REX_BLOCK?.trim() || who.block_id;
+          if (!selfBlock) {
+            throw new Error("Not running inside an active Rex pane ($REX_BLOCK); pass an explicit target.");
+          }
+          blockId = selfBlock;
+        } else {
+          const disc = discoverAgents(rex, registry, {
+            sessionId: "all",
+            allowCrossRepo: true,
+            includeSelf: true,
+          });
+          const strippedTarget = target.startsWith("block:") ? target.slice(6) : target;
+          const selfMatch = disc.agents.find(
+            (a) => a.isCaller && (a.blockId === target || a.blockId === strippedTarget),
+          );
+          if (selfMatch) {
+            blockId = selfMatch.blockId;
+            harness = selfMatch.harness;
+          } else {
+            const peer = resolveTargetPeer(disc, registry, target);
+            blockId = peer.blockId;
+            harness = peer.harness;
+          }
+        }
+        const record = await setPaneAlias({
+          alias: rawName,
+          blockId,
+          serverInstanceId: who.instance_id,
+          hostId: who.host_id,
+          server: rex.server,
+          harness,
+        });
+        if (jsonOut) {
+          console.log(JSON.stringify({ record }, null, 2));
+        } else {
+          console.log(`Aliased @${record.alias} -> ${record.blockId}${record.harness ? ` (${record.harness})` : ""}`);
+        }
+        return;
+      }
+
+      throw new Error(`Unknown alias subcommand "${sub}". Use: set, list, rm`);
+    }
 
     if (cmd === "leases") {
       const who = getRex().whoami();
@@ -352,7 +566,7 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "list") {
-      const res = discoverAgents(getRex(), registry, {
+      const discoverOpts = {
         sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
         harnessFilter: flags.values.get("--harness"),
         cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
@@ -360,21 +574,34 @@ async function main(): Promise<void> {
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
         allowSiblingWorktrees: true,
         includeSelf: true,
-      });
+      };
+      const isAllHosts = hostOpt?.toLowerCase() === "all";
+      const res = isAllHosts
+        ? discoverAgentsAcrossHosts(getRex(), registry, discoverOpts)
+        : discoverAgents(getRex(), registry, discoverOpts);
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
-      } else if (res.agents.length === 0) {
-        console.log(
-          "No agent panes found in current repository scope. (Pass --allow-cross-repo to see panes in other repositories.)",
-        );
       } else {
-        for (const a of res.agents) {
-          const tag = a.isCaller ? " [SELF]" : a.lease ? ` [LEASED:${a.lease.leaseId}]` : "";
+        if (res.agents.length === 0) {
           console.log(
-            `${a.blockId} | ${a.harness.padEnd(8)} | state=${a.state.padEnd(7)} | tab="${a.windowLabel}" | tx=${a.transcript.confidence} | priv=${a.privilege} | cwd=${a.cwd}${tag}`,
+            "No agent panes found in current repository scope. (Pass --allow-cross-repo or --host all to see panes in other repositories/hosts.)",
           );
-          if (a.title || a.statusMessage) {
-            console.log(`    ${[a.title, a.statusMessage].filter(Boolean).join(" — ")}`);
+        } else {
+          for (const a of res.agents) {
+            const aliasTag = a.aliases && a.aliases.length > 0 ? ` [${a.aliases.map((al) => `@${al}`).join(",")}]` : "";
+            const hostTag = a.server ? ` [host=${a.server}]` : "";
+            const tag = a.isCaller ? " [SELF]" : a.lease ? ` [LEASED:${a.lease.leaseId}]` : "";
+            console.log(
+              `${a.blockId} | ${a.harness.padEnd(8)} | state=${a.state.padEnd(7)} | tab="${a.windowLabel}" | tx=${a.transcript.confidence} | priv=${a.privilege} | cwd=${a.cwd}${aliasTag}${hostTag}${tag}`,
+            );
+            if (a.title || a.statusMessage) {
+              console.log(`    ${[a.title, a.statusMessage].filter(Boolean).join(" — ")}`);
+            }
+          }
+        }
+        if ("hostErrors" in res && res.hostErrors.length > 0) {
+          for (const he of res.hostErrors) {
+            console.error(`Warning: host "${he.host}" unreachable (${he.error})`);
           }
         }
       }
@@ -388,8 +615,9 @@ async function main(): Promise<void> {
         target,
         maxTurns: flags.values.get("--turns") ? Number(flags.values.get("--turns")) : 6,
         searchRegex: flags.values.get("--search"),
+        cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
-        allowScreenFallback: flags.booleans.has("--allow-screen"),
+        allowScreenFallback: flags.booleans.has("--allow-screen") ? true : undefined,
         redact: !flags.booleans.has("--raw-unredacted"),
         sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
       });
@@ -417,7 +645,9 @@ async function main(): Promise<void> {
           `Request ${out.requestId}: status=${out.status}${out.error ? ` — ${out.error}` : ""}${out.resumeCommand ? `\nResume with: ${out.resumeCommand}` : ""}`,
         );
       }
-      if (out.status === "failed" || out.status === "blocked") process.exitCode = 1;
+      if (out.status === "failed" || out.status === "blocked" || out.status === "timed_out") {
+        process.exitCode = 1;
+      }
       return;
     }
 
@@ -442,6 +672,12 @@ async function main(): Promise<void> {
           defaultProfile: "read-only",
         });
         if (flags.booleans.has("--headless") || flags.values.get("--mode") === "headless") {
+          if (hostOpt) {
+            throw new Error("Cannot combine --host with --headless; headless runs locally.");
+          }
+          if (flags.booleans.has("--no-wait")) {
+            throw new Error("Cannot combine --headless with --no-wait; --no-wait requires pane mode.");
+          }
           const hRes = await runHeadlessPeer(registry, {
             harness: harnessName,
             cwd: flags.values.get("--cwd") ?? flags.values.get("-c") ?? process.cwd(),
@@ -465,6 +701,7 @@ async function main(): Promise<void> {
         }
 
         const keep = flags.booleans.has("--keep");
+        const noWait = flags.booleans.has("--no-wait");
         const sp = await spawnPeerInRex(getRex(), registry, {
           harness: harnessName,
           cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
@@ -476,19 +713,55 @@ async function main(): Promise<void> {
           allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
           initialPrompt: prompt,
           waitReplyMs: waitMs,
+          noWait,
+          redact,
         });
         const outcome = sp.initialAskOutcome!;
+        let kept = keep || outcome.status !== "completed";
+        let cleanupWarning: string | undefined;
         if (!keep && outcome.status === "completed") {
-          await closeLeasedPanes(getRex(), { blockIds: [sp.blockId] });
+          try {
+            const closed = await closeLeasedPanes(getRex(), {
+              blockIds: [sp.blockId],
+              skipIfBusy: true,
+              registry,
+            });
+            const isGone =
+              closed.closedBlocks.includes(sp.blockId) ||
+              closed.alreadyClosedBlocks.includes(sp.blockId);
+            if (!isGone) {
+              kept = true;
+              cleanupWarning =
+                closed.skipped.find((s) => s.blockId === sp.blockId)?.reason ??
+                "Pane remained open after cleanup attempt.";
+            }
+          } catch (err: unknown) {
+            kept = true;
+            cleanupWarning = `Cleanup failed (pane retained): ${formatSanitizedError(err, redact)}`;
+          }
         }
         if (jsonOut) {
-          console.log(JSON.stringify({ spawnedBlockId: sp.blockId, kept: keep || outcome.status !== "completed", ...outcome }, null, 2));
+          console.log(
+            JSON.stringify(
+              {
+                spawnedBlockId: sp.blockId,
+                kept,
+                ...(cleanupWarning ? { cleanupWarning } : {}),
+                ...outcome,
+              },
+              null,
+              2,
+            ),
+          );
         } else if (outcome.framedReply) {
           console.log(outcome.framedReply);
+          if (cleanupWarning) console.error(`Warning: pane ${sp.blockId} kept open (${cleanupWarning})`);
         } else {
           console.log(`Request ${outcome.requestId} on ${sp.blockId}: status=${outcome.status} ${outcome.error ?? ""}`);
         }
-        if (outcome.status === "failed" || outcome.status === "blocked") process.exitCode = 1;
+        if (outcome.status === "failed" || outcome.status === "blocked" || outcome.status === "timed_out") {
+          process.exitCode = 1;
+        }
         return;
       }
 
@@ -501,6 +774,7 @@ async function main(): Promise<void> {
       const out = await askPeer(getRex(), registry, {
         target,
         prompt,
+        cwdFilter: flags.values.get("--cwd") ?? flags.values.get("-c"),
         readOnly: allowActions ? false : explicitReadOnly ? true : undefined,
         subagents,
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
@@ -523,7 +797,9 @@ async function main(): Promise<void> {
           `Request ${out.requestId} (${out.targetHarness} @ ${out.targetBlockId}): status=${out.status}${out.error ? ` — ${out.error}` : ""}${out.resumeCommand ? `\nResume waiting: ${out.resumeCommand}` : ""}`,
         );
       }
-      if (out.status === "failed" || out.status === "blocked") process.exitCode = 1;
+      if (out.status === "failed" || out.status === "blocked" || out.status === "timed_out") {
+        process.exitCode = 1;
+      }
       return;
     }
 
@@ -531,12 +807,15 @@ async function main(): Promise<void> {
       const harnessName = flags.positionals[0];
       if (!harnessName) throw new Error("Usage: rex-agents spawn <harness> [options]");
       const splitDir = flags.values.get("--split") as "right" | "left" | "above" | "below" | undefined;
-      const who = getRex().whoami();
-      const anchor = process.env.REX_BLOCK?.trim() || who.block_id;
+      const spawnAlias = flags.values.get("--as") ?? flags.values.get("--alias");
+      const rex = getRex();
+      const who = rex.whoami();
+      const isSameLocal = isRexClientSameAsLocal(rex, who);
+      const anchor = isSameLocal ? process.env.REX_BLOCK?.trim() || who.block_id : undefined;
 
       const placement = splitDir
         ? (() => {
-            if (!anchor) throw new Error("--split requires running inside an active Rex pane ($REX_BLOCK)");
+            if (!anchor) throw new Error("--split requires running inside an active local Rex pane ($REX_BLOCK)");
             return {
               kind: "split" as const,
               anchorBlockId: anchor,
@@ -546,8 +825,8 @@ async function main(): Promise<void> {
           })()
         : {
             kind: "window" as const,
-            name: flags.values.get("--window") || `Peer: ${harnessName}`,
-            sessionId: flags.values.get("--session") ?? who.session_id,
+            name: flags.values.get("--window") || (spawnAlias ? `@${normalizeAliasName(spawnAlias)}` : `Peer: ${harnessName}`),
+            sessionId: flags.values.get("--session") ?? (isSameLocal ? who.session_id : undefined),
           };
 
       const promptOpt =
@@ -562,8 +841,9 @@ async function main(): Promise<void> {
         defaultProfile: "default",
       });
 
-      const res = await spawnPeerInRex(getRex(), registry, {
+      const res = await spawnPeerInRex(rex, registry, {
         harness: harnessName,
+        alias: spawnAlias,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
         placement,
         model: flags.values.get("--model"),
@@ -579,11 +859,13 @@ async function main(): Promise<void> {
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
       } else {
+        const aliasInfo = res.alias ? `, alias=@${res.alias}` : "";
+        const hostInfo = res.server ? `, host=${res.server}` : "";
         const dangerousInfo = res.dangerousModeApplied
           ? `, dangerousFlags="${res.dangerousFlagsUsed.join(" ")}"`
           : "";
         console.log(
-          `Spawned ${res.harness} in ${res.blockId} (lease=${res.lease.leaseId}, profile=${res.permissionProfile}, readOnlyEnforced=${res.readOnlyEnforced}${dangerousInfo})`,
+          `Spawned ${res.harness} in ${res.blockId} (lease=${res.lease.leaseId}, profile=${res.permissionProfile}, readOnlyEnforced=${res.readOnlyEnforced}${aliasInfo}${hostInfo}${dangerousInfo})`,
         );
         if (res.initialAskOutcome?.framedReply) {
           console.log(res.initialAskOutcome.framedReply);
@@ -606,6 +888,9 @@ async function main(): Promise<void> {
         flags.booleans.has("--headless") || flags.values.get("--mode") === "headless"
           ? "headless"
           : "pane";
+      if (mode === "headless" && hostOpt) {
+        throw new Error("Cannot combine --host with --headless; headless runs locally.");
+      }
       const permissionProfile = resolveLaunchPermissionProfile({
         readOnly: flags.booleans.has("--read-only"),
         allowActions: flags.booleans.has("--allow-actions"),
@@ -648,6 +933,25 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "close") {
+      const allowedCloseValueFlags = new Set(["--host", "--server", "-H"]);
+      const allowedCloseBoolFlags = new Set(["--json", "--mine", "--include-needs-human"]);
+      for (const k of flags.values.keys()) {
+        if (!allowedCloseValueFlags.has(k)) {
+          throw new Error(
+            `Flag ${k} is not supported by \`close\`. Pass targets positionally (e.g. \`rex-agents close @reviewer\`) or use \`--mine\`.`,
+          );
+        }
+      }
+      for (const k of flags.booleans) {
+        if (!allowedCloseBoolFlags.has(k)) {
+          throw new Error(`Unknown flag ${k} for \`close\`.`);
+        }
+      }
+      if (flags.positionals.length === 0 && !flags.booleans.has("--mine")) {
+        throw new Error(
+          "`close` requires one or more target block IDs / @aliases or `--mine` (e.g. `rex-agents close @reviewer` or `rex-agents close --mine`).",
+        );
+      }
       const res = await closeLeasedPanes(getRex(), {
         blockIds: flags.positionals.length > 0 ? flags.positionals : undefined,
         onlyMine: flags.booleans.has("--mine"),

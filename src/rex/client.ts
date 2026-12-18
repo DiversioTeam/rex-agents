@@ -93,6 +93,21 @@ export interface RexBlockModes {
   modes?: Array<{ name?: string; number?: number; enabled?: boolean }>;
 }
 
+export interface RexHostEntry {
+  label: string;
+  endpoint?: string;
+  address?: string;
+  this_machine?: boolean;
+  reached?: boolean;
+  host_id?: string;
+}
+
+export interface RexHostsResponse {
+  home?: RexHostEntry | null;
+  hosts?: RexHostEntry[];
+  warnings?: string[];
+}
+
 export interface NewPaneResult {
   window_id?: string;
   block_ids: string[];
@@ -100,6 +115,9 @@ export interface NewPaneResult {
 
 export interface RexClient {
   readonly binaryPath: string;
+  readonly server?: string;
+  listHosts?(): RexHostsResponse;
+  forServer?(server?: string): RexClient;
   whoami(): RexWhoami;
   listSessions(): RexSessionSummary[];
   listWindows(sessionId: string): RexWindowSummary[];
@@ -133,6 +151,53 @@ export interface RexClient {
   }): NewPaneResult;
   closeBlock(blockId: string): void;
   closeWindow(windowId: string): void;
+}
+
+export function isRexClientSameAsLocal(rex: RexClient, who?: RexWhoami): boolean {
+  if (!rex.server) return true;
+  const resolvedWho = who ?? rex.whoami();
+  if (resolvedWho.block_id) return true;
+  if (rex.forServer) {
+    try {
+      const localProbe = rex.forServer(undefined);
+      if (localProbe !== rex && !localProbe.server) {
+        return localProbe.whoami().instance_id === resolvedWho.instance_id;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function extractRexErrorDetail(err: unknown): string {
+  if (err && typeof err === "object") {
+    const stderrVal = (err as { stderr?: unknown }).stderr;
+    if (typeof stderrVal === "string" && stderrVal.trim().length > 0) {
+      return stderrVal.trim();
+    }
+    if (Buffer.isBuffer(stderrVal)) {
+      const text = stderrVal.toString("utf8").trim();
+      if (text.length > 0) return text;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const stripped = msg.replace(/^Command failed:[^\n]*\n?/, "").trim();
+  return stripped || msg;
+}
+
+export function isConfirmedBlockMissingError(err: unknown): boolean {
+  const detail = extractRexErrorDetail(err);
+  if (
+    /\b(host|server|socket|connection|network|dns|timeout|timed out|refused|unreachable|econnreset|econnrefused|epipe|reset)\b/i.test(
+      detail,
+    )
+  ) {
+    return false;
+  }
+  return /\b(block\b[^\n]*\b(not found|does not exist|already closed)|no such block|unknown block)\b/i.test(
+    detail,
+  );
 }
 
 function isExecutable(filePath: string): boolean {
@@ -195,21 +260,38 @@ export function resolveRexBinary(env: NodeJS.ProcessEnv = process.env): string {
 
 export class CliRexClient implements RexClient {
   readonly binaryPath: string;
+  readonly server?: string;
   private readonly timeoutMs: number;
+  private readonly env?: NodeJS.ProcessEnv;
 
-  constructor(opts?: { binaryPath?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }) {
+  constructor(opts?: { binaryPath?: string; server?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }) {
     this.binaryPath = opts?.binaryPath ?? resolveRexBinary(opts?.env);
+    const trimmedServer = opts?.server?.trim();
+    this.server = trimmedServer && trimmedServer.toLowerCase() !== "local" ? trimmedServer : undefined;
     this.timeoutMs = opts?.timeoutMs ?? 10_000;
+    this.env = opts?.env;
   }
 
-  private runRaw(args: readonly string[], input?: string): string {
+  forServer(server?: string): CliRexClient {
+    return new CliRexClient({
+      binaryPath: this.binaryPath,
+      server,
+      timeoutMs: this.timeoutMs,
+      env: this.env,
+    });
+  }
+
+  private runRaw(args: readonly string[], input?: string, opts?: { omitServerFlag?: boolean }): string {
+    const finalArgs =
+      this.server && !opts?.omitServerFlag ? ["--server", this.server, ...args] : [...args];
     try {
       if (input !== undefined) {
-        const res = spawnSync(this.binaryPath, [...args], {
+        const res = spawnSync(this.binaryPath, finalArgs, {
           input,
           encoding: "utf8",
           timeout: this.timeoutMs,
           maxBuffer: 16 * 1024 * 1024,
+          ...(this.env ? { env: this.env } : {}),
         });
         if (res.error) throw res.error;
         if (res.status !== 0) {
@@ -220,11 +302,12 @@ export class CliRexClient implements RexClient {
         return res.stdout || "";
       }
 
-      return execFileSync(this.binaryPath, [...args], {
+      return execFileSync(this.binaryPath, finalArgs, {
         encoding: "utf8",
         timeout: this.timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
+        ...(this.env ? { env: this.env } : {}),
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -248,9 +331,13 @@ export class CliRexClient implements RexClient {
     }
   }
 
-  private runJson<T>(args: readonly string[]): T {
-    const out = this.runRaw(args).trim();
+  private runJson<T>(args: readonly string[], opts?: { omitServerFlag?: boolean }): T {
+    const out = this.runRaw(args, undefined, opts).trim();
     return JSON.parse(out) as T;
+  }
+
+  listHosts(): RexHostsResponse {
+    return this.runJson<RexHostsResponse>(["hosts", "--json"], { omitServerFlag: true });
   }
 
   whoami(): RexWhoami {

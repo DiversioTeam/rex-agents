@@ -10,12 +10,131 @@ import {
   statSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, posix } from "node:path";
 import type { RexBlockProcess, RexProcessEntry } from "../rex/client.js";
-import type { ResolvedBinary } from "./types.js";
+import type { BlockInspectionSnapshot, ResolvedBinary } from "./types.js";
 
 const SHELL_NAMES = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "login", "-zsh", "-bash", "-fish"]);
 const MULTIPLEXER_NAMES = new Set(["tmux", "zellij", "screen"]);
+
+const GENERIC_INTERPRETER_NAMES = new Set([
+  "python",
+  "pythonw",
+  "pypy",
+  "node",
+  "nodejs",
+  "bun",
+  "deno",
+  "tsx",
+  "npx",
+  "uv",
+  "uvx",
+  "ruby",
+  "perl",
+  "php",
+  "java",
+  "dotnet",
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "env",
+  "pwsh",
+  "powershell",
+  "lua",
+  "luajit",
+  "elixir",
+  "erl",
+  "rscript",
+  "julia",
+  "groovy",
+  "scala",
+  "swift",
+]);
+
+const VERSIONED_INTERPRETER_RE =
+  /^(?:pythonw?|pypy|node(?:js)?|ruby|perl|php|java|lua|luajit|bash|zsh|sh)\d+(?:\.\d+)*[a-z]?$/;
+
+export function isGenericInterpreterName(rawBase: string): boolean {
+  const lower = rawBase.toLowerCase().replace(/\.exe$/, "");
+  return GENERIC_INTERPRETER_NAMES.has(lower) || VERSIONED_INTERPRETER_RE.test(lower);
+}
+
+/**
+ * Extract normalized exact executable/script paths reported by Rex for a process entry,
+ * including path-valued `argv0` (e.g. `"/usr/bin/worker-stable"`), while excluding bare
+ * command names so basename fallback only applies to genuinely name-only records.
+ */
+export function extractEntryExactPaths(entry: RexProcessEntry): string[] {
+  const raw: Array<string | undefined> = [entry.script, entry.invoked_path, entry.path];
+  const argv0Clean = entry.argv0?.trim().replace(/^-/, "");
+  if (argv0Clean && argv0Clean.includes("/")) {
+    raw.push(argv0Clean);
+  }
+  return raw
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => {
+      const trimmed = v.trim();
+      return trimmed.startsWith("/") ? posix.normalize(trimmed) : trimmed;
+    });
+}
+
+/**
+ * Match a Rex process entry against an explicitly configured remote or local binary override
+ * (e.g. `REX_AGENTS_REMOTE_BIN_AIDER=/opt/bin/aider-stable` or `AIDER_CLI_PATH`).
+ * Generic interpreter overrides (such as `python3.12`) are intentionally excluded here so
+ * they cannot bypass script identity checks.
+ */
+export function matchesActiveBinaryOverride(
+  entry: RexProcessEntry,
+  snapshot: Pick<BlockInspectionSnapshot, "env" | "isRemoteHost">,
+  adapterId: string,
+  localEnvOverrideVar?: string,
+): boolean {
+  const env = snapshot.env ?? process.env;
+  const rawOverride = snapshot.isRemoteHost
+    ? env[getRemoteBinaryEnvVar(adapterId)]?.trim()
+    : localEnvOverrideVar
+      ? env[localEnvOverrideVar]?.trim()
+      : undefined;
+  if (!rawOverride) return false;
+  const overrideBase = basename(rawOverride);
+  if (isGenericInterpreterName(overrideBase)) return false;
+
+  const isAbsOverride = rawOverride.startsWith("/");
+  const normalizedOverride = isAbsOverride ? posix.normalize(rawOverride) : rawOverride;
+  const allowedExactPaths = new Set<string>();
+  if (isAbsOverride) {
+    allowedExactPaths.add(normalizedOverride);
+  }
+  if (!snapshot.isRemoteHost) {
+    try {
+      const resolved = realpathSync(rawOverride);
+      if (resolved && !isGenericInterpreterName(basename(resolved))) {
+        allowedExactPaths.add(resolved.startsWith("/") ? posix.normalize(resolved) : resolved);
+      }
+    } catch {
+      // Override path may not exist locally (e.g., synthetic test fixture).
+    }
+  }
+
+  const entryPaths = extractEntryExactPaths(entry);
+
+  if (allowedExactPaths.size > 0) {
+    if (entryPaths.length > 0) {
+      return entryPaths.some((p) => allowedExactPaths.has(p));
+    }
+    const entryName = basename((entry.argv0 || entry.name || "").replace(/^-/, ""));
+    return entryName === overrideBase;
+  }
+  const entryName = basename((entry.invoked_path || entry.path || entry.argv0 || entry.name || "").replace(/^-/, ""));
+  return entryName === overrideBase;
+}
 
 export function isShellProcessName(name?: string | null): boolean {
   if (!name) return false;
@@ -250,13 +369,20 @@ export function getUserConfigPath(env: NodeJS.ProcessEnv = process.env): string 
   return join(xdgConfig, "rex-agents", "config.json");
 }
 
-export function getDangerousArgsEnvVar(adapterId: string): string {
-  const encoded = Array.from(adapterId.toLowerCase(), (ch) =>
+function encodeAdapterIdForEnvVar(adapterId: string): string {
+  return Array.from(adapterId.toLowerCase(), (ch) =>
     /^[a-z0-9]$/.test(ch)
       ? ch.toUpperCase()
       : `_${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(2, "0")}_`,
   ).join("");
-  return `REX_AGENTS_DANGEROUS_ARGS_${encoded}`;
+}
+
+export function getDangerousArgsEnvVar(adapterId: string): string {
+  return `REX_AGENTS_DANGEROUS_ARGS_${encodeAdapterIdForEnvVar(adapterId)}`;
+}
+
+export function getRemoteBinaryEnvVar(adapterId: string): string {
+  return `REX_AGENTS_REMOTE_BIN_${encodeAdapterIdForEnvVar(adapterId)}`;
 }
 
 /**
@@ -374,6 +500,22 @@ export function resolveDangerousModeFlags(opts: {
   return {
     flags: [...opts.defaultFlags],
     source: "default",
-    envOverrideVar,
+    envOverrideVar: opts.adapterId ? envOverrideVar : envOverrideVar,
   };
+}
+
+const PEER_ENVELOPE_HEADER_LINE_RE = /^\[REX-AGENTS PEER REQUEST \| request_id=([^\]\s]+)\]/;
+const BARE_REQUEST_ID_LINE_RE = /^request_id=([^\s]+)/;
+
+/**
+ * Match a peer request turn by its opening envelope header (or opening `request_id=<id>` line)
+ * so mentioning another request's ID inside a follow-up question never hijacks the earlier request.
+ */
+export function matchesPeerRequestTurn(text: string, requestId: string): boolean {
+  const firstLine = text.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const envMatch = firstLine.match(PEER_ENVELOPE_HEADER_LINE_RE);
+  if (envMatch) return envMatch[1] === requestId;
+  const bareMatch = firstLine.match(BARE_REQUEST_ID_LINE_RE);
+  if (bareMatch) return bareMatch[1] === requestId;
+  return false;
 }
