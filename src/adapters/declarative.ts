@@ -188,36 +188,55 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       }
 
       const args: string[] = [...bin.prefixArgs];
+      const doubleDashIdx = hSpec.args.indexOf("--");
       const placeholderIdx = hSpec.args.findIndex((token) => token.includes("{prompt}"));
 
       if (hSpec.promptMode === "stdin") {
-        args.push(...hSpec.args, ...extraProfileArgs);
+        if (doubleDashIdx !== -1) {
+          args.push(
+            ...hSpec.args.slice(0, doubleDashIdx),
+            ...extraProfileArgs,
+            ...hSpec.args.slice(doubleDashIdx),
+          );
+        } else {
+          args.push(...hSpec.args, ...extraProfileArgs);
+        }
       } else if (placeholderIdx !== -1) {
-        // Insert profile flags right before the prompt argument (or before its paired option flag
-        // such as `--text {prompt}`), keeping option/value pairs intact.
-        const insertBeforeIdx =
+        // Insert profile flags before any `--` end-of-options delimiter, or right before the
+        // prompt argument (and its paired option flag such as `--text {prompt}`), keeping
+        // option/value pairs and `--` operand boundaries intact.
+        let insertBeforeIdx =
           hSpec.args[placeholderIdx] === "{prompt}" &&
           placeholderIdx > 0 &&
           OPTION_FLAG_RE.test(hSpec.args[placeholderIdx - 1] ?? "")
             ? placeholderIdx - 1
             : placeholderIdx;
-        const substituted = hSpec.args.map((token) => token.replaceAll("{prompt}", opts.prompt));
+        if (doubleDashIdx !== -1 && doubleDashIdx < insertBeforeIdx) {
+          insertBeforeIdx = doubleDashIdx;
+        }
+        const substituted = hSpec.args.map((token) => token.replaceAll("{prompt}", () => opts.prompt));
         args.push(
           ...substituted.slice(0, insertBeforeIdx),
           ...extraProfileArgs,
           ...substituted.slice(insertBeforeIdx),
         );
       } else {
-        // Legacy `promptMode: "last_arg"` without `{prompt}`: if `args` ends with an option flag
-        // that expects the prompt as its value (e.g. `["run", "--text"]`), place profile flags
-        // before that flag so the flag and prompt remain adjacent.
+        // Legacy `promptMode: "last_arg"` without `{prompt}`: place profile flags before any
+        // `--` end-of-options delimiter or trailing option flag expecting the prompt value.
         const lastToken = hSpec.args[hSpec.args.length - 1] ?? "";
         const trailingValueFlag = hSpec.args.length > 0 && OPTION_FLAG_RE.test(lastToken);
-        if (trailingValueFlag) {
-          args.push(...hSpec.args.slice(0, -1), ...extraProfileArgs, lastToken, opts.prompt);
-        } else {
-          args.push(...hSpec.args, ...extraProfileArgs, opts.prompt);
-        }
+        const insertBeforeIdx =
+          doubleDashIdx !== -1
+            ? doubleDashIdx
+            : trailingValueFlag
+              ? hSpec.args.length - 1
+              : hSpec.args.length;
+        args.push(
+          ...hSpec.args.slice(0, insertBeforeIdx),
+          ...extraProfileArgs,
+          ...hSpec.args.slice(insertBeforeIdx),
+          opts.prompt,
+        );
       }
 
       return {

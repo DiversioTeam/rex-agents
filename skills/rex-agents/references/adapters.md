@@ -35,17 +35,17 @@ Run `rex-agents adapters --json` to confirm the resolved `dangerousMode.interact
 
 ## Custom Declarative Adapters (Zero Code Required)
 
-Any engineer can register an additional CLI harness locally without editing `@diversio/rex-agents` by placing a mode-`0600` JSON file in `~/.config/rex-agents/adapters/<id>.json`:
+Any engineer can register an additional CLI harness locally without editing `@diversio/rex-agents` by placing a mode-`0600` JSON file in `~/.config/rex-agents/adapters/<id>.json` (example using a fictional `acme` CLI):
 
 ```json
 {
   "schemaVersion": 1,
-  "id": "goose",
-  "displayName": "Goose CLI",
-  "binaryNames": ["goose"],
-  "envOverrideVar": "GOOSE_CLI_PATH",
+  "id": "acme",
+  "displayName": "Acme CLI",
+  "binaryNames": ["acme"],
+  "envOverrideVar": "ACME_CLI_PATH",
   "interactiveArgs": ["session"],
-  "readOnlyArgs": [],
+  "readOnlyArgs": ["--read-only"],
   "dangerousArgs": ["--auto-approve"],
   "dangerousModeSummary": "Auto-approves tool executions via `--auto-approve`.",
   "headless": {

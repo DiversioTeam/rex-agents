@@ -4,7 +4,7 @@ import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
 import { safeRealpath } from "../security/policy.js";
 import { askPeer } from "./ask.js";
-import { closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./spawn.js";
+import { assertWithinLaunchScope, closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./spawn.js";
 
 export interface FanoutOptions {
   harnesses: readonly string[];
@@ -80,36 +80,68 @@ export async function fanoutPeers(
     if (!bin) {
       throw new Error(`Harness "${ad.id}" (${ad.displayName}) is not installed on this machine`);
     }
+    if (mode === "headless" && !ad.buildHeadlessExec) {
+      throw new Error(`Harness "${ad.id}" (${ad.displayName}) does not support --headless execution`);
+    }
+    if (permissionProfile === "dangerous" && !ad.capabilities.dangerousMode?.supported) {
+      throw new Error(
+        `Harness "${ad.id}" (${ad.displayName}) does not declare support for --dangerous mode.`,
+      );
+    }
   }
+  assertWithinLaunchScope(
+    targetCwd,
+    opts.harnesses.join(","),
+    opts.allowCrossRepo,
+    mode === "headless" ? "run headless" : "spawn",
+  );
 
   if (mode === "headless") {
     const runs = await Promise.all(
       opts.harnesses.map(async (h): Promise<FanoutPeerOutcome> => {
-        const res = await runHeadlessPeer(registry, {
-          harness: h,
-          cwd: targetCwd,
-          prompt: opts.prompt,
-          permissionProfile,
-          subagentPolicy: subagents,
-          allowCrossRepo: opts.allowCrossRepo,
-          timeoutMs,
-          redact: opts.redact,
-          env,
-        });
-        return {
-          harness: res.harness,
-          mode: "headless",
-          ok: res.ok,
-          status: res.ok ? "completed" : "failed",
-          durationMs: res.durationMs,
-          permissionProfile: res.permissionProfile,
-          readOnlyEnforced: res.readOnlyEnforced,
-          dangerousModeApplied: res.dangerousModeApplied,
-          dangerousFlagsUsed: res.dangerousFlagsUsed,
-          replyMarkdown: res.replyMarkdown,
-          framedReply: res.framedReply,
-          error: res.error,
-        };
+        const t0 = Date.now();
+        try {
+          const res = await runHeadlessPeer(registry, {
+            harness: h,
+            cwd: targetCwd,
+            prompt: opts.prompt,
+            permissionProfile,
+            subagentPolicy: subagents,
+            allowCrossRepo: opts.allowCrossRepo,
+            timeoutMs,
+            redact: opts.redact,
+            env,
+          });
+          return {
+            harness: res.harness,
+            mode: "headless",
+            ok: res.ok,
+            status: res.ok ? "completed" : "failed",
+            durationMs: res.durationMs,
+            permissionProfile: res.permissionProfile,
+            readOnlyEnforced: res.readOnlyEnforced,
+            dangerousModeApplied: res.dangerousModeApplied,
+            dangerousFlagsUsed: res.dangerousFlagsUsed,
+            replyMarkdown: res.replyMarkdown,
+            framedReply: res.framedReply,
+            error: res.error,
+          };
+        } catch (err: unknown) {
+          return {
+            harness: h,
+            mode: "headless",
+            ok: false,
+            status: "failed",
+            durationMs: Date.now() - t0,
+            permissionProfile,
+            readOnlyEnforced: false,
+            dangerousModeApplied: false,
+            dangerousFlagsUsed: [],
+            replyMarkdown: "",
+            framedReply: "",
+            error: (err as Error).message,
+          };
+        }
       }),
     );
 

@@ -70,7 +70,8 @@ export function isWithinRepoScope(
   opts: ScopeCheckOptions = {},
 ): boolean {
   if (opts.allowCrossRepo) return true;
-  if (caller.gitWorktreeRoot && target.gitWorktreeRoot) {
+  if (caller.gitWorktreeRoot || target.gitWorktreeRoot) {
+    if (!caller.gitWorktreeRoot || !target.gitWorktreeRoot) return false;
     if (caller.gitWorktreeRoot === target.gitWorktreeRoot) return true;
     if (
       opts.allowSiblingWorktrees &&

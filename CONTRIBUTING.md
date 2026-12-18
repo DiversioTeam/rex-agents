@@ -12,27 +12,27 @@ There are **two ways** to add a harness:
 
 ## Path 1: Zero-Code Declarative JSON Adapter (No Fork Needed)
 
-Create `~/.config/rex-agents/adapters/<id>.json` with `0600` permissions (`chmod 600` — group/world-writable manifests are skipped for security):
+Create `~/.config/rex-agents/adapters/<id>.json` with `0600` permissions (`chmod 600` — group/world-writable manifests are skipped for security; example using a fictional `acme` CLI):
 
 ```json
 {
   "schemaVersion": 1,
-  "id": "goose",
-  "displayName": "Goose CLI",
-  "aliases": ["block-goose"],
-  "binaryNames": ["goose"],
-  "envOverrideVar": "GOOSE_CLI_PATH",
-  "osc7501AppNames": ["goose"],
+  "id": "acme",
+  "displayName": "Acme CLI",
+  "aliases": ["acme-agent"],
+  "binaryNames": ["acme"],
+  "envOverrideVar": "ACME_CLI_PATH",
+  "osc7501AppNames": ["acme"],
   "interactiveArgs": ["session"],
-  "readOnlyArgs": [],
+  "readOnlyArgs": ["--read-only"],
   "dangerousArgs": ["--auto-approve"],
   "dangerousModeSummary": "Auto-approves tool calls via `--auto-approve`.",
   "headless": {
-    "args": ["run", "--text"],
+    "args": ["run", "--text", "{prompt}"],
     "promptMode": "last_arg",
     "outputFormat": "text"
   },
-  "readyPromptRegex": "^\\s*(?:goose>|\\( O\\)>)",
+  "readyPromptRegex": "^\\s*acme>",
   "dialogBlockedRegex": "\\[y/n\\]|Allow tool",
   "supportsSubagents": false
 }

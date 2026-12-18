@@ -84,7 +84,7 @@ export function buildScrubbedHeadlessEnv(
   return clean;
 }
 
-function assertWithinLaunchScope(
+export function assertWithinLaunchScope(
   targetCwd: string,
   adapterId: string,
   allowCrossRepo: boolean | undefined,

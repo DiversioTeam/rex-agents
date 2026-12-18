@@ -423,6 +423,62 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
     });
     assert.deepEqual(gLegacyHead.args, ["run", "--auto-approve", "--text", "hello"]);
 
+    // `--` end-of-options boundary keeps profile flags before `--` and handles prompts beginning with `-`
+    const delimited = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "delimited",
+      displayName: "Delimited CLI",
+      binaryNames: ["goose"],
+      readOnlyArgs: ["--read-only"],
+      dangerousArgs: ["--auto-approve"],
+      headless: { args: ["run", "--", "{prompt}"], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const delRo = delimited.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "-v --help",
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.equal(delRo.readOnlyEnforced, true);
+    assert.deepEqual(delRo.args, ["run", "--read-only", "--", "-v --help"]);
+    const delDanger = delimited.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "-v --help",
+      permissionProfile: "dangerous",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.deepEqual(delDanger.args, ["run", "--auto-approve", "--", "-v --help"]);
+
+    // Dollar replacement patterns (`$&`, `$$`) are preserved verbatim during `{prompt}` substitution
+    const dollarPrompt = "Explain $& and $$ in JavaScript";
+    const dollarSplit = goose.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: dollarPrompt,
+      permissionProfile: "dangerous",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.deepEqual(dollarSplit.args, ["run", "--auto-approve", "--no-confirm", "--text", dollarPrompt]);
+
+    const inlinePlaceholder = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "inline-placeholder",
+      displayName: "Inline Placeholder CLI",
+      binaryNames: ["goose"],
+      dangerousArgs: ["--auto-approve"],
+      headless: { args: ["run", "--text={prompt}"], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const dollarInline = inlinePlaceholder.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: dollarPrompt,
+      permissionProfile: "dangerous",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.deepEqual(dollarInline.args, ["run", "--auto-approve", `--text=${dollarPrompt}`]);
+
     // Override precedence: env var > mode-0600 config.json > default; world-writable config ignored
     const xdgDir = join(tmp, "xdg");
     mkdirSync(join(xdgDir, "rex-agents"), { recursive: true, mode: 0o700 });

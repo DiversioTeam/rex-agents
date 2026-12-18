@@ -349,9 +349,20 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
       }),
     };
 
-    const registry = new AdapterRegistry([stubAdapter]);
+    const noDangerAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-no-danger",
+      displayName: "Stub Without Dangerous",
+      capabilities: {
+        ...stubAdapter.capabilities,
+        dangerousMode: undefined,
+      },
+    };
+
+    const registry = new AdapterRegistry([stubAdapter, noDangerAdapter]);
     process.chdir(repoA);
 
+    // Unrelated Git repo is rejected before launch
     await assert.rejects(
       () =>
         runHeadlessPeer(registry, {
@@ -363,6 +374,33 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
       /outside-repository directory.*--allow-cross-repo/,
     );
     assert.equal(existsSync(markerFile), false, "stub binary must not execute when cross-repo is rejected");
+
+    // Non-Git parent directory of the caller's Git checkout is also rejected before launch
+    await assert.rejects(
+      () =>
+        runHeadlessPeer(registry, {
+          harness: "stub-headless",
+          cwd: tmp,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "stub binary must not execute in non-Git parent directory");
+
+    // Mixed headless fanout validates all adapters before launching any worker
+    await assert.rejects(
+      () =>
+        fanoutPeers(null as unknown as RexClient, registry, {
+          harnesses: ["stub-headless", "stub-no-danger"],
+          mode: "headless",
+          cwd: repoA,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /does not declare support for --dangerous mode/,
+    );
+    assert.equal(existsSync(markerFile), false, "supported stub must not launch if a sibling fails pre-flight validation");
 
     await assert.rejects(
       () =>
