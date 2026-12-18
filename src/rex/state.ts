@@ -461,6 +461,9 @@ export interface PeerRequestRecord {
   transcriptConfidence: "exact" | "inferred" | "none";
   preSendCursor?: Record<string, unknown> | null;
   replyFilePath: string;
+  readOnlyMode?: "enforced_by_lease" | "advisory" | "off";
+  server?: string;
+  isRemoteServer?: boolean;
   status: RequestLifecycleStatus;
   fidelity?: "file_drop" | "structured_transcript" | "screen_advisory";
   replyMarkdown?: string;
@@ -501,4 +504,146 @@ export function listRequestRecords(env?: NodeJS.ProcessEnv): PeerRequestRecord[]
     .map((f) => readJsonIfExists<PeerRequestRecord>(join(dir, f)))
     .filter((r): r is PeerRequestRecord => Boolean(r))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+// ============================================================================
+// 5. Named Pane Aliases (`aliases.json`, `@name` mention registry)
+// ============================================================================
+
+const ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const RESERVED_ALIASES = new Set(["all", "self", "local", "new"]);
+
+export interface PaneAliasRecord {
+  alias: string;
+  blockId: string;
+  serverInstanceId: string;
+  hostId: string;
+  server?: string;
+  harness?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AliasStoreFile {
+  aliases: PaneAliasRecord[];
+}
+
+export function normalizeAliasName(raw: string): string {
+  const stripped = raw.trim().replace(/^@+/, "").toLowerCase();
+  if (!stripped || !ALIAS_RE.test(stripped) || RESERVED_ALIASES.has(stripped)) {
+    throw new Error(
+      `Invalid alias "${raw}". Use 1-32 alphanumeric, hyphen, or underscore characters (e.g. @reviewer, @backend-api); reserved names (${[...RESERVED_ALIASES].join(", ")}) are disallowed.`,
+    );
+  }
+  return stripped;
+}
+
+export async function setPaneAlias(
+  input: {
+    alias: string;
+    blockId: string;
+    serverInstanceId: string;
+    hostId: string;
+    server?: string;
+    harness?: string;
+  },
+  env?: NodeJS.ProcessEnv,
+): Promise<PaneAliasRecord> {
+  const alias = normalizeAliasName(input.alias);
+  const root = getStateRoot(env);
+  const lockPath = join(root, "aliases.lock");
+  const storePath = join(root, "aliases.json");
+  const now = new Date().toISOString();
+
+  return withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<AliasStoreFile>(storePath) ?? { aliases: [] };
+    const existingIdx = raw.aliases.findIndex(
+      (a) => a.alias === alias && a.serverInstanceId === input.serverInstanceId,
+    );
+    const createdAt = existingIdx !== -1 ? raw.aliases[existingIdx]!.createdAt : now;
+    const record: PaneAliasRecord = {
+      alias,
+      blockId: input.blockId,
+      serverInstanceId: input.serverInstanceId,
+      hostId: input.hostId,
+      server: input.server,
+      harness: input.harness,
+      createdAt,
+      updatedAt: now,
+    };
+    if (existingIdx !== -1) {
+      raw.aliases[existingIdx] = record;
+    } else {
+      raw.aliases.push(record);
+    }
+    writePrivateJson(storePath, raw);
+    return record;
+  });
+}
+
+export async function removePaneAlias(
+  rawAlias: string,
+  filter?: { serverInstanceId?: string },
+  env?: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const alias = normalizeAliasName(rawAlias);
+  const root = getStateRoot(env);
+  const lockPath = join(root, "aliases.lock");
+  const storePath = join(root, "aliases.json");
+
+  return withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<AliasStoreFile>(storePath) ?? { aliases: [] };
+    const before = raw.aliases.length;
+    raw.aliases = raw.aliases.filter((a) => {
+      if (a.alias !== alias) return true;
+      if (filter?.serverInstanceId && a.serverInstanceId !== filter.serverInstanceId) return true;
+      return false;
+    });
+    if (raw.aliases.length !== before) {
+      writePrivateJson(storePath, raw);
+      return true;
+    }
+    return false;
+  });
+}
+
+export async function removeAliasesForBlock(
+  blockId: string,
+  serverInstanceId?: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "aliases.lock");
+  const storePath = join(root, "aliases.json");
+
+  return withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<AliasStoreFile>(storePath) ?? { aliases: [] };
+    const removed: string[] = [];
+    raw.aliases = raw.aliases.filter((a) => {
+      const matches =
+        a.blockId === blockId && (!serverInstanceId || a.serverInstanceId === serverInstanceId);
+      if (matches) {
+        removed.push(a.alias);
+        return false;
+      }
+      return true;
+    });
+    if (removed.length > 0) {
+      writePrivateJson(storePath, raw);
+    }
+    return removed;
+  });
+}
+
+export function listPaneAliases(
+  filter?: { serverInstanceId?: string; blockId?: string },
+  env?: NodeJS.ProcessEnv,
+): PaneAliasRecord[] {
+  const storePath = join(getStateRoot(env), "aliases.json");
+  const raw = readJsonIfExists<AliasStoreFile>(storePath) ?? { aliases: [] };
+  return raw.aliases.filter((a) => {
+    if (filter?.serverInstanceId && a.serverInstanceId !== filter.serverInstanceId) return false;
+    if (filter?.blockId && a.blockId !== filter.blockId) return false;
+    return true;
+  });
 }

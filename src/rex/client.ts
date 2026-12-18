@@ -93,6 +93,21 @@ export interface RexBlockModes {
   modes?: Array<{ name?: string; number?: number; enabled?: boolean }>;
 }
 
+export interface RexHostEntry {
+  label: string;
+  endpoint?: string;
+  address?: string;
+  this_machine?: boolean;
+  reached?: boolean;
+  host_id?: string;
+}
+
+export interface RexHostsResponse {
+  home?: RexHostEntry | null;
+  hosts?: RexHostEntry[];
+  warnings?: string[];
+}
+
 export interface NewPaneResult {
   window_id?: string;
   block_ids: string[];
@@ -100,6 +115,9 @@ export interface NewPaneResult {
 
 export interface RexClient {
   readonly binaryPath: string;
+  readonly server?: string;
+  listHosts?(): RexHostsResponse;
+  forServer?(server?: string): RexClient;
   whoami(): RexWhoami;
   listSessions(): RexSessionSummary[];
   listWindows(sessionId: string): RexWindowSummary[];
@@ -119,6 +137,7 @@ export interface RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
+    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult;
   openSplit(opts: {
@@ -129,6 +148,7 @@ export interface RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
+    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult;
   closeBlock(blockId: string): void;
@@ -195,17 +215,33 @@ export function resolveRexBinary(env: NodeJS.ProcessEnv = process.env): string {
 
 export class CliRexClient implements RexClient {
   readonly binaryPath: string;
+  readonly server?: string;
   private readonly timeoutMs: number;
+  private readonly env?: NodeJS.ProcessEnv;
 
-  constructor(opts?: { binaryPath?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }) {
+  constructor(opts?: { binaryPath?: string; server?: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }) {
     this.binaryPath = opts?.binaryPath ?? resolveRexBinary(opts?.env);
+    const trimmedServer = opts?.server?.trim();
+    this.server = trimmedServer && trimmedServer.toLowerCase() !== "local" ? trimmedServer : undefined;
     this.timeoutMs = opts?.timeoutMs ?? 10_000;
+    this.env = opts?.env;
   }
 
-  private runRaw(args: readonly string[], input?: string): string {
+  forServer(server?: string): CliRexClient {
+    return new CliRexClient({
+      binaryPath: this.binaryPath,
+      server,
+      timeoutMs: this.timeoutMs,
+      env: this.env,
+    });
+  }
+
+  private runRaw(args: readonly string[], input?: string, opts?: { omitServerFlag?: boolean }): string {
+    const finalArgs =
+      this.server && !opts?.omitServerFlag ? ["--server", this.server, ...args] : [...args];
     try {
       if (input !== undefined) {
-        const res = spawnSync(this.binaryPath, [...args], {
+        const res = spawnSync(this.binaryPath, finalArgs, {
           input,
           encoding: "utf8",
           timeout: this.timeoutMs,
@@ -220,7 +256,7 @@ export class CliRexClient implements RexClient {
         return res.stdout || "";
       }
 
-      return execFileSync(this.binaryPath, [...args], {
+      return execFileSync(this.binaryPath, finalArgs, {
         encoding: "utf8",
         timeout: this.timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
@@ -248,9 +284,13 @@ export class CliRexClient implements RexClient {
     }
   }
 
-  private runJson<T>(args: readonly string[]): T {
-    const out = this.runRaw(args).trim();
+  private runJson<T>(args: readonly string[], opts?: { omitServerFlag?: boolean }): T {
+    const out = this.runRaw(args, undefined, opts).trim();
     return JSON.parse(out) as T;
+  }
+
+  listHosts(): RexHostsResponse {
+    return this.runJson<RexHostsResponse>(["hosts", "--json"], { omitServerFlag: true });
   }
 
   whoami(): RexWhoami {
@@ -346,6 +386,7 @@ export class CliRexClient implements RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
+    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult {
     const args: string[] = ["window", "new", opts.name];
@@ -353,7 +394,7 @@ export class CliRexClient implements RexClient {
     args.push("-c", opts.cwd);
     args.push(`--focus=${opts.focus ? "true" : "false"}`);
     if (opts.keepOpen) args.push("--keep-open");
-    if (opts.command && opts.command.length > 0) {
+    if (opts.command && opts.command.length > 0 && !opts.useLoginShell) {
       args.push("--shell=none");
     }
     args.push("--json");
@@ -372,6 +413,7 @@ export class CliRexClient implements RexClient {
     label?: string;
     focus?: boolean;
     keepOpen?: boolean;
+    useLoginShell?: boolean;
     command?: readonly string[];
   }): NewPaneResult {
     const args: string[] = [
@@ -386,7 +428,7 @@ export class CliRexClient implements RexClient {
     if (opts.ratio !== undefined) args.push("--ratio", String(opts.ratio));
     if (opts.label) args.push("--label", opts.label);
     if (opts.keepOpen) args.push("--keep-open");
-    if (opts.command && opts.command.length > 0) {
+    if (opts.command && opts.command.length > 0 && !opts.useLoginShell) {
       args.push("--shell=none");
     }
     args.push("--json");

@@ -73,7 +73,8 @@ export async function fanoutPeers(
   const env = opts.env ?? process.env;
   const fanoutId = randomBytes(4).toString("hex");
   const mode = opts.mode ?? "pane";
-  const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  const isRemoteServer = mode === "pane" && Boolean(rex?.server);
+  const targetCwd = isRemoteServer ? opts.cwd?.trim() || "." : safeRealpath(opts.cwd || process.cwd());
   const permissionProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
   const subagents: SubagentPolicy = opts.subagents ?? "allow";
   const timeoutMs = opts.timeoutMs ?? 240_000;
@@ -86,9 +87,11 @@ export async function fanoutPeers(
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
     }
-    const bin = ad.resolveBinary(env);
-    if (!bin) {
-      throw new Error(`Harness "${ad.id}" (${ad.displayName}) is not installed on this machine`);
+    if (!isRemoteServer) {
+      const bin = ad.resolveBinary(env);
+      if (!bin) {
+        throw new Error(`Harness "${ad.id}" (${ad.displayName}) is not installed on this machine`);
+      }
     }
     if (mode === "headless" && !ad.buildHeadlessExec) {
       throw new Error(`Harness "${ad.id}" (${ad.displayName}) does not support --headless execution`);
@@ -99,12 +102,14 @@ export async function fanoutPeers(
       );
     }
   }
-  assertWithinLaunchScope(
-    targetCwd,
-    opts.harnesses.join(","),
-    opts.allowCrossRepo,
-    mode === "headless" ? "run headless" : "spawn",
-  );
+  if (!isRemoteServer) {
+    assertWithinLaunchScope(
+      targetCwd,
+      opts.harnesses.join(","),
+      opts.allowCrossRepo,
+      mode === "headless" ? "run headless" : "spawn",
+    );
+  }
 
   if (mode === "headless") {
     const runs = await Promise.all(
@@ -229,10 +234,10 @@ export async function fanoutPeers(
         env,
       });
 
-      if (idx === 0) {
+      if (!firstBlockId) {
         sharedWindowId = sp.windowId;
         firstBlockId = sp.blockId;
-      } else if (idx === 1) {
+      } else if (!secondBlockId) {
         secondBlockId = sp.blockId;
       }
 
@@ -282,7 +287,7 @@ export async function fanoutPeers(
           prompt: opts.prompt,
           readOnly: permissionProfile === "read-only",
           subagents,
-          allowCrossRepo: opts.allowCrossRepo,
+          allowCrossRepo: isRemoteServer || opts.allowCrossRepo,
           waitReplyMs: timeoutMs,
           redact: opts.redact,
           env,

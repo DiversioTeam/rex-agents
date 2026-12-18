@@ -6,6 +6,7 @@ export * from "./core/fanout.js";
 export * from "./core/peek.js";
 export * from "./core/setup.js";
 export * from "./core/spawn.js";
+export * from "./mcp/server.js";
 export * from "./rex/client.js";
 export * from "./rex/osc.js";
 export * from "./rex/state.js";

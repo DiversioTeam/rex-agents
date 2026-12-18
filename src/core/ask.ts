@@ -50,6 +50,12 @@ export interface AskOutcome {
   resumeCommand?: string;
 }
 
+function formatHostCliFlag(server?: string): string {
+  if (!server) return "";
+  const safe = /^[A-Za-z0-9._:@-]+$/.test(server) ? server : JSON.stringify(server);
+  return ` --host ${safe}`;
+}
+
 export function buildReplySentinel(requestId: string): string {
   return `<!-- REX_AGENTS_EOF:${requestId} -->`;
 }
@@ -59,7 +65,8 @@ export function buildPeerRequestEnvelope(opts: {
   callerHarness: string;
   callerBlockId: string | null;
   targetHarness: string;
-  replyFilePath: string;
+  replyFilePath?: string;
+  isRemoteServer?: boolean;
   depth: number;
   maxDepth: number;
   chain: readonly string[];
@@ -91,9 +98,15 @@ export function buildPeerRequestEnvelope(opts: {
     );
   }
 
-  directives.push(
-    `REPLY DELIVERY: You may either write your complete markdown answer to \`${opts.replyFilePath}\` ending with \`${sentinel}\` on its own final line (preferred when file writes are permitted), OR output your complete markdown answer directly in your final chat response.`,
-  );
+  if (opts.isRemoteServer || !opts.replyFilePath) {
+    directives.push(
+      `REPLY DELIVERY: Output your complete markdown answer directly in your final chat response, ending with \`${sentinel}\` on its own final line.`,
+    );
+  } else {
+    directives.push(
+      `REPLY DELIVERY: You may either write your complete markdown answer to \`${opts.replyFilePath}\` ending with \`${sentinel}\` on its own final line (preferred when file writes are permitted), OR output your complete markdown answer directly in your final chat response.`,
+    );
+  }
 
   // Always start with a fixed bracket literal so prompts starting with `/`, `!`, `#`, or `@`
   // are never interpreted as TUI slash/shell commands.
@@ -120,6 +133,7 @@ function parseDepthAndChain(env: NodeJS.ProcessEnv): { depth: number; maxDepth: 
 function isReadOnlyEnforcedByActiveLease(peer: DiscoveredAgentPane): boolean {
   const lease = peer.lease;
   if (!lease || lease.readOnlyEnforced !== true) return false;
+  if (peer.server) return false;
   if (lease.harness !== peer.harness) return false;
   if (!lease.spawnedPid || lease.spawnedPid !== peer.harnessPid) return false;
   if (peer.privilege === "bypass") return false;
@@ -138,11 +152,18 @@ function verifySendableNow(
   peer: DiscoveredAgentPane,
   opts: { forceSend?: boolean },
 ): { ok: true } | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
-  if (peer.isForeignHost || peer.isRemoteSsh) {
+  if (peer.isRemoteSsh) {
     return {
       ok: false,
       permanent: true,
-      reason: `Target ${peer.blockId} runs on a foreign/SSH host; cross-host PTY delivery is disabled.`,
+      reason: `Target ${peer.blockId} runs inside an interactive SSH shell; cross-host PTY delivery requires --host <rex-host>.`,
+    };
+  }
+  if (peer.isForeignHost && !rex.server) {
+    return {
+      ok: false,
+      permanent: true,
+      reason: `Target ${peer.blockId} belongs to a foreign Rex host; pass --host <label> to target that server explicitly.`,
     };
   }
 
@@ -314,6 +335,7 @@ export async function askPeer(
     env,
   );
 
+  const isRemoteServer = Boolean(rex.server);
   let record: PeerRequestRecord = {
     requestId,
     callerBlockId: discovery.callerBlockId,
@@ -325,6 +347,9 @@ export async function askPeer(
     transcriptConfidence: peer.transcript.confidence,
     preSendCursor: null,
     replyFilePath,
+    readOnlyMode,
+    server: rex.server,
+    isRemoteServer,
     status: "queued",
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -402,7 +427,8 @@ export async function askPeer(
       callerHarness: sanitizeSingleLine(callerPane?.harness || "peer", 32),
       callerBlockId: discovery.callerBlockId,
       targetHarness: peer.harness,
-      replyFilePath,
+      replyFilePath: isRemoteServer ? undefined : replyFilePath,
+      isRemoteServer,
       depth: depth + 1,
       maxDepth: effectiveMaxDepth,
       chain: nextChain,
@@ -422,6 +448,7 @@ export async function askPeer(
     };
     saveRequestRecord(record, env);
 
+    const hostFlag = formatHostCliFlag(rex.server);
     if (opts.noWait) {
       return {
         requestId,
@@ -430,7 +457,7 @@ export async function askPeer(
         targetHarness: peer.harness,
         targetCwd: peer.cwd,
         readOnlyMode,
-        resumeCommand: `rex-agents wait ${requestId} --for 180`,
+        resumeCommand: `rex-agents wait ${requestId}${hostFlag} --for 180`,
       };
     }
 
@@ -459,12 +486,17 @@ export async function waitForPeerRequest(
   if (!record) {
     throw new Error(`Unknown request_id "${requestId}"`);
   }
+  const savedReadOnlyMode = record.readOnlyMode ?? "advisory";
   if (record.status === "completed" && record.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(record, "advisory", opts?.redact);
+    return formatCompletedOutcome(record, savedReadOnlyMode, opts?.redact);
   }
-  return pollRequestUntilSettled(rex, registry, record, {
+  const effectiveRex =
+    record.server && rex.server !== record.server && rex.forServer
+      ? rex.forServer(record.server)
+      : rex;
+  return pollRequestUntilSettled(effectiveRex, registry, record, {
     waitMs: opts?.waitMs ?? 180_000,
-    readOnlyMode: "advisory",
+    readOnlyMode: savedReadOnlyMode,
     redact: opts?.redact,
     env,
   });
@@ -478,21 +510,23 @@ export function getPeerRequestResult(
   if (!record) {
     throw new Error(`Unknown request_id "${requestId}"`);
   }
+  const savedReadOnlyMode = record.readOnlyMode ?? "advisory";
   if (record.status === "completed" && record.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(record, "advisory", opts?.redact);
+    return formatCompletedOutcome(record, savedReadOnlyMode, opts?.redact);
   }
+  const hostFlag = formatHostCliFlag(record.server);
   return {
     requestId: record.requestId,
     status: record.status,
     targetBlockId: record.targetBlockId,
     targetHarness: record.targetHarness,
     targetCwd: record.targetCwd,
-    readOnlyMode: "advisory",
+    readOnlyMode: savedReadOnlyMode,
     blockedKind: record.blockedKind,
     error: record.error,
     resumeCommand:
       record.status === "delivered" || record.status === "running" || record.status === "timed_out"
-        ? `rex-agents wait ${record.requestId} --for 180`
+        ? `rex-agents wait ${record.requestId}${hostFlag} --for 180`
         : undefined,
   };
 }
@@ -609,6 +643,56 @@ async function pollRequestUntilSettled(
       (st.isResting || st.rootState === "error" || adapter.capabilities.osc7501Support === "none") &&
       st.activeChildTasks.length === 0 &&
       restingStreak >= 2;
+
+    // 0. Remote Rex server completion: local reply drop files & JSONL logs aren't on the remote machine,
+    // so capture the remote pane once OSC 7501 settles (or sentinel appears on screen after the prompt).
+    if (record.isRemoteServer) {
+      if (st.rootState === "error" && sawWorkingTransition && isQuiescent) {
+        record = {
+          ...record,
+          status: "failed",
+          error: `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+        };
+        saveRequestRecord(record, opts.env);
+        return {
+          requestId: record.requestId,
+          status: "failed",
+          targetBlockId: record.targetBlockId,
+          targetHarness: record.targetHarness,
+          targetCwd: record.targetCwd,
+          readOnlyMode: opts.readOnlyMode,
+          error: record.error,
+        };
+      }
+      if (isQuiescent) {
+        const rawScreen = stripTerminalControls(
+          rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 16_000 }),
+        );
+        const sentinel = buildReplySentinel(record.requestId);
+        const endMarker = "--- END PEER QUESTION ---";
+        const afterPromptIdx = rawScreen.lastIndexOf(endMarker);
+        let extracted =
+          afterPromptIdx !== -1 ? rawScreen.slice(afterPromptIdx + endMarker.length) : rawScreen;
+        const sentinelIdx =
+          afterPromptIdx !== -1 ? extracted.indexOf(sentinel) : extracted.lastIndexOf(sentinel);
+        const hasSentinel = sentinelIdx !== -1;
+        if (hasSentinel || sawWorkingTransition || Date.now() - sentAt > 2500) {
+          if (hasSentinel) {
+            extracted = extracted.slice(0, sentinelIdx);
+          }
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: "screen_advisory",
+            replyMarkdown: extracted.trim(),
+          };
+          saveRequestRecord(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      }
+      await new Promise((r) => setTimeout(r, 450));
+      continue;
+    }
 
     // 1. Primary completion check: explicit reply drop file!
     const fileReply = checkReplyDropFile(
@@ -747,6 +831,7 @@ async function pollRequestUntilSettled(
     status: "running",
   };
   saveRequestRecord(record, opts.env);
+  const hostFlag = formatHostCliFlag(record.server);
   return {
     requestId: record.requestId,
     status: "running",
@@ -754,6 +839,6 @@ async function pollRequestUntilSettled(
     targetHarness: record.targetHarness,
     targetCwd: record.targetCwd,
     readOnlyMode: opts.readOnlyMode,
-    resumeCommand: `rex-agents wait ${record.requestId} --for 180`,
+    resumeCommand: `rex-agents wait ${record.requestId}${hostFlag} --for 180`,
   };
 }

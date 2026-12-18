@@ -3,7 +3,13 @@ import { isShellProcessName } from "../adapters/helpers.js";
 import type { BlockInspectionSnapshot, HarnessCapabilities, TranscriptRef } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree, type EvaluatedStatusTree } from "../rex/osc.js";
-import { listActiveLeases, readPaneRegistration, type PaneLease } from "../rex/state.js";
+import {
+  listActiveLeases,
+  listPaneAliases,
+  normalizeAliasName,
+  readPaneRegistration,
+  type PaneLease,
+} from "../rex/state.js";
 import {
   detectPrivilegePosture,
   isWithinRepoScope,
@@ -11,10 +17,21 @@ import {
   type PrivilegePosture,
   type RepoScopeIdentity,
 } from "../security/policy.js";
-import { sanitizeSingleLine } from "../security/redact.js";
+import { redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
+
+function sanitizeHostError(err: unknown): string {
+  let raw = "Unknown error";
+  try {
+    raw = err instanceof Error ? String(err.message) : String(err);
+  } catch {
+    raw = "Unknown error";
+  }
+  return redactSecrets(stripTerminalControls(raw));
+}
 
 export interface DiscoveredAgentPane {
   hostId: string;
+  server?: string;
   isForeignHost: boolean;
   isRemoteSsh: boolean;
   sessionId: string;
@@ -24,6 +41,7 @@ export interface DiscoveredAgentPane {
   isFocusedByUser: boolean;
   blockId: string;
   blockLabel: string;
+  aliases?: string[];
   harness: string;
   displayName: string;
   harnessPid: number;
@@ -52,9 +70,16 @@ export interface DiscoveryResult {
   callerWindowId: string | null;
   callerSessionId: string | null;
   callerHostId: string;
+  server?: string;
   serverInstanceId: string;
   callerRepo: RepoScopeIdentity;
   agents: DiscoveredAgentPane[];
+}
+
+export interface MultiHostDiscoveryResult {
+  agents: DiscoveredAgentPane[];
+  hostResults: Array<{ host: string; serverInstanceId: string; hostId: string; agentCount: number }>;
+  hostErrors: Array<{ host: string; error: string }>;
 }
 
 export interface DiscoverOptions {
@@ -91,10 +116,11 @@ export function discoverAgents(
   opts: DiscoverOptions = {},
 ): DiscoveryResult {
   const env = opts.env ?? process.env;
+  const isRemoteServer = Boolean(rex.server);
   const who = rex.whoami();
-  const callerBlockId = env.REX_BLOCK?.trim() || who.block_id || null;
-  const callerSessionId = who.session_id || null;
-  const callerWindowId = who.window_id || null;
+  const callerBlockId = isRemoteServer ? null : env.REX_BLOCK?.trim() || who.block_id || null;
+  const callerSessionId = isRemoteServer ? null : who.session_id || null;
+  const callerWindowId = isRemoteServer ? null : who.window_id || null;
   const callerRepo = resolveRepoScope(opts.cwdFilter || process.cwd());
 
   const allSessions = rex.listSessions();
@@ -109,6 +135,14 @@ export function discoverAgents(
   const leaseByBlock = new Map<string, PaneLease>();
   for (const l of activeLeases) {
     if (l.blockId) leaseByBlock.set(l.blockId, l);
+  }
+
+  const activeAliases = listPaneAliases({ serverInstanceId: who.instance_id }, env);
+  const aliasesByBlock = new Map<string, string[]>();
+  for (const al of activeAliases) {
+    const list = aliasesByBlock.get(al.blockId) ?? [];
+    list.push(al.alias);
+    aliasesByBlock.set(al.blockId, list);
   }
 
   const agents: DiscoveredAgentPane[] = [];
@@ -136,7 +170,7 @@ export function discoverAgents(
     for (const blk of rex.listBlocks(sess.session_id)) {
       if (blk.creator_name && !blk.creator_name.includes("terminal")) continue;
       const blockHostId = blk.host_id || who.host_id;
-      const isForeignHost = blockHostId !== who.host_id;
+      const isForeignHost = isRemoteServer || blockHostId !== who.host_id;
 
       let proc;
       let statusRecords;
@@ -213,8 +247,9 @@ export function discoverAgents(
         Boolean(paneCwd) &&
         isWithinRepoScope(callerRepo, targetRepo, { allowCrossRepo: false, allowSiblingWorktrees: true });
 
+      const effectiveAllowCrossRepo = isRemoteServer || Boolean(opts.allowCrossRepo);
       if (
-        !opts.allowCrossRepo &&
+        !effectiveAllowCrossRepo &&
         !isWithinRepoScope(callerRepo, targetRepo, {
           allowCrossRepo: false,
           allowSiblingWorktrees: opts.allowSiblingWorktrees ?? true,
@@ -249,7 +284,7 @@ export function discoverAgents(
       if (statusTree.isBlocked) derivedState = "blocked";
 
       const isReadyToReceive =
-        !isForeignHost &&
+        (!isForeignHost || isRemoteServer) &&
         !detected.isRemoteSsh &&
         detected.isForegroundItself &&
         !statusTree.isBlocked &&
@@ -263,9 +298,11 @@ export function discoverAgents(
         (blk.label?.startsWith("rex-agents:")
           ? activeLeases.find((l) => l.labelTag === blk.label) ?? null
           : null);
+      const paneAliases = aliasesByBlock.get(blk.block_id) ?? [];
 
       agents.push({
         hostId: blockHostId,
+        server: rex.server,
         isForeignHost,
         isRemoteSsh: Boolean(detected.isRemoteSsh),
         sessionId: sess.session_id,
@@ -275,6 +312,7 @@ export function discoverAgents(
         isFocusedByUser: focusedBlockIds.has(blk.block_id),
         blockId: blk.block_id,
         blockLabel: sanitizeSingleLine(blk.label, 80),
+        aliases: paneAliases,
         harness: matchedAdapter.id,
         displayName: matchedAdapter.displayName,
         harnessPid: detected.harnessPid,
@@ -305,6 +343,7 @@ export function discoverAgents(
     callerWindowId,
     callerSessionId,
     callerHostId: who.host_id,
+    server: rex.server,
     serverInstanceId: who.instance_id,
     callerRepo,
     agents,
@@ -312,13 +351,86 @@ export function discoverAgents(
 }
 
 /**
+ * Discover live agent panes across the local Rex server and all configured remote Rex hosts
+ * (`rex hosts --json`), isolating unreachable hosts into `hostErrors`.
+ */
+export function discoverAgentsAcrossHosts(
+  localRex: RexClient,
+  registry: AdapterRegistry,
+  opts: DiscoverOptions = {},
+): MultiHostDiscoveryResult {
+  const agents: DiscoveredAgentPane[] = [];
+  const hostResults: MultiHostDiscoveryResult["hostResults"] = [];
+  const hostErrors: MultiHostDiscoveryResult["hostErrors"] = [];
+  const seenServerInstances = new Set<string>();
+
+  try {
+    const localDisc = discoverAgents(localRex, registry, opts);
+    seenServerInstances.add(localDisc.serverInstanceId);
+    agents.push(...localDisc.agents);
+    hostResults.push({
+      host: "local",
+      serverInstanceId: localDisc.serverInstanceId,
+      hostId: localDisc.callerHostId,
+      agentCount: localDisc.agents.length,
+    });
+  } catch (err: unknown) {
+    hostErrors.push({ host: "local", error: sanitizeHostError(err) });
+  }
+
+  let hostsResp;
+  try {
+    hostsResp = localRex.listHosts?.();
+  } catch (err: unknown) {
+    hostErrors.push({ host: "hosts", error: sanitizeHostError(err) });
+  }
+
+  const remoteLabels: string[] = [];
+  const seenLabels = new Set<string>();
+  for (const h of hostsResp?.hosts ?? []) {
+    const label = h.label?.trim();
+    if (!label || h.this_machine || seenLabels.has(label)) continue;
+    seenLabels.add(label);
+    remoteLabels.push(label);
+  }
+
+  if (localRex.forServer) {
+    for (const label of remoteLabels) {
+      try {
+        const remoteClient = localRex.forServer(label);
+        const remoteDisc = discoverAgents(remoteClient, registry, {
+          ...opts,
+          sessionId: opts.sessionId ?? "all",
+          allowCrossRepo: true,
+        });
+        if (seenServerInstances.has(remoteDisc.serverInstanceId)) continue;
+        seenServerInstances.add(remoteDisc.serverInstanceId);
+        agents.push(...remoteDisc.agents);
+        hostResults.push({
+          host: label,
+          serverInstanceId: remoteDisc.serverInstanceId,
+          hostId: remoteDisc.callerHostId,
+          agentCount: remoteDisc.agents.length,
+        });
+      } catch (err: unknown) {
+        hostErrors.push({ host: label, error: sanitizeHostError(err) });
+      }
+    }
+  }
+
+  return { agents, hostResults, hostErrors };
+}
+
+/**
  * Resolve a target selector to a single non-self peer pane with zero fuzzy guessing.
  *
  * Resolution hierarchy:
+ * 0. `@alias` mention (registered alias in `aliases.json`, then exact `@alias` / `alias` window label)
  * 1. Exact `block:<uuid>`
- * 2. Unique block ID suffix (>= 6 characters)
- * 3. Exact or unique case-insensitive `windowLabel` substring
+ * 2. Exact registered alias (without leading `@`)
+ * 3. Unique block ID suffix (>= 6 characters)
  * 4. Harness ID/alias: prefers a unique peer in the caller's own window, else unique in scope
+ * 5. Exact or unique case-insensitive `windowLabel` / title substring
  */
 export function resolveTargetPeer(
   discovery: DiscoveryResult,
@@ -334,7 +446,32 @@ export function resolveTargetPeer(
     throw new Error(`Refusing to target caller's own pane (${discovery.callerBlockId})`);
   }
 
+  const callerPane = discovery.agents.find((a) => a.isCaller);
   const peers = discovery.agents.filter((a) => !a.isCaller);
+
+  // 0. Explicit `@alias` mention!
+  if (query.startsWith("@")) {
+    const alias = normalizeAliasName(query);
+    if (callerPane?.aliases?.includes(alias)) {
+      throw new Error(`Refusing to target caller's own pane (@${alias} -> ${callerPane.blockId})`);
+    }
+    const aliasHits = peers.filter((p) => p.aliases?.includes(alias));
+    if (aliasHits.length === 1) return aliasHits[0]!;
+    if (aliasHits.length > 1) throw new AmbiguousTargetError(query, aliasHits);
+
+    // Fallback: exact window label matching `@alias` or `alias` (case-insensitive).
+    const qLower = query.toLowerCase();
+    const labelHits = peers.filter(
+      (p) => p.windowLabel.toLowerCase() === qLower || p.windowLabel.toLowerCase() === alias,
+    );
+    if (labelHits.length === 1) return labelHits[0]!;
+    if (labelHits.length > 1) throw new AmbiguousTargetError(query, labelHits);
+
+    throw new Error(
+      `No peer agent matched alias "@${alias}". Run \`rex-agents alias list\` or \`rex-agents list\` to see active aliases and panes.`,
+    );
+  }
+
   if (peers.length === 0) {
     throw new Error(
       "No peer agent panes found in the current scope. Run `rex-agents list --session all --allow-cross-repo` to inspect other sessions/repos, or use `rex-agents spawn <harness>` / `ask new:<harness>`.",
@@ -345,7 +482,16 @@ export function resolveTargetPeer(
   const exactBlock = peers.filter((p) => p.blockId === query);
   if (exactBlock.length === 1) return exactBlock[0]!;
 
-  // 2. Block ID suffix (>= 6 chars).
+  // 2. Exact registered alias (without leading `@`).
+  const qLower = query.toLowerCase();
+  if (callerPane?.aliases?.includes(qLower)) {
+    throw new Error(`Refusing to target caller's own pane (@${qLower} -> ${callerPane.blockId})`);
+  }
+  const bareAliasHits = peers.filter((p) => p.aliases?.includes(qLower));
+  if (bareAliasHits.length === 1) return bareAliasHits[0]!;
+  if (bareAliasHits.length > 1) throw new AmbiguousTargetError(query, bareAliasHits);
+
+  // 3. Block ID suffix (>= 6 chars).
   const normalizedSuffix = query.startsWith("block:") ? query.slice(6) : query;
   if (/^[0-9a-f-]{6,}$/i.test(normalizedSuffix)) {
     const suffixHits = peers.filter((p) => p.blockId.toLowerCase().endsWith(normalizedSuffix.toLowerCase()));
@@ -353,7 +499,7 @@ export function resolveTargetPeer(
     if (suffixHits.length > 1) throw new AmbiguousTargetError(query, suffixHits);
   }
 
-  // 3. Harness ID or alias.
+  // 4. Harness ID or alias.
   const adapterMatch = registry.get(query);
   if (adapterMatch) {
     const harnessPeers = peers.filter((p) => p.harness === adapterMatch.id);
@@ -368,8 +514,7 @@ export function resolveTargetPeer(
     }
   }
 
-  // 4. Window label exact match, then unique case-insensitive substring.
-  const qLower = query.toLowerCase();
+  // 5. Window label exact match, then unique case-insensitive substring.
   const exactWindow = peers.filter((p) => p.windowLabel.toLowerCase() === qLower);
   if (exactWindow.length === 1) return exactWindow[0]!;
   if (exactWindow.length > 1) throw new AmbiguousTargetError(query, exactWindow);
@@ -383,6 +528,6 @@ export function resolveTargetPeer(
   if (subWindow.length > 1) throw new AmbiguousTargetError(query, subWindow);
 
   throw new Error(
-    `No peer agent matched "${query}". Run \`rex-agents list\` to see active block IDs and window labels.`,
+    `No peer agent matched "${query}". Run \`rex-agents list\` to see active block IDs, aliases, and window labels.`,
   );
 }

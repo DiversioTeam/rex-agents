@@ -1,0 +1,767 @@
+import { createInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "../adapters/helpers.js";
+import type { AdapterRegistry } from "../adapters/registry.js";
+import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
+import { askPeer, getPeerRequestResult, waitForPeerRequest } from "../core/ask.js";
+import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "../core/discovery.js";
+import { fanoutPeers } from "../core/fanout.js";
+import { peekPeer } from "../core/peek.js";
+import {
+  closeLeasedPanes,
+  formatSanitizedError,
+  runHeadlessPeer,
+  spawnPeerInRex,
+} from "../core/spawn.js";
+import type { RexClient } from "../rex/client.js";
+import {
+  listPaneAliases,
+  normalizeAliasName,
+  removePaneAlias,
+  setPaneAlias,
+} from "../rex/state.js";
+
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpServerDeps {
+  registry: AdapterRegistry;
+  getRex: (server?: string) => RexClient;
+  version: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "list_agents",
+    description:
+      "Discover live AI coding agent panes (Claude Code, Codex, Antigravity CLI, Pi, OpenCode, Aider) in Rex, including state, @aliases, transcript confidence, and privilege posture.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        host: {
+          type: "string",
+          description: "Optional Rex host label/address, or 'all' to scan local + all remote hosts from `rex hosts`.",
+        },
+        session: { type: "string", description: "Rex session ID/label or 'all' (default 'all')." },
+        harness: { type: "string", description: "Optional harness filter (e.g. 'claude', 'codex', 'agy', 'pi')." },
+        cwd: { type: "string", description: "Optional working directory scope override." },
+        idle_only: { type: "boolean", description: "Return only panes ready to receive prompts." },
+        allow_cross_repo: { type: "boolean", description: "Include panes outside the current repository scope." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "peek_agent",
+    description:
+      "Read recent turns from a peer agent pane without interrupting it or touching its terminal input buffer. Accepts @alias, block:<id>, harness name, or unique window label.",
+    inputSchema: {
+      type: "object",
+      required: ["target"],
+      properties: {
+        target: { type: "string", description: "Peer selector (@alias, block:<uuid>, harness, or unique window label)." },
+        turns: { type: "integer", minimum: 1, maximum: 50, description: "Number of recent turns (default 6)." },
+        search: { type: "string", description: "Optional case-insensitive regex to filter turns." },
+        host: { type: "string", description: "Optional remote Rex host label/address." },
+        allow_screen: { type: "boolean", description: "Allow advisory screen capture fallback when structured transcripts are unavailable." },
+        allow_cross_repo: { type: "boolean", description: "Allow peeking panes outside the current repo." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ask_agent",
+    description:
+      "Send a collision-free question to an existing peer pane (@alias, block:<id>, window label) OR spawn an ephemeral fresh peer ('new:<harness>'). Defaults to read-only.",
+    inputSchema: {
+      type: "object",
+      required: ["target", "prompt"],
+      properties: {
+        target: { type: "string", description: "Existing peer selector (@alias, block:<uuid>, label) or 'new:<harness>'." },
+        prompt: { type: "string", description: "Question or task prompt for the peer." },
+        host: { type: "string", description: "Optional remote Rex host label/address (pane mode only)." },
+        read_only: { type: "boolean", description: "Request read-only/plan mode (default true)." },
+        allow_actions: { type: "boolean", description: "Permit file edits/actions (default false)." },
+        dangerous: {
+          type: "boolean",
+          description: "Opt-in autonomous/bypass-approvals mode for 'new:<harness>' ONLY. Confirm with user once first; never combine with read_only.",
+        },
+        subagents: { type: "string", enum: ["allow", "encourage", "forbid"], description: "Callee subagent guidance." },
+        headless: { type: "boolean", description: "For 'new:<harness>', run detached headless instead of a Rex pane." },
+        keep: { type: "boolean", description: "For 'new:<harness>' pane mode, keep the pane open after completion." },
+        model: { type: "string", description: "Optional model override for 'new:<harness>'." },
+        cwd: { type: "string", description: "Optional working directory for 'new:<harness>'." },
+        wait_seconds: { type: "number", minimum: 1, maximum: 600, description: "Bounded wait timeout in seconds (default 240)." },
+        no_wait: { type: "boolean", description: "Return immediately after delivery with a resumable request_id." },
+        allow_cross_repo: { type: "boolean", description: "Allow cross-repository targeting." },
+        allow_privileged_target: { type: "boolean", description: "Explicit opt-in to send action requests to an unleased bypass-permissions pane." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "wait_request",
+    description: "Resume waiting for an in-flight peer request returned by ask_agent.",
+    inputSchema: {
+      type: "object",
+      required: ["request_id"],
+      properties: {
+        request_id: { type: "string", description: "Request ID returned by ask_agent." },
+        wait_seconds: { type: "number", minimum: 1, maximum: 600, description: "Seconds to wait (default 180)." },
+        host: { type: "string", description: "Optional Rex host override." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "get_result",
+    description: "Fetch the stored result or current status of a peer request by request_id.",
+    inputSchema: {
+      type: "object",
+      required: ["request_id"],
+      properties: {
+        request_id: { type: "string", description: "Request ID returned by ask_agent." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "fanout_agents",
+    description:
+      "Consult multiple AI harnesses in parallel in a dedicated unfocused Rex tab (or headless processes) and return structured per-harness replies. Defaults to read-only.",
+    inputSchema: {
+      type: "object",
+      required: ["harnesses", "prompt"],
+      properties: {
+        harnesses: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          description: "List of harness IDs (e.g. ['claude', 'codex', 'agy']).",
+        },
+        prompt: { type: "string", description: "Prompt delivered to every peer." },
+        mode: { type: "string", enum: ["pane", "headless"], description: "Execution mode (default 'pane')." },
+        host: { type: "string", description: "Optional remote Rex host label/address (pane mode only)." },
+        cwd: { type: "string", description: "Optional working directory." },
+        permission_profile: {
+          type: "string",
+          enum: ["read-only", "default", "dangerous"],
+          description: "Permission profile (default 'read-only'; 'dangerous' requires explicit user confirmation).",
+        },
+        subagents: { type: "string", enum: ["allow", "encourage", "forbid"] },
+        keep: { type: "boolean", description: "Keep panes open after completion." },
+        allow_cross_repo: { type: "boolean" },
+        wait_seconds: { type: "number", minimum: 1, maximum: 600 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spawn_agent",
+    description:
+      "Spawn a persistent leased peer agent pane in Rex, optionally registering a friendly @alias for subsequent peek/ask/close calls.",
+    inputSchema: {
+      type: "object",
+      required: ["harness"],
+      properties: {
+        harness: { type: "string", description: "Harness ID (claude, codex, agy, pi, opencode, aider, or declarative adapter)." },
+        alias: { type: "string", description: "Optional friendly alias (e.g. '@reviewer' or 'reviewer')." },
+        window_name: { type: "string", description: "Optional Rex window/tab name." },
+        split: { type: "string", enum: ["right", "left", "above", "below"], description: "Optional split direction relative to current pane." },
+        cwd: { type: "string", description: "Optional working directory." },
+        host: { type: "string", description: "Optional remote Rex host label/address." },
+        permission_profile: { type: "string", enum: ["read-only", "default", "dangerous"] },
+        subagents: { type: "string", enum: ["allow", "encourage", "forbid"] },
+        model: { type: "string" },
+        ephemeral: { type: "boolean" },
+        allow_cross_repo: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "close_agents",
+    description:
+      "Safely close leased rex-agents panes by block_id or @alias (or all panes leased by this caller). Refuses to close unleased human-owned panes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        targets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of block IDs or @aliases to close.",
+        },
+        only_mine: { type: "boolean", description: "Close only leases owned by the current caller pane." },
+        host: { type: "string", description: "Optional remote Rex host label/address." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "manage_alias",
+    description: "Set, list, or remove friendly @name pane aliases (e.g. '@reviewer', '@backend') on the target Rex server.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["set", "list", "remove"] },
+        alias: { type: "string", description: "Alias name for set/remove (e.g. '@reviewer')." },
+        target: { type: "string", description: "Target pane for set ('self', block:<id>, harness, or window label; defaults to 'self')." },
+        host: { type: "string", description: "Optional remote Rex host label/address." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_adapters",
+    description:
+      "List all built-in and declarative harness adapters, installation status, capabilities, and effective interactive/headless --dangerous flags.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "list_hosts",
+    description: "List the local Rex server and all configured remote Rex hosts from `rex hosts --json`.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+];
+
+function asString(val: unknown): string | undefined {
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+}
+
+function asBool(val: unknown): boolean | undefined {
+  return typeof val === "boolean" ? val : undefined;
+}
+
+function asNum(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function asSubagents(val: unknown): SubagentPolicy {
+  if (val === "encourage" || val === "forbid" || val === "allow") return val;
+  if (val !== undefined) throw new Error(`Invalid subagents policy "${String(val)}"`);
+  return "allow";
+}
+
+function asProfile(val: unknown, fallback: PermissionProfile): PermissionProfile {
+  if (val === "read-only" || val === "default" || val === "dangerous") return val;
+  if (val !== undefined) throw new Error(`Invalid permission_profile "${String(val)}"`);
+  return fallback;
+}
+
+function assertSingleHost(host: string | undefined, toolName: string): string | undefined {
+  if (host && host.toLowerCase() === "all") {
+    throw new Error(`${toolName} targets one Rex server at a time; pass a specific host label or omit host.`);
+  }
+  return host;
+}
+
+export function buildMcpClientConfigSnippet(command = "rex-agents"): Record<string, unknown> {
+  return {
+    mcpServers: {
+      "rex-agents": {
+        command,
+        args: ["mcp"],
+      },
+    },
+  };
+}
+
+export function createMcpDispatcher(deps: McpServerDeps): (req: JsonRpcRequest) => Promise<JsonRpcResponse | null> {
+  const env = deps.env ?? process.env;
+
+  async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+    if (name === "list_adapters") {
+      return {
+        adapters: deps.registry.list().map((a) => {
+          const bin = a.resolveBinary(env);
+          const declared = a.capabilities.dangerousMode;
+          const dangerousMode = declared
+            ? (() => {
+                const ri = resolveDangerousModeFlags({
+                  adapterId: a.id,
+                  defaultFlags: declared.interactiveFlags,
+                  env,
+                });
+                const rh = resolveDangerousModeFlags({
+                  adapterId: a.id,
+                  defaultFlags: declared.headlessFlags,
+                  env,
+                });
+                return {
+                  ...declared,
+                  enforced: ri.flags.length > 0 || rh.flags.length > 0,
+                  interactiveFlags: ri.flags,
+                  headlessFlags: rh.flags,
+                  source: ri.source,
+                };
+              })()
+            : {
+                supported: false,
+                enforced: false,
+                interactiveFlags: [] as readonly string[],
+                headlessFlags: [] as readonly string[],
+                summary: "Adapter does not declare --dangerous mode support.",
+                envOverrideVar: getDangerousArgsEnvVar(a.id),
+                source: "unsupported" as const,
+              };
+          return {
+            id: a.id,
+            displayName: a.displayName,
+            aliases: a.aliases,
+            installed: Boolean(bin),
+            executable: bin ? [bin.executable, ...bin.prefixArgs].join(" ") : null,
+            capabilities: { ...a.capabilities, dangerousMode },
+          };
+        }),
+        warnings: deps.registry.warnings,
+      };
+    }
+
+    if (name === "list_hosts") {
+      const localRex = deps.getRex();
+      const who = localRex.whoami();
+      const hostsResp = localRex.listHosts?.() ?? { home: null, hosts: [], warnings: [] };
+      return {
+        local: {
+          hostId: who.host_id,
+          serverInstanceId: who.instance_id,
+          rexVersion: who.rex_version,
+          endpoint: who.endpoint,
+        },
+        ...hostsResp,
+      };
+    }
+
+    if (name === "get_result") {
+      const requestId = asString(args.request_id);
+      if (!requestId) throw new Error("get_result requires request_id");
+      return getPeerRequestResult(requestId, { env });
+    }
+
+    if (name === "list_agents") {
+      const host = asString(args.host);
+      const discoverOpts = {
+        sessionId: asString(args.session) ?? "all",
+        harnessFilter: asString(args.harness),
+        cwdFilter: asString(args.cwd),
+        idleOnly: asBool(args.idle_only),
+        allowCrossRepo: asBool(args.allow_cross_repo),
+        allowSiblingWorktrees: true,
+        includeSelf: true,
+        env,
+      };
+      if (host?.toLowerCase() === "all") {
+        return discoverAgentsAcrossHosts(deps.getRex(), deps.registry, discoverOpts);
+      }
+      return discoverAgents(deps.getRex(host), deps.registry, discoverOpts);
+    }
+
+    if (name === "peek_agent") {
+      const target = asString(args.target);
+      if (!target) throw new Error("peek_agent requires target");
+      const host = assertSingleHost(asString(args.host), "peek_agent");
+      return peekPeer(deps.getRex(host), deps.registry, {
+        target,
+        maxTurns: asNum(args.turns) ?? 6,
+        searchRegex: asString(args.search),
+        allowScreenFallback: asBool(args.allow_screen),
+        allowCrossRepo: asBool(args.allow_cross_repo),
+        sessionId: "all",
+        env,
+      });
+    }
+
+    if (name === "wait_request") {
+      const requestId = asString(args.request_id);
+      if (!requestId) throw new Error("wait_request requires request_id");
+      const host = assertSingleHost(asString(args.host), "wait_request");
+      const waitSec = asNum(args.wait_seconds) ?? 180;
+      return waitForPeerRequest(deps.getRex(host), deps.registry, requestId, {
+        waitMs: Math.max(1000, Math.round(waitSec * 1000)),
+        env,
+      });
+    }
+
+    if (name === "ask_agent") {
+      const target = asString(args.target);
+      const prompt = typeof args.prompt === "string" ? args.prompt : "";
+      if (!target || !prompt.trim()) throw new Error("ask_agent requires non-empty target and prompt");
+      const readOnly = asBool(args.read_only);
+      const allowActions = asBool(args.allow_actions);
+      const dangerous = asBool(args.dangerous);
+      if (dangerous && readOnly) {
+        throw new Error("Cannot combine dangerous=true with read_only=true.");
+      }
+      const subagents = asSubagents(args.subagents);
+      const waitMs = Math.max(1000, Math.round((asNum(args.wait_seconds) ?? 240) * 1000));
+      const host = assertSingleHost(asString(args.host), "ask_agent");
+
+      if (target.startsWith("new:")) {
+        const harness = target.slice(4).trim();
+        const profile: PermissionProfile = dangerous
+          ? "dangerous"
+          : readOnly
+            ? "read-only"
+            : allowActions
+              ? "default"
+              : "read-only";
+        if (asBool(args.headless)) {
+          if (host) {
+            throw new Error("Cannot combine host with headless=true; headless runs locally.");
+          }
+          return runHeadlessPeer(deps.registry, {
+            harness,
+            cwd: asString(args.cwd) ?? process.cwd(),
+            prompt,
+            model: asString(args.model),
+            permissionProfile: profile,
+            subagentPolicy: subagents,
+            allowCrossRepo: asBool(args.allow_cross_repo),
+            timeoutMs: waitMs,
+            env,
+          });
+        }
+        const rex = deps.getRex(host);
+        const keep = asBool(args.keep) ?? false;
+        const sp = await spawnPeerInRex(rex, deps.registry, {
+          harness,
+          cwd: asString(args.cwd),
+          model: asString(args.model),
+          permissionProfile: profile,
+          subagentPolicy: subagents,
+          ephemeral: !keep,
+          focus: false,
+          allowCrossRepo: asBool(args.allow_cross_repo),
+          initialPrompt: prompt,
+          waitReplyMs: waitMs,
+          noWait: asBool(args.no_wait),
+          env,
+        });
+        const outcome = sp.initialAskOutcome!;
+        if (!keep && outcome.status === "completed") {
+          await closeLeasedPanes(rex, { blockIds: [sp.blockId], env });
+        }
+        return {
+          spawnedBlockId: sp.blockId,
+          kept: keep || outcome.status !== "completed",
+          ...outcome,
+        };
+      }
+
+      if (dangerous) {
+        throw new Error(
+          "dangerous=true only applies when launching new peers ('new:<harness>', spawn_agent, or fanout_agents).",
+        );
+      }
+
+      return askPeer(deps.getRex(host), deps.registry, {
+        target,
+        prompt,
+        readOnly: allowActions ? false : readOnly !== undefined ? readOnly : undefined,
+        subagents,
+        allowCrossRepo: asBool(args.allow_cross_repo),
+        allowPrivilegedTarget: asBool(args.allow_privileged_target),
+        waitReplyMs: waitMs,
+        noWait: asBool(args.no_wait),
+        sessionId: "all",
+        env,
+      });
+    }
+
+    if (name === "fanout_agents") {
+      const harnessesRaw = args.harnesses;
+      if (!Array.isArray(harnessesRaw) || !harnessesRaw.every((h) => typeof h === "string" && h.trim().length > 0)) {
+        throw new Error("fanout_agents requires harnesses (non-empty array of harness IDs)");
+      }
+      const prompt = typeof args.prompt === "string" ? args.prompt : "";
+      if (!prompt.trim()) throw new Error("fanout_agents requires a non-empty prompt");
+      const mode = args.mode === "headless" ? "headless" : "pane";
+      const host = assertSingleHost(asString(args.host), "fanout_agents");
+      if (mode === "headless" && host) {
+        throw new Error("Cannot combine host with mode='headless'; headless runs locally.");
+      }
+      const permissionProfile = asProfile(args.permission_profile, "read-only");
+      const waitMs = Math.max(1000, Math.round((asNum(args.wait_seconds) ?? 240) * 1000));
+      return fanoutPeers(
+        mode === "headless" ? (null as unknown as RexClient) : deps.getRex(host),
+        deps.registry,
+        {
+          harnesses: harnessesRaw.map((h) => h.trim()),
+          prompt,
+          mode,
+          cwd: asString(args.cwd),
+          permissionProfile,
+          subagents: asSubagents(args.subagents),
+          keepPanes: asBool(args.keep),
+          allowCrossRepo: asBool(args.allow_cross_repo),
+          timeoutMs: waitMs,
+          env,
+        },
+      );
+    }
+
+    if (name === "spawn_agent") {
+      const harness = asString(args.harness);
+      if (!harness) throw new Error("spawn_agent requires harness");
+      const host = assertSingleHost(asString(args.host), "spawn_agent");
+      const rex = deps.getRex(host);
+      const splitDir = asString(args.split) as "right" | "left" | "above" | "below" | undefined;
+      if (splitDir && !["right", "left", "above", "below"].includes(splitDir)) {
+        throw new Error(`Invalid split direction "${splitDir}"`);
+      }
+      const who = rex.whoami();
+      const anchor = host ? undefined : env.REX_BLOCK?.trim() || who.block_id;
+      const placement = splitDir
+        ? (() => {
+            if (!anchor) throw new Error("split requires running inside an active local Rex pane ($REX_BLOCK)");
+            return { kind: "split" as const, anchorBlockId: anchor, direction: splitDir };
+          })()
+        : {
+            kind: "window" as const,
+            name: asString(args.window_name),
+            sessionId: host ? undefined : who.session_id,
+          };
+
+      return spawnPeerInRex(rex, deps.registry, {
+        harness,
+        alias: asString(args.alias),
+        cwd: asString(args.cwd),
+        placement,
+        model: asString(args.model),
+        permissionProfile: asProfile(args.permission_profile, "default"),
+        subagentPolicy: asSubagents(args.subagents),
+        ephemeral: asBool(args.ephemeral),
+        focus: false,
+        allowCrossRepo: asBool(args.allow_cross_repo),
+        env,
+      });
+    }
+
+    if (name === "close_agents") {
+      const host = assertSingleHost(asString(args.host), "close_agents");
+      const targetsRaw = args.targets;
+      const blockIds = Array.isArray(targetsRaw)
+        ? targetsRaw.filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        : undefined;
+      return closeLeasedPanes(deps.getRex(host), {
+        blockIds,
+        onlyMine: asBool(args.only_mine),
+        env,
+      });
+    }
+
+    if (name === "manage_alias") {
+      const action = asString(args.action);
+      const host = assertSingleHost(asString(args.host), "manage_alias");
+      const rex = deps.getRex(host);
+      const who = rex.whoami();
+
+      if (action === "list") {
+        return { aliases: listPaneAliases({ serverInstanceId: who.instance_id }, env) };
+      }
+      if (action === "remove") {
+        const alias = asString(args.alias);
+        if (!alias) throw new Error("manage_alias action='remove' requires alias");
+        const removed = await removePaneAlias(alias, { serverInstanceId: who.instance_id }, env);
+        return { alias: normalizeAliasName(alias), removed };
+      }
+      if (action === "set") {
+        const alias = asString(args.alias);
+        if (!alias) throw new Error("manage_alias action='set' requires alias");
+        const target = asString(args.target) ?? "self";
+        let blockId: string;
+        let harness: string | undefined;
+        if (target === "self") {
+          if (host) throw new Error("Cannot bind 'self' on a remote host; pass an explicit target block_id or window label.");
+          const selfBlock = env.REX_BLOCK?.trim() || who.block_id;
+          if (!selfBlock) throw new Error("Not running inside an active Rex pane ($REX_BLOCK); pass an explicit target.");
+          blockId = selfBlock;
+        } else {
+          const disc = discoverAgents(rex, deps.registry, {
+            sessionId: "all",
+            allowCrossRepo: true,
+            includeSelf: true,
+            env,
+          });
+          const strippedTarget = target.startsWith("block:") ? target.slice(6) : target;
+          const selfMatch = disc.agents.find(
+            (a) => a.isCaller && (a.blockId === target || a.blockId === strippedTarget),
+          );
+          if (selfMatch) {
+            blockId = selfMatch.blockId;
+            harness = selfMatch.harness;
+          } else {
+            const peer = resolveTargetPeer(disc, deps.registry, target);
+            blockId = peer.blockId;
+            harness = peer.harness;
+          }
+        }
+        const record = await setPaneAlias(
+          {
+            alias,
+            blockId,
+            serverInstanceId: who.instance_id,
+            hostId: who.host_id,
+            server: rex.server,
+            harness,
+          },
+          env,
+        );
+        return { record };
+      }
+      throw new Error(`Invalid manage_alias action "${String(args.action)}" (use set, list, or remove)`);
+    }
+
+    throw new Error(`Unknown MCP tool "${name}"`);
+  }
+
+  return async function handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+    const hasId = req.id !== undefined;
+    const id = req.id ?? null;
+
+    if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") {
+      if (!hasId) return null;
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32600, message: "Invalid JSON-RPC 2.0 request" },
+      };
+    }
+
+    // Notifications have no `id` and must never receive a response.
+    if (!hasId || req.method.startsWith("notifications/")) {
+      return null;
+    }
+
+    if (req.method === "initialize") {
+      const requested = typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "";
+      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          protocolVersion,
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: "rex-agents", version: deps.version },
+        },
+      };
+    }
+
+    if (req.method === "ping") {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+
+    if (req.method === "tools/list") {
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: { tools: MCP_TOOLS },
+      };
+    }
+
+    if (req.method === "tools/call") {
+      const toolName = typeof req.params?.name === "string" ? req.params.name : "";
+      const toolArgs =
+        req.params?.arguments && typeof req.params.arguments === "object" && !Array.isArray(req.params.arguments)
+          ? (req.params.arguments as Record<string, unknown>)
+          : {};
+      if (!toolName) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: "tools/call requires params.name" },
+        };
+      }
+      try {
+        const data = await callTool(toolName, toolArgs);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+            isError: false,
+          },
+        };
+      } catch (err: unknown) {
+        const safeMsg = formatSanitizedError(err, true);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify({ ok: false, error: safeMsg }, null, 2) }],
+            isError: true,
+          },
+        };
+      }
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: -32601, message: `Method not found: ${req.method}` },
+    };
+  };
+}
+
+export async function runMcpStdioServer(
+  deps: McpServerDeps,
+  io?: { input?: Readable; output?: Writable },
+): Promise<void> {
+  const input = io?.input ?? process.stdin;
+  const output = io?.output ?? process.stdout;
+  const dispatch = createMcpDispatcher(deps);
+  const rl = createInterface({ input, crlfDelay: Infinity });
+
+  const writeResponse = (resp: JsonRpcResponse): void => {
+    output.write(`${JSON.stringify(resp)}\n`);
+  };
+
+  for await (const line of rl) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: JsonRpcRequest;
+    try {
+      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+    } catch {
+      writeResponse({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Parse error: invalid JSON" },
+      });
+      continue;
+    }
+    const resp = await dispatch(parsed);
+    if (resp) {
+      writeResponse(resp);
+    }
+  }
+}

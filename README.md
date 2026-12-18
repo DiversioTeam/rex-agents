@@ -20,10 +20,12 @@ Without a coordination layer, asking one session to consult another means manual
 
 `@diversio/rex-agents` adds a zero-daemon, zero-runtime-dependency coordination CLI, adapter SDK, and universal agent skill:
 
-- **Instant peer discovery (`list`):** Identifies every live coding harness across Rex panes, its OSC 7501 state (`idle` / `done` / `working` / `blocked`), permission posture, working directory, and exact on-disk transcript.
-- **Zero-interruption context reads (`peek`):** Reads recent user/assistant turns directly from a peer's structured session log without touching its TUI.
+- **Instant peer discovery (`list` & `hosts`):** Identifies every live coding harness across local or remote Rex hosts (`--host <label|all>`), its OSC 7501 state (`idle` / `done` / `working` / `blocked`), permission posture, working directory, `@aliases`, and exact on-disk transcript.
+- **Named `@alias` mentions (`alias` & `spawn --as`):** Bind friendly names like `@reviewer`, `@backend`, or `@qa` to any pane (`rex-agents spawn claude --as @reviewer` or `rex-agents alias set @backend block:<uuid>`), address them naturally across `peek`, `ask`, and `close`, and let leased aliases clean up automatically on close.
+- **Zero-interruption context reads (`peek`):** Reads recent user/assistant turns directly from a peer's structured session log without touching its TUI (with automatic remote capture fallback over `--host`).
 - **Collision-free two-way messaging (`ask` / `wait` / `result`):** Enforces a 4-part sendable predicate (live foreground PID check, OSC 7501 status tree, dialog detection, and human draft protection), atomic `A -> B -> C -> A` deadlock detection, and resumable request ledgers.
 - **Parallel multi-harness fan-out (`fanout`):** Boots e.g. `claude,codex,agy` inside one dedicated unfocused Rex tab (`--focus=false`) or `--headless`, runs them concurrently in enforced `--read-only` mode, collects clean markdown replies, and auto-closes temporary panes when done.
+- **Optional zero-daemon stdio MCP server (`rex-agents mcp`):** Exposes all 11 core tools (`list_agents`, `peek_agent`, `ask_agent`, `fanout_agents`, `spawn_agent`, `close_agents`, `manage_alias`, `list_hosts`, and more) to any MCP-compatible host with zero extra dependencies or background daemon (`rex-agents mcp --print-config`).
 - **Two-sided subagent awareness:** Teaches every harness how to delegate slow peer consultations to its own subagents, and how to encourage or forbid subagents inside the target peer (`--subagents allow|encourage|forbid`).
 - **Opt-in autonomous mode (`--dangerous`):** For multi-agent write/test workflows where per-tool prompts across 3–5 panes would stall parallelism, agents ask the user once—showing exact per-harness flags from `rex-agents adapters`—before passing `--dangerous` (with env/config overrides if upstream CLIs rename flags).
 
@@ -102,6 +104,28 @@ Pi `1.7+` (`@earendil-works/pi-coding-agent`) already emits native OSC 7501 stat
 ```bash
 pi install npm:@diversio/rex-agents
 ```
+
+### 5. Optional stdio MCP Server (for MCP-native hosts & clients)
+
+Prefer typed MCP tool calls instead of (or alongside) the shell skill? `rex-agents` includes a built-in, zero-dependency JSON-RPC 2.0 stdio MCP server — no daemon or extra packages required:
+
+```bash
+# Print a ready-to-paste mcpServers config snippet
+rex-agents mcp --print-config
+```
+
+```json
+{
+  "mcpServers": {
+    "rex-agents": {
+      "command": "rex-agents",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+This exposes 11 typed tools (`list_agents`, `peek_agent`, `ask_agent`, `wait_request`, `get_result`, `fanout_agents`, `spawn_agent`, `close_agents`, `manage_alias`, `list_adapters`, `list_hosts`) sharing the exact same safety predicates, leases, secret redaction, and cross-host routing as the CLI.
 
 ### Verify your setup
 
@@ -207,6 +231,27 @@ Below are six real workflows ordered from a 2-second lookup to full multi-harnes
      ```
   3. Your subagent returns a concise, verified summary to your main thread.
 
+### Example 7 — Named `@alias` mentions & cross-host Rex orchestration
+
+Give long-lived panes memorable handles — locally or on remote machines configured via `rex hosts`:
+
+```bash
+# Spawn a persistent reviewer pane with an @alias, consult it, and clean up by alias
+rex-agents spawn claude --as @reviewer --read-only
+rex-agents ask @reviewer "Verify whether src/auth/token.ts handles clock skew." --read-only
+rex-agents close @reviewer   # closes the leased pane and removes @reviewer automatically
+
+# Or bind an alias to an already-open tab
+rex-agents alias set @backend block:01a28556-f4b6-7ae9-b1d1-273ca4fbf1d8
+rex-agents peek @backend --turns 6
+
+# Inspect configured remote Rex hosts and discover/consult agents across machines
+rex-agents hosts
+rex-agents list --host all
+rex-agents peek @gpu-trainer --host linux-gpu --turns 6
+rex-agents ask @gpu-trainer "Summarize the latest eval metrics." --host linux-gpu --read-only
+```
+
 ---
 
 ## Supported Harnesses
@@ -231,30 +276,37 @@ Need another CLI harness (such as **Goose**, **Gemini CLI**, **Crush**, **Copilo
 Every command supports `--json` for structured machine output.
 
 ```bash
-# Discover live agent panes (scoped to current repo/worktrees by default)
-rex-agents list [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
+# Discover live agent panes (local or across all configured remote Rex hosts)
+rex-agents list [--host <label|all>] [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
+rex-agents hosts [--json]
 
-# Zero-interruption transcript peek
-rex-agents peek <target> [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
+# Manage friendly @name pane aliases (scoped per Rex server)
+rex-agents alias <set <@name> [target|self] | list | rm <@name>> [--host <label>] [--json]
+
+# Zero-interruption transcript peek (accepts @alias, block:<uuid>, harness, or window label)
+rex-agents peek <@alias|target> [--host <label>] [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
 
 # Ask an existing peer pane or a fresh peer (`new:<harness>`)
-rex-agents ask <target|new:harness> <prompt|--prompt-file <path>|-> \
+rex-agents ask <@alias|target|new:harness> <prompt|--prompt-file <path>|-> [--host <label>] \
   [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] \
   [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
 
 # Resume waiting or fetch results for long-running requests
-rex-agents wait <request_id> [--for <sec>] [--json]
+rex-agents wait <request_id> [--host <label>] [--for <sec>] [--json]
 rex-agents result <request_id> [--json]
 
 # Consult multiple harnesses concurrently
-rex-agents fanout --harnesses claude,codex,agy [--mode pane|headless] \
+rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] \
   [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
 
 # Spawn persistent leased panes & safely close them
-rex-agents spawn <harness> [--window <name> | --split right|below|left|above] \
+rex-agents spawn <harness> [--as <@alias>] [--host <label>] [--window <name> | --split right|below|left|above] \
   [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
-rex-agents leases [--json]
-rex-agents close [<block_id...> | --mine] [--json]
+rex-agents leases [--host <label>] [--json]
+rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--json]
+
+# Optional zero-daemon stdio MCP server
+rex-agents mcp [--print-config]
 
 # One-time setup, adapter inventory & diagnostics
 rex-agents setup [--dry-run] [--force] [--json]

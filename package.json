@@ -9,7 +9,7 @@
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "bin": {
-    "rex-agents": "./dist/src/cli.js"
+    "rex-agents": "dist/src/cli.js"
   },
   "exports": {
     ".": {

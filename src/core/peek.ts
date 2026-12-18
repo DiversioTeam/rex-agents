@@ -17,6 +17,8 @@ export interface PeekOptions {
 
 export interface PeekResult {
   blockId: string;
+  server?: string;
+  aliases?: string[];
   harness: string;
   windowLabel: string;
   cwd: string;
@@ -77,6 +79,8 @@ export function peekPeer(
 
     return {
       blockId: peer.blockId,
+      server: peer.server,
+      aliases: peer.aliases,
       harness: peer.harness,
       windowLabel: peer.windowLabel,
       cwd: peer.cwd,
@@ -96,7 +100,8 @@ export function peekPeer(
     };
   }
 
-  if (!opts.allowScreenFallback) {
+  const allowScreen = opts.allowScreenFallback ?? Boolean(rex.server);
+  if (!allowScreen) {
     throw new Error(
       `Structured transcript is unavailable for ${peer.blockId} (${peer.harness}: ${peer.transcript.evidence}). ` +
         `Pass --allow-screen to read an advisory terminal viewport excerpt.`,
@@ -110,6 +115,8 @@ export function peekPeer(
 
   return {
     blockId: peer.blockId,
+    server: peer.server,
+    aliases: peer.aliases,
     harness: peer.harness,
     windowLabel: peer.windowLabel,
     cwd: peer.cwd,

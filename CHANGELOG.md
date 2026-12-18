@@ -4,6 +4,17 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Named pane aliases (`@mentions`): `rex-agents alias set|list|rm`, `rex-agents spawn --as <@alias>`, `@alias` and bare-alias target resolution across `peek`, `ask`, and `close`, private per-server `aliases.json` (`0600`) storage, and automatic alias cleanup when leased panes close.
+- Optional zero-dependency stdio MCP server (`rex-agents mcp` and `rex-agents mcp --print-config`) exposing 11 typed tools (`list_agents`, `peek_agent`, `ask_agent`, `wait_request`, `get_result`, `fanout_agents`, `spawn_agent`, `close_agents`, `manage_alias`, `list_adapters`, `list_hosts`) over JSON-RPC 2.0 with shared safety guards and secret redaction.
+- Cross-host Rex support (`rex-agents hosts`, `--host <label|address>`, and `rex-agents list --host all`) built on Rex's native `--server` flag: multi-host discovery with unreachable-host isolation, remote screen-capture `peek`, remote `ask` with `screen_advisory` completion and `--host` resume hints, portable login-shell remote `spawn`/`fanout`, and remote `close`.
+
+### Fixed
+
+- Persisted `readOnlyMode` on `PeerRequestRecord` so `rex-agents wait` and `rex-agents result` return the exact original mode (`enforced_by_lease`, `advisory`, or `off`) rather than hardcoding `"advisory"`.
+- Normalized `"bin.rex-agents"` in `package.json` to `"dist/src/cli.js"` to eliminate the npm publish normalization warning.
+
 ## 0.2.0 - 2026-12-18
 
 ### Added
