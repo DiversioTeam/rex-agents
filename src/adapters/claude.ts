@@ -6,6 +6,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   isShellProcessName,
   isSshForeground,
+  matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
@@ -287,7 +288,7 @@ export const claudeAdapter: HarnessAdapter = {
           timestamp: typeof rec.timestamp === "string" ? rec.timestamp : undefined,
         });
 
-        if (opts?.requestId && idx >= prevLineCount && text.includes(opts.requestId)) {
+        if (opts?.requestId && idx >= prevLineCount && matchesPeerRequestTurn(text, opts.requestId)) {
           matchedRequestTurnSeen = true;
           collectingForRequest = true;
           replyChunksForRequest = [];

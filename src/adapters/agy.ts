@@ -5,6 +5,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   isSshForeground,
   listOpenFilesForProcessTree,
+  matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
@@ -258,7 +259,7 @@ export const agyAdapter: HarnessAdapter = {
             text: content,
             timestamp: typeof rec.created_at === "string" ? rec.created_at : undefined,
           });
-          if (opts?.requestId && stepIdx > prevStepIndex && content.includes(opts.requestId)) {
+          if (opts?.requestId && stepIdx > prevStepIndex && matchesPeerRequestTurn(content, opts.requestId)) {
             matchedRequestTurnSeen = true;
             collectingForRequest = true;
             latestTerminalReplyForRequest = undefined;

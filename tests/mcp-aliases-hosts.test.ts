@@ -1914,6 +1914,131 @@ console.log("{}");
       assert.equal(getPeerRequestResult(piInterruptedReq.requestId, { env }).status, "failed");
     }
 
+    // Case 6c (Envelope-header request matching): follow-up B mentioning A's ID inside its prompt
+    // MUST NOT hijack A's result; only B receives B's answer!
+    writeFileSync(piSessionPath, "", "utf8");
+    localRex.processes.set("block:local-pi", { foreground: { pid: process.pid, name: "pi", cwd } });
+    localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
+    const piReqMentionedA = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: "Original request A",
+      noWait: true,
+      env,
+    });
+    const piReqFollowupB = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: `What happened to ${piReqMentionedA.requestId}?`,
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      piSessionPath,
+      [
+        JSON.stringify({
+          type: "message",
+          id: "f1",
+          parentId: null,
+          message: {
+            role: "user",
+            content: [{ type: "text", text: `[REX-AGENTS PEER REQUEST | request_id=${piReqMentionedA.requestId}]\nOriginal request A` }],
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "f2",
+          parentId: "f1",
+          message: { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "Aborted partial A" }] },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "f3",
+          parentId: "f2",
+          message: {
+            role: "user",
+            content: [{ type: "text", text: `[REX-AGENTS PEER REQUEST | request_id=${piReqFollowupB.requestId}]\nWhat happened to ${piReqMentionedA.requestId}?` }],
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "f4",
+          parentId: "f3",
+          message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "B's own answer" }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    // Keep Pi ALIVE & idle first -> wait(A) MUST still report `failed` (not stay `running` indefinitely!),
+    // and wait(B) MUST return B's own answer!
+    const piAliveAbortedA = await waitForPeerRequest(localRex, piLocalReg, piReqMentionedA.requestId, {
+      waitMs: 3000,
+      env,
+    });
+    assert.equal(piAliveAbortedA.status, "failed");
+    assert.match(piAliveAbortedA.error ?? "", /aborted/);
+    assert.equal(getPeerRequestResult(piReqMentionedA.requestId, { env }).status, "failed");
+
+    const piAliveFollowupB = await waitForPeerRequest(localRex, piLocalReg, piReqFollowupB.requestId, {
+      waitMs: 3000,
+      env,
+    });
+    assert.equal(piAliveFollowupB.status, "completed");
+    assert.equal(piAliveFollowupB.replyMarkdown, "B's own answer");
+    assert.equal(getPeerRequestResult(piReqFollowupB.requestId, { env }).replyMarkdown, "B's own answer");
+
+    // Case 6d (Pi in-progress toolUse stays resumable, NOT failed!):
+    writeFileSync(piSessionPath, "", "utf8");
+    const piToolUseReq = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: "Run a tool then finish",
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      piSessionPath,
+      [
+        JSON.stringify({
+          type: "message",
+          id: "t1",
+          parentId: null,
+          message: {
+            role: "user",
+            content: [{ type: "text", text: `[REX-AGENTS PEER REQUEST | request_id=${piToolUseReq.requestId}]\nRun a tool then finish` }],
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "t2",
+          parentId: "t1",
+          message: { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "Running tool..." }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const piToolRunning = await waitForPeerRequest(localRex, piLocalReg, piToolUseReq.requestId, {
+      waitMs: 900,
+      env,
+    });
+    assert.equal(piToolRunning.status, "running", "in-progress toolUse must stay resumable");
+    assert.ok(piToolRunning.resumeCommand);
+    writeFileSync(
+      piSessionPath,
+      readFileSync(piSessionPath, "utf8") +
+        JSON.stringify({
+          type: "message",
+          id: "t3",
+          parentId: "t2",
+          message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Finished after toolUse" }] },
+        }) +
+        "\n",
+      "utf8",
+    );
+    const piToolDone = await waitForPeerRequest(localRex, piLocalReg, piToolUseReq.requestId, {
+      waitMs: 3000,
+      env,
+    });
+    assert.equal(piToolDone.status, "completed");
+    assert.equal(piToolDone.replyMarkdown, "Finished after toolUse");
+
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(
       (b) => b.block_id !== "block:local-exit" && b.block_id !== "block:local-codex" && b.block_id !== "block:local-pi",

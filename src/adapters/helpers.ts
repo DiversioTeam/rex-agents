@@ -381,6 +381,22 @@ export function resolveDangerousModeFlags(opts: {
   return {
     flags: [...opts.defaultFlags],
     source: "default",
-    envOverrideVar,
+    envOverrideVar: opts.adapterId ? envOverrideVar : envOverrideVar,
   };
+}
+
+const PEER_ENVELOPE_HEADER_LINE_RE = /^\[REX-AGENTS PEER REQUEST \| request_id=([^\]\s]+)\]/;
+const BARE_REQUEST_ID_LINE_RE = /^request_id=([^\s]+)/;
+
+/**
+ * Match a peer request turn by its opening envelope header (or opening `request_id=<id>` line)
+ * so mentioning another request's ID inside a follow-up question never hijacks the earlier request.
+ */
+export function matchesPeerRequestTurn(text: string, requestId: string): boolean {
+  const firstLine = text.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const envMatch = firstLine.match(PEER_ENVELOPE_HEADER_LINE_RE);
+  if (envMatch) return envMatch[1] === requestId;
+  const bareMatch = firstLine.match(BARE_REQUEST_ID_LINE_RE);
+  if (bareMatch) return bareMatch[1] === requestId;
+  return false;
 }

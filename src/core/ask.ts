@@ -1186,6 +1186,31 @@ async function pollRequestUntilSettled(
         record = await saveRequestRecordAtomic(record, opts.env);
         return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
       }
+
+      if (sawRequestInTranscript && !requestIsFinal && txState.matchedReplyError) {
+        const safeTxErr = sanitizeDiagnostic(
+          `Target ${record.targetBlockId} (${record.targetHarness}) failed in transcript: ${txState.matchedReplyError}`,
+          opts.redact,
+        );
+        record = {
+          ...record,
+          status: "failed",
+          error: safeTxErr,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        if (record.status === "completed" && record.replyMarkdown !== undefined) {
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        return {
+          requestId: record.requestId,
+          status: "failed",
+          targetBlockId: record.targetBlockId,
+          targetHarness: record.targetHarness,
+          targetCwd: record.targetCwd,
+          readOnlyMode: opts.readOnlyMode,
+          error: safeTxErr,
+        };
+      }
     }
 
     if (st.rootState === "error" && sawWorkingTransition && isQuiescent) {

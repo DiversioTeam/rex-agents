@@ -7,6 +7,7 @@ import {
   compareSemverDesc,
   isSshForeground,
   listOpenFilesForProcessTree,
+  matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
@@ -307,6 +308,7 @@ export const piAdapter: HarnessAdapter = {
     let collectingForRequest = false;
     let latestFinalReply: string | undefined;
     let requestFinalized = false;
+    let requestFailureReason: string | undefined;
 
     for (const entry of activeBranch) {
       if (entry.type !== "message" || !entry.message) continue;
@@ -321,11 +323,12 @@ export const piAdapter: HarnessAdapter = {
           text,
           timestamp: entry.timestamp,
         });
-        if (opts?.requestId && entry.lineIdx >= prevEntryCount && text.includes(opts.requestId)) {
+        if (opts?.requestId && entry.lineIdx >= prevEntryCount && matchesPeerRequestTurn(text, opts.requestId)) {
           matchedRequestTurnSeen = true;
           collectingForRequest = true;
           latestFinalReply = undefined;
           requestFinalized = false;
+          requestFailureReason = undefined;
         } else if (collectingForRequest) {
           collectingForRequest = false;
         }
@@ -347,19 +350,30 @@ export const piAdapter: HarnessAdapter = {
             if (isSuccessfulFinish) {
               latestFinalReply = text;
               requestFinalized = true;
+              requestFailureReason = undefined;
+            } else if (stopReason === "toolUse") {
+              latestFinalReply = undefined;
+              requestFinalized = false;
+              requestFailureReason = undefined;
             } else {
               latestFinalReply = undefined;
               requestFinalized = false;
+              requestFailureReason = `Pi ended turn without completing (stopReason="${stopReason}")`;
             }
           }
         } else if (collectingForRequest && !isSuccessfulFinish) {
           latestFinalReply = undefined;
           requestFinalized = false;
+          requestFailureReason =
+            stopReason === "toolUse"
+              ? undefined
+              : `Pi ended turn without completing (stopReason="${stopReason}")`;
         }
       } else if (role === "toolResult") {
         isIdle = false;
         if (collectingForRequest) {
           requestFinalized = false;
+          requestFailureReason = undefined;
         }
       }
     }
@@ -379,6 +393,7 @@ export const piAdapter: HarnessAdapter = {
       matchedRequestTurnSeen,
       matchedReplyFinalized,
       matchedReplyMarkdown: matchedReplyFinalized ? latestFinalReply : undefined,
+      matchedReplyError: matchedRequestTurnSeen && !matchedReplyFinalized ? requestFailureReason : undefined,
     };
   },
 

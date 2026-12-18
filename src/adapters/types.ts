@@ -83,6 +83,7 @@ export interface TranscriptReadResult {
   matchedRequestTurnSeen?: boolean;
   matchedReplyFinalized?: boolean;
   matchedReplyMarkdown?: string;
+  matchedReplyError?: string;
 }
 
 export interface ScreenClassification {
