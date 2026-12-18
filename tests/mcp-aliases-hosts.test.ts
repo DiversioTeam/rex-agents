@@ -2225,7 +2225,7 @@ console.log("{}");
       preDeliveryBlockedSubmits++;
     };
     localRex.statuses.set("block:local-pi", [
-      { owner: { pid: process.pid, name: "pi" }, state: "blocked", kind: "approval", msg: "Pre-existing dialog" },
+      { owner: { pid: process.pid, name: "pi" }, state: "blocked", kind: "approval", msg: "Tool blocked mid-turn awaiting approval" },
     ]);
     const preDeliveryBlocked = await askPeer(localRex, piLocalReg, {
       target: "block:local-pi",
@@ -4054,21 +4054,33 @@ if (args.includes("whoami")) {
           "null",
           "[]",
           "{not-valid-json",
+          JSON.stringify([
+            { jsonrpc: "2.0", id: 101, method: "ping" },
+            { jsonrpc: "2.0", method: "notifications/initialized" },
+            { jsonrpc: "2.0", id: 102, method: "ping" },
+          ]),
           JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }),
         ].join("\n") + "\n",
       );
       child.stdin.end();
     });
 
-    // 5 responses: initialize, null (-32600), [] (-32600), bad json (-32700), ping (id 99)!
-    assert.equal(lines.length, 5);
-    const parsedLines = lines.map((l) => JSON.parse(l) as { id: number | null; result?: unknown; error?: { code: number } });
-    assert.equal(parsedLines[0]?.id, 1);
-    assert.equal(parsedLines[1]?.error?.code, -32600);
-    assert.equal(parsedLines[2]?.error?.code, -32600);
-    assert.equal(parsedLines[3]?.error?.code, -32700);
-    assert.equal(parsedLines[4]?.id, 99);
-    assert.deepEqual(parsedLines[4]?.result, {});
+    // 6 responses: initialize, null (-32600), [] (-32600), bad json (-32700), batch [101, 102], ping (id 99)!
+    assert.equal(lines.length, 6);
+    const parsedFrames = lines.map((l) => JSON.parse(l) as unknown);
+    const single = parsedFrames.filter((f): f is { id: number | null; result?: unknown; error?: { code: number } } => !Array.isArray(f));
+    const batch = parsedFrames.find((f): f is Array<{ id: number; result?: unknown }> => Array.isArray(f));
+    assert.equal(single.find((r) => r.id === 1)?.id, 1);
+    assert.equal(single.filter((r) => r.error?.code === -32600).length, 2);
+    assert.equal(single.filter((r) => r.error?.code === -32700).length, 1);
+    assert.deepEqual(
+      batch?.map((r) => ({ id: r.id, result: r.result })),
+      [
+        { id: 101, result: {} },
+        { id: 102, result: {} },
+      ],
+    );
+    assert.deepEqual(single.find((r) => r.id === 99)?.result, {});
 
     // 8. Real spawned `rex-agents mcp --host mac-mini`: `list_agents(host="all")` and `list_hosts`
     // MUST use the local Rex client (reporting local and mac-mini once each under their real IDs),

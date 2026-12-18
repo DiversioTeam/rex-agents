@@ -424,6 +424,7 @@ export async function askPeer(
         record = {
           ...record,
           status: check.blockedKind ? "blocked" : "failed",
+          deliveredAt: null,
           blockedKind: check.blockedKind ?? null,
           error: safeReason,
         };

@@ -905,7 +905,7 @@ export async function runMcpStdioServer(
   const dispatch = createMcpDispatcher(deps);
   const rl = createInterface({ input, crlfDelay: Infinity });
 
-  const writeResponse = (resp: JsonRpcResponse): void => {
+  const writeResponse = (resp: JsonRpcResponse | JsonRpcResponse[]): void => {
     output.write(`${JSON.stringify(resp)}\n`);
   };
 
@@ -927,6 +927,23 @@ export async function runMcpStdioServer(
     }
     const task = (async () => {
       try {
+        if (Array.isArray(parsed)) {
+          if (parsed.length === 0) {
+            writeResponse({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32600, message: "Invalid JSON-RPC 2.0 request: empty batch" },
+            });
+            return;
+          }
+          const batchResponses = (await Promise.all(parsed.map((item) => dispatch(item)))).filter(
+            (r): r is JsonRpcResponse => r !== null,
+          );
+          if (batchResponses.length > 0) {
+            writeResponse(batchResponses);
+          }
+          return;
+        }
         const resp = await dispatch(parsed);
         if (resp) {
           writeResponse(resp);

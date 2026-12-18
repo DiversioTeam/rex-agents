@@ -489,14 +489,17 @@ export function getReplyFilePath(requestId: string, env?: NodeJS.ProcessEnv): st
   return join(dir, `${safeFileKey(requestId)}.md`);
 }
 
+const LEGACY_MID_TURN_BLOCKED_RE = /^Target \S+ blocked mid-turn on user input \(/;
+
 export function isRequestRecordDelivered(record: PeerRequestRecord): boolean {
-  if (record.deliveredAt) return true;
+  if (record.deliveredAt === null) return false;
+  if (typeof record.deliveredAt === "string" && record.deliveredAt.length > 0) return true;
   if (record.preSendCursor != null || record.preSendStatus != null) return true;
   if (record.status === "delivered" || record.status === "running" || record.status === "completed") {
     return true;
   }
   // Legacy mid-turn blocked records created before `deliveredAt` was persisted on non-transcript adapters.
-  if (record.status === "blocked" && record.error?.includes("blocked mid-turn")) {
+  if (record.status === "blocked" && LEGACY_MID_TURN_BLOCKED_RE.test(record.error ?? "")) {
     return true;
   }
   return false;
