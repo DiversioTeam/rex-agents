@@ -47,6 +47,7 @@ export interface McpToolDefinition {
 export interface McpServerDeps {
   registry: AdapterRegistry;
   getRex: (server?: string) => RexClient;
+  getLocalRex?: () => RexClient;
   version: string;
   env?: NodeJS.ProcessEnv;
 }
@@ -320,6 +321,11 @@ export function buildMcpClientConfigSnippet(command = "rex-agents"): Record<stri
 
 export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Promise<JsonRpcResponse | null> {
   const env = deps.env ?? process.env;
+  const resolveLocalRex = (): RexClient => {
+    if (deps.getLocalRex) return deps.getLocalRex();
+    const base = deps.getRex();
+    return base.server && base.forServer ? base.forServer(undefined) : base;
+  };
 
   async function callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     if (name === "list_adapters") {
@@ -370,7 +376,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "list_hosts") {
-      const localRex = deps.getRex();
+      const localRex = resolveLocalRex();
       const who = localRex.whoami();
       const hostsResp = localRex.listHosts?.() ?? { home: null, hosts: [], warnings: [] };
       return {
@@ -403,7 +409,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         env,
       };
       if (host?.toLowerCase() === "all") {
-        return discoverAgentsAcrossHosts(deps.getRex(), deps.registry, discoverOpts);
+        return discoverAgentsAcrossHosts(resolveLocalRex(), deps.registry, discoverOpts);
       }
       return discoverAgents(deps.getRex(host), deps.registry, discoverOpts);
     }

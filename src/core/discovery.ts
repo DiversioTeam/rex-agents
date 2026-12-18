@@ -1,3 +1,4 @@
+import { posix as posixPath } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { isShellProcessName } from "../adapters/helpers.js";
 import type { BlockInspectionSnapshot, HarnessCapabilities, TranscriptRef } from "../adapters/types.js";
@@ -33,8 +34,10 @@ function sanitizeHostError(err: unknown): string {
 
 function normalizeRemotePath(raw: string): string {
   const trimmed = raw.trim();
-  if (trimmed === "/") return "/";
-  return trimmed.replace(/\/+$/, "");
+  if (!trimmed) return "";
+  const normalized = posixPath.normalize(trimmed);
+  if (normalized === "/") return "/";
+  return normalized.replace(/\/+$/, "");
 }
 
 function isWithinRemoteCwdScope(paneCwd: string, cwdFilter: string): boolean {

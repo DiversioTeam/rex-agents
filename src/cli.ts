@@ -378,8 +378,17 @@ async function main(): Promise<void> {
       );
     }
     const rexCache = new Map<string | undefined, CliRexClient>();
+    const getLocalRex = (): CliRexClient => {
+      let inst = rexCache.get(undefined);
+      if (!inst) {
+        inst = new CliRexClient({ server: undefined });
+        rexCache.set(undefined, inst);
+      }
+      return inst;
+    };
     const getRex = (serverOverride?: string): CliRexClient => {
       const effectiveServer = serverOverride ?? (hostOpt && hostOpt.toLowerCase() !== "all" ? hostOpt : undefined);
+      if (effectiveServer === undefined) return getLocalRex();
       let inst = rexCache.get(effectiveServer);
       if (!inst) {
         inst = new CliRexClient({ server: effectiveServer });
@@ -399,13 +408,14 @@ async function main(): Promise<void> {
       await runMcpStdioServer({
         registry,
         getRex: (srv) => getRex(srv),
+        getLocalRex,
         version: pkg.version ?? "0.0.0",
       });
       return;
     }
 
     if (cmd === "hosts") {
-      const localRex = getRex();
+      const localRex = getLocalRex();
       const who = localRex.whoami();
       const hostsResp = localRex.listHosts();
       if (jsonOut) {

@@ -1569,14 +1569,22 @@ console.log("{}");
     };
     const matchSpawn = await spawnPeerInRex(remoteRex, declReg, {
       harness: "custom-coder",
-      cwd: "/srv/project-a",
+      cwd: "/srv/project-a/.",
       placement: { kind: "window", name: "match-spawn" },
-      initialPrompt: "Allowed in project-a",
+      initialPrompt: "Allowed in project-a via trailing /.",
       waitReplyMs: 5000,
       env: remoteBinEnv,
     });
     assert.equal(matchSpawn.initialAskOutcome?.status, "completed");
     assert.equal(cwdSubmits, 1);
+
+    // Remote discovery treats `.` and redundant `/` consistently on both sides!
+    const dotFiltered = discoverAgents(remoteRex, declReg, {
+      cwdFilter: "/srv//project-a/./",
+      env: remoteBinEnv,
+    });
+    assert.equal(dotFiltered.agents.some((a) => a.blockId === "block:rf-match-a"), true);
+    assert.equal(dotFiltered.agents.some((a) => a.blockId.startsWith("block:rf-mismatch-")), false);
 
     // Verify local enforced_by_lease readOnlyMode is persisted and restored via getPeerRequestResult!
     const localLease = await createPreSpawnLease(
@@ -2496,6 +2504,105 @@ if (args.includes("whoami")) {
     assert.equal(parsedLines[3]?.error?.code, -32700);
     assert.equal(parsedLines[4]?.id, 99);
     assert.deepEqual(parsedLines[4]?.result, {});
+
+    // 8. Real spawned `rex-agents mcp --host mac-mini`: `list_agents(host="all")` and `list_hosts`
+    // MUST use the local Rex client (reporting local and mac-mini once each under their real IDs),
+    // while omitted `host` still defaults to `mac-mini`!
+    const fakeTwoHostBin = join(tmp, "fake-two-host-rex");
+    writeFileSync(
+      fakeTwoHostBin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+const srvIdx = args.indexOf("--server");
+const srv = srvIdx !== -1 ? args[srvIdx + 1] : null;
+if (args.includes("hosts")) {
+  console.log(JSON.stringify({ home: null, hosts: [{ label: "mac-mini", endpoint: "10.0.0.5:7421", reached: true }], warnings: [] }));
+} else if (args.includes("whoami")) {
+  if (srv === "mac-mini") {
+    console.log(JSON.stringify({ instance_id: "inst-remote-mini", host_id: "host-remote-mini", rex_version: "1.0.2" }));
+  } else {
+    console.log(JSON.stringify({ instance_id: "inst-local-mac", host_id: "host-local-mac", rex_version: "1.0.2" }));
+  }
+} else if (args.includes("ls")) {
+  console.log(JSON.stringify({ sessions: [] }));
+} else {
+  console.log("{}");
+}
+`,
+      "utf8",
+    );
+    chmodSync(fakeTwoHostBin, 0o755);
+
+    const twoHostLines = await new Promise<string[]>((resolvePromise, rejectPromise) => {
+      const child = spawn(process.execPath, [cliEntry, "mcp", "--host", "mac-mini"], {
+        env: { ...env, PATH: process.env.PATH, REX_CLI_PATH: fakeTwoHostBin },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      let errOut = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (d: string) => {
+        out += d;
+      });
+      child.stderr.on("data", (d: string) => {
+        errOut += d;
+      });
+      child.on("error", rejectPromise);
+      child.on("close", (code) => {
+        if (code !== 0) {
+          rejectPromise(new Error(`cli mcp --host mac-mini exited ${code}: ${errOut}`));
+          return;
+        }
+        resolvePromise(out.trim().split("\n").filter(Boolean));
+      });
+      child.stdin.write(
+        [
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_hosts", arguments: {} } }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "list_agents", arguments: { host: "all", allow_cross_repo: true } },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "list_agents", arguments: { allow_cross_repo: true } },
+          }),
+        ].join("\n") + "\n",
+      );
+      child.stdin.end();
+    });
+
+    const byId = new Map<number, { result?: { content?: Array<{ text: string }>; isError?: boolean } }>();
+    for (const l of twoHostLines) {
+      const obj = JSON.parse(l) as { id: number; result?: { content?: Array<{ text: string }>; isError?: boolean } };
+      byId.set(obj.id, obj);
+    }
+    const hostsPayload = JSON.parse(byId.get(2)?.result?.content?.[0]?.text ?? "{}") as {
+      local?: { serverInstanceId?: string };
+    };
+    assert.equal(hostsPayload.local?.serverInstanceId, "inst-local-mac");
+
+    const allAgentsPayload = JSON.parse(byId.get(3)?.result?.content?.[0]?.text ?? "{}") as {
+      hostResults?: Array<{ host: string; serverInstanceId: string }>;
+    };
+    assert.equal(allAgentsPayload.hostResults?.length, 2);
+    assert.deepEqual(
+      allAgentsPayload.hostResults?.map((h) => ({ host: h.host, serverInstanceId: h.serverInstanceId })),
+      [
+        { host: "local", serverInstanceId: "inst-local-mac" },
+        { host: "mac-mini", serverInstanceId: "inst-remote-mini" },
+      ],
+    );
+
+    const defaultHostPayload = JSON.parse(byId.get(4)?.result?.content?.[0]?.text ?? "{}") as {
+      serverInstanceId?: string;
+    };
+    assert.equal(defaultHostPayload.serverInstanceId, "inst-remote-mini");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
