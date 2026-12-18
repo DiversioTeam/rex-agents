@@ -455,18 +455,32 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
         throw null;
       },
     };
-    const batchRegistry = new AdapterRegistry([stubAdapter, throwingParseAdapter, throwingNullPlanAdapter]);
+    const throwingNullProtoAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-null-proto-throw",
+      displayName: "Stub Null-Proto Throw",
+      buildHeadlessExec: () => {
+        throw Object.assign(Object.create(null), { reason: `bad ${synthToken}` });
+      },
+    };
+    const batchRegistry = new AdapterRegistry([
+      stubAdapter,
+      throwingParseAdapter,
+      throwingNullPlanAdapter,
+      throwingNullProtoAdapter,
+    ]);
     const batchRes = await fanoutPeers(null as unknown as RexClient, batchRegistry, {
-      harnesses: ["stub-headless", "stub-parse-throw", "stub-null-throw"],
+      harnesses: ["stub-headless", "stub-parse-throw", "stub-null-throw", "stub-null-proto-throw"],
       mode: "headless",
       cwd: repoA,
       prompt: "hello",
       permissionProfile: "read-only",
     });
-    assert.equal(batchRes.results.length, 3);
+    assert.equal(batchRes.results.length, 4);
     const okWorker = batchRes.results.find((r) => r.harness === "stub-headless");
     const badWorker = batchRes.results.find((r) => r.harness === "stub-parse-throw");
     const nullWorker = batchRes.results.find((r) => r.harness === "stub-null-throw");
+    const nullProtoWorker = batchRes.results.find((r) => r.harness === "stub-null-proto-throw");
     assert.equal(okWorker?.ok, true);
     assert.equal(okWorker?.replyMarkdown, "stub-ok");
     assert.equal(badWorker?.ok, false);
@@ -475,6 +489,13 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
     assert.equal(badWorker?.error?.includes("\x1b"), false, "terminal controls must be stripped from error");
     assert.equal(nullWorker?.ok, false);
     assert.equal(nullWorker?.error, "null");
+    assert.equal(nullProtoWorker?.ok, false);
+    assert.ok(nullProtoWorker?.error && nullProtoWorker.error.length > 0);
+    assert.equal(
+      nullProtoWorker?.error?.includes(synthToken),
+      false,
+      "null-prototype thrown object diagnostics must still be redacted",
+    );
 
     // With `redact: false`, raw error diagnostics preserve the token (still ANSI-stripped)
     const rawDiag = await runHeadlessPeer(batchRegistry, {

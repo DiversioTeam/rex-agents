@@ -3,15 +3,18 @@ import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
 import { safeRealpath } from "../security/policy.js";
-import { redactSecrets, stripTerminalControls } from "../security/redact.js";
 import { askPeer } from "./ask.js";
+import {
+  assertWithinLaunchScope,
+  closeLeasedPanes,
+  formatSanitizedError,
+  runHeadlessPeer,
+  spawnPeerInRex,
+} from "./spawn.js";
 
 function formatWorkerError(err: unknown, doRedact: boolean): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  const clean = stripTerminalControls(raw);
-  return doRedact ? redactSecrets(clean) : clean;
+  return formatSanitizedError(err, doRedact);
 }
-import { assertWithinLaunchScope, closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./spawn.js";
 
 export interface FanoutOptions {
   harnesses: readonly string[];

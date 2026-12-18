@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
+import { inspect } from "node:util";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { isShellProcessName } from "../adapters/helpers.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
@@ -369,6 +370,24 @@ export interface HeadlessRunResult {
  * Run a one-shot headless peer consultation in an isolated detached POSIX process group,
  * reaping `-pgid` cleanly on timeout or cancellation.
  */
+export function safeErrorMessage(err: unknown): string {
+  try {
+    if (err instanceof Error) return String(err.message);
+    return String(err);
+  } catch {
+    try {
+      return inspect(err, { depth: 1, breakLength: Infinity });
+    } catch {
+      return "Unknown error";
+    }
+  }
+}
+
+export function formatSanitizedError(err: unknown, doRedact: boolean): string {
+  const clean = stripTerminalControls(safeErrorMessage(err));
+  return doRedact ? redactSecrets(clean) : clean;
+}
+
 function formatHeadlessError(raw: string | undefined, doRedact: boolean): string | undefined {
   if (raw === undefined) return undefined;
   const clean = stripTerminalControls(raw);
@@ -487,7 +506,7 @@ export async function runHeadlessPeer(
         dangerousFlagsUsed,
         replyMarkdown: "",
         framedReply: "",
-        error: formatHeadlessError(err instanceof Error ? err.message : String(err), doRedact),
+        error: formatSanitizedError(err, doRedact),
       });
     });
 
@@ -549,7 +568,7 @@ export async function runHeadlessPeer(
           dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
-          error: formatHeadlessError(err instanceof Error ? err.message : String(err), doRedact),
+          error: formatSanitizedError(err, doRedact),
         });
       }
     });

@@ -7,7 +7,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 ### Added
 
 - Opt-in `--dangerous` autonomous permission profile across `spawn`, `ask new:<harness>`, and `fanout` with per-harness `capabilities.dangerousMode` metadata surfaced in `rex-agents adapters` / `--json`.
-- Future-proof dangerous-mode flag overrides via `REX_AGENTS_DANGEROUS_ARGS_<HARNESS>`, `~/.config/rex-agents/config.json` (mode `0600` checked), and `dangerousArgs` / `dangerousHeadlessArgs` in declarative adapter manifests.
+- Future-proof dangerous-mode flag overrides via `REX_AGENTS_DANGEROUS_ARGS_<HARNESS>`, `~/.config/rex-agents/config.json` (group- or world-writable files are ignored), and `dangerousArgs` / `dangerousHeadlessArgs` in declarative adapter manifests.
 - Explicit consent guidance in `skills/rex-agents/SKILL.md` instructing agents to confirm once with the user—showing exact harness flags—before launching parallel write-capable workers in `--dangerous` mode.
 
 ## 0.1.0 - 2026-12-17
