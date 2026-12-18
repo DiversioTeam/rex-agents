@@ -2189,7 +2189,20 @@ console.log("{}");
       { allowUnblock: true },
     );
     assert.equal(staleOverwrite.status, "blocked", "stale revision must not overwrite newer blocked state");
-    // Now user approves the prompt -> pane transitions to `working`, and a fresh waiter starts!
+    // Now simulate root `working` WHILE a child task is STILL `blocked` on approval:
+    // wait and get_result MUST preserve `blocked` and the child approval message!
+    localRex.statuses.set("block:local-pi", [
+      { owner: { pid: process.pid, name: "pi" }, state: "working", msg: "Root running" },
+      { id: "child-approval", owner: { pid: process.pid, name: "pi" }, state: "blocked", kind: "approval", msg: "Approve child tool?" },
+    ]);
+    const stillChildBlocked = await waitForPeerRequest(localRex, piLocalReg, unblockReq.requestId, {
+      waitMs: 900,
+      env,
+    });
+    assert.equal(stillChildBlocked.status, "blocked");
+    assert.match(stillChildBlocked.error ?? "", /Approve child tool\?/);
+    assert.equal(getPeerRequestResult(unblockReq.requestId, { env }).status, "blocked");
+    // Now user approves the child prompt -> root is working with no blocked child, and the next wait resumes!
     localRex.statuses.set("block:local-pi", [
       { owner: { pid: process.pid, name: "pi" }, state: "working", msg: "Resumed after approval" },
     ]);
@@ -2203,6 +2216,45 @@ console.log("{}");
     const storedResumed = getPeerRequestResult(unblockReq.requestId, { env });
     assert.equal(storedResumed.status, "running");
     assert.ok(storedResumed.resumeCommand);
+
+    // Case 6g (Pre-delivery `blocked` stays terminal — zero submitText calls, never becomes `running`,
+    // never offers a resumeCommand, and directs caller to submit a fresh ask!):
+    let preDeliveryBlockedSubmits = 0;
+    const prevLocalOnSubmit = localRex.onSubmit;
+    localRex.onSubmit = () => {
+      preDeliveryBlockedSubmits++;
+    };
+    localRex.statuses.set("block:local-pi", [
+      { owner: { pid: process.pid, name: "pi" }, state: "blocked", kind: "approval", msg: "Pre-existing dialog" },
+    ]);
+    const preDeliveryBlocked = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: "Never delivered because pane already blocked",
+      env,
+    });
+    localRex.onSubmit = prevLocalOnSubmit;
+    assert.equal(preDeliveryBlockedSubmits, 0);
+    assert.equal(preDeliveryBlocked.status, "blocked");
+    assert.equal(preDeliveryBlocked.resumeCommand, undefined);
+    assert.match(preDeliveryBlocked.error ?? "", /not delivered.*fresh ask/i);
+    // Even after the pane clears its dialog and switches to `working`, repeated waits MUST preserve `blocked`!
+    localRex.statuses.set("block:local-pi", [
+      { owner: { pid: process.pid, name: "pi" }, state: "working", msg: "Working on something else" },
+    ]);
+    const waitPreBlocked1 = await waitForPeerRequest(localRex, piLocalReg, preDeliveryBlocked.requestId, {
+      waitMs: 900,
+      env,
+    });
+    const waitPreBlocked2 = await waitForPeerRequest(localRex, piLocalReg, preDeliveryBlocked.requestId, {
+      waitMs: 900,
+      env,
+    });
+    assert.equal(waitPreBlocked1.status, "blocked");
+    assert.equal(waitPreBlocked1.resumeCommand, undefined);
+    assert.equal(waitPreBlocked2.status, "blocked");
+    assert.equal(waitPreBlocked2.resumeCommand, undefined);
+    assert.equal(getPeerRequestResult(preDeliveryBlocked.requestId, { env }).status, "blocked");
+    assert.equal(getPeerRequestResult(preDeliveryBlocked.requestId, { env }).resumeCommand, undefined);
 
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(

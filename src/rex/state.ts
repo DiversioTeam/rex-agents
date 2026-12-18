@@ -470,6 +470,7 @@ export interface PeerRequestRecord {
   server?: string;
   isRemoteServer?: boolean;
   status: RequestLifecycleStatus;
+  deliveredAt?: string | null;
   fidelity?: "file_drop" | "structured_transcript" | "screen_advisory";
   replyMarkdown?: string;
   blockedKind?: string | null;
@@ -518,7 +519,7 @@ function applyRequestRecordTransition(
   if (existing?.status === "blocked" && !TERMINAL_REQUEST_STATUSES.has(rec.status) && rec.status !== "blocked") {
     const existingRev = existing.revision ?? 0;
     const candidateRev = rec.revision ?? 0;
-    if (!saveOpts?.allowUnblock || candidateRev < existingRev) {
+    if (!saveOpts?.allowUnblock || !existing.deliveredAt || candidateRev < existingRev) {
       return existing;
     }
   }

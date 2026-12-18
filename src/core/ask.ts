@@ -416,7 +416,10 @@ export async function askPeer(
         break;
       }
       if (check.permanent) {
-        const safeReason = sanitizeDiagnostic(check.reason, opts.redact);
+        const suffix = check.blockedKind
+          ? " The question was not delivered; submit a fresh ask once the prompt is cleared."
+          : "";
+        const safeReason = sanitizeDiagnostic(`${check.reason}${suffix}`, opts.redact);
         record = {
           ...record,
           status: check.blockedKind ? "blocked" : "failed",
@@ -496,6 +499,7 @@ export async function askPeer(
     record = {
       ...record,
       status: "delivered",
+      deliveredAt: new Date().toISOString(),
       preSendCursor: preRead?.cursor ?? null,
       preSendStatus,
     };
@@ -542,7 +546,8 @@ export async function waitForPeerRequest(
   if (
     (record.status === "completed" && record.replyMarkdown !== undefined) ||
     record.status === "failed" ||
-    record.status === "timed_out"
+    record.status === "timed_out" ||
+    (record.status === "blocked" && !record.deliveredAt)
   ) {
     return formatStoredOutcome(record, savedReadOnlyMode, opts?.redact);
   }
@@ -913,22 +918,11 @@ async function pollRequestUntilSettled(
       };
     }
 
-    if (st.rootState === "working") {
-      sawWorkingTransition = true;
-      restingStreak = 0;
-      if (record.status !== "running") {
-        record = await saveRequestRecordAtomic(
-          { ...record, status: "running", blockedKind: null, error: undefined },
-          opts.env,
-          { allowUnblock: true },
-        );
-        if (record.status === "completed" && record.replyMarkdown !== undefined) {
-          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-        }
-      }
-    } else if (st.isBlocked) {
-      // Check for a completed reply for THIS request BEFORE attributing a pane-wide approval
-      // prompt, so a later turn's blocked state never hides an already-answered request.
+    if (st.isBlocked) {
+      // Check for a completed reply (or matched transcript failure) for THIS request BEFORE
+      // attributing a pane-wide approval prompt, so a later turn's blocked state never hides an
+      // already-settled request. Also evaluate `st.isBlocked` BEFORE `st.rootState === "working"`
+      // so a working root with a blocked child task never clears a pending approval prompt.
       if (record.isRemoteServer) {
         const extracted = tryExtractRemoteScreenReply(rex, record);
         if (extracted.kind === "transient_error") {
@@ -1017,6 +1011,19 @@ async function pollRequestUntilSettled(
         blockedKind: st.blockedKind,
         error: safeBlocked,
       };
+    } else if (st.rootState === "working") {
+      sawWorkingTransition = true;
+      restingStreak = 0;
+      if (record.status !== "running") {
+        record = await saveRequestRecordAtomic(
+          { ...record, status: "running", blockedKind: null, error: undefined },
+          opts.env,
+          { allowUnblock: true },
+        );
+        if (record.status === "completed" && record.replyMarkdown !== undefined) {
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      }
     } else if (st.isResting || st.rootState === "error") {
       restingStreak++;
     }
