@@ -815,14 +815,13 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     const rawId = (req as { id?: unknown }).id;
     const isValidId =
       !hasId ||
-      rawId === null ||
       typeof rawId === "string" ||
-      (typeof rawId === "number" && Number.isFinite(rawId));
+      (typeof rawId === "number" && Number.isSafeInteger(rawId));
     if (!isValidId) {
       return {
         jsonrpc: "2.0",
         id: null,
-        error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id (must be string, number, or null)" },
+        error: { code: -32600, message: "Invalid MCP request id (must be string or integer)" },
       };
     }
     const id: string | number | null = hasId ? (rawId as string | number | null) : null;
@@ -873,6 +872,13 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           jsonrpc: "2.0",
           id,
           error: { code: -32602, message: "tools/call requires params.name" },
+        };
+      }
+      if (!MCP_TOOLS.some((t) => t.name === toolName)) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: `Unknown MCP tool: ${toolName}` },
         };
       }
       try {

@@ -5297,6 +5297,30 @@ if (args.includes("whoami")) {
             method: "tools/call",
             params: { name: "list_adapters", arguments: {} },
           }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            method: "tools/call",
+            params: { name: "list_adapters", arguments: {} },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1.5,
+            method: "tools/call",
+            params: { name: "list_adapters", arguments: {} },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 77,
+            method: "tools/call",
+            params: { name: "missing_review_tool", arguments: {} },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 78,
+            method: "tools/call",
+            params: { name: "get_result", arguments: { request_id: "nonexistent-request-id" } },
+          }),
           "null",
           "[]",
           "{not-valid-json",
@@ -5306,32 +5330,42 @@ if (args.includes("whoami")) {
             { jsonrpc: "2.0", method: "notifications/initialized" },
             { jsonrpc: "2.0", id: 102, method: "ping" },
           ]),
+          JSON.stringify({ jsonrpc: "2.0", id: 0, method: "ping" }),
           JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" }),
         ].join("\n") + "\n",
       );
       child.stdin.end();
     });
 
-    // 9 responses: initialize (id 1), notifications/example with id 2 (-32601), id:{} (-32600),
-    // id:false (-32600), null (-32600), [] (-32600), bad json (-32700), batch [101, -32600, 102],
-    // ping (id 99); id-less notification produces no response!
-    assert.equal(lines.length, 9);
+    // 14 responses: initialize (id 1), notifications/example with id 2 (-32601), id:{} (-32600),
+    // id:false (-32600), id:null (-32600), id:1.5 (-32600), missing_review_tool (id 77, -32602),
+    // failing known tool get_result (id 78, result.isError=true), null (-32600), [] (-32600),
+    // bad json (-32700), batch [101, -32600, 102], ping (id 0), ping (id 99);
+    // id-less notifications produce no response!
+    assert.equal(lines.length, 14);
     const parsedFrames = lines.map((l) => JSON.parse(l) as unknown);
-    const single = parsedFrames.filter((f): f is { id: number | null; result?: unknown; error?: { code: number } } => !Array.isArray(f));
+    const single = parsedFrames.filter(
+      (f): f is { id: number | null; result?: { isError?: boolean }; error?: { code: number } } => !Array.isArray(f),
+    );
     const batch = parsedFrames.find((f): f is Array<{ id: number | null; result?: unknown; error?: { code: number } }> => Array.isArray(f));
     assert.equal(single.find((r) => r.id === 1)?.id, 1);
     assert.equal(single.find((r) => r.id === 2)?.error?.code, -32601);
-    assert.equal(single.filter((r) => r.id === null && r.error?.code === -32600).length, 4);
+    assert.equal(single.find((r) => r.id === 77)?.error?.code, -32602);
+    assert.equal(single.find((r) => r.id === 77)?.result, undefined);
+    assert.equal(single.find((r) => r.id === 78)?.result?.isError, true);
+    assert.equal(single.find((r) => r.id === 78)?.error, undefined);
+    assert.equal(single.filter((r) => r.id === null && r.error?.code === -32600).length, 6);
     assert.equal(single.filter((r) => r.error?.code === -32700).length, 1);
     assert.equal(batch?.length, 3);
     assert.deepEqual(batch?.[0], { jsonrpc: "2.0", id: 101, result: {} });
     assert.equal(batch?.[1]?.id, null);
     assert.equal(batch?.[1]?.error?.code, -32600);
     assert.deepEqual(batch?.[2], { jsonrpc: "2.0", id: 102, result: {} });
+    assert.deepEqual(single.find((r) => r.id === 0)?.result, {});
     assert.deepEqual(single.find((r) => r.id === 99)?.result, {});
 
-    // Verify directly that invalid `id` types (`false`, `{}`) reject with -32600 (id: null) BEFORE
-    // dispatching any tool handler (zero tool invocations)!
+    // Verify directly that invalid MCP `id` values (`{}`, `false`, `null`, `1.5`) reject with -32600
+    // (id: null) BEFORE dispatching any tool handler (zero tool invocations), while `0` succeeds!
     let invalidIdGetRexCalls = 0;
     const guardDispatch = createMcpDispatcher({
       version: "0.3.0-test",
@@ -5342,20 +5376,42 @@ if (args.includes("whoami")) {
         return localRex;
       },
     });
-    const badIdObjRes = await guardDispatch({ jsonrpc: "2.0", id: {}, method: "ping" });
-    assert.equal(badIdObjRes?.id, null);
-    assert.equal(badIdObjRes?.error?.code, -32600);
-    const badIdBoolRes = await guardDispatch({
-      jsonrpc: "2.0",
-      id: false,
-      method: "tools/call",
-      params: { name: "list_agents", arguments: {} },
-    });
-    assert.equal(badIdBoolRes?.id, null);
-    assert.equal(badIdBoolRes?.error?.code, -32600);
-    assert.equal(invalidIdGetRexCalls, 0, "invalid JSON-RPC id must reject before invoking any tool");
+    for (const invalidId of [{}, false, null, 1.5]) {
+      const badPing = await guardDispatch({ jsonrpc: "2.0", id: invalidId, method: "ping" });
+      assert.equal(badPing?.id, null);
+      assert.equal(badPing?.error?.code, -32600);
+      const badCall = await guardDispatch({
+        jsonrpc: "2.0",
+        id: invalidId,
+        method: "tools/call",
+        params: { name: "list_agents", arguments: {} },
+      });
+      assert.equal(badCall?.id, null);
+      assert.equal(badCall?.error?.code, -32600);
+    }
+    assert.equal(invalidIdGetRexCalls, 0, "invalid MCP request ids must reject before invoking any tool");
+    const zeroIdPing = await guardDispatch({ jsonrpc: "2.0", id: 0, method: "ping" });
+    assert.deepEqual(zeroIdPing, { jsonrpc: "2.0", id: 0, result: {} });
     const afterBadIdPing = await guardDispatch({ jsonrpc: "2.0", id: 100, method: "ping" });
     assert.deepEqual(afterBadIdPing, { jsonrpc: "2.0", id: 100, result: {} });
+    const unknownToolRes = await guardDispatch({
+      jsonrpc: "2.0",
+      id: "unk-1",
+      method: "tools/call",
+      params: { name: "missing_review_tool", arguments: {} },
+    });
+    assert.equal(unknownToolRes?.id, "unk-1");
+    assert.equal(unknownToolRes?.error?.code, -32602);
+    assert.equal(unknownToolRes?.result, undefined);
+    const knownToolFailureRes = await guardDispatch({
+      jsonrpc: "2.0",
+      id: "fail-1",
+      method: "tools/call",
+      params: { name: "get_result", arguments: { request_id: "nonexistent-request-id" } },
+    });
+    assert.equal(knownToolFailureRes?.id, "fail-1");
+    assert.equal(knownToolFailureRes?.error, undefined);
+    assert.equal((knownToolFailureRes?.result as { isError?: boolean } | undefined)?.isError, true);
 
     // 8. Real spawned `rex-agents mcp --host mac-mini`: `list_agents(host="all")` and `list_hosts`
     // MUST use the local Rex client (reporting local and mac-mini once each under their real IDs),
