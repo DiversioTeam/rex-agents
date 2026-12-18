@@ -222,7 +222,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         // prompt argument (and its paired option flag such as `--text {prompt}`), keeping
         // option/value pairs and `--` operand boundaries intact.
         let insertBeforeIdx =
-          hSpec.args[placeholderIdx] === "{prompt}" &&
+          !(hSpec.args[placeholderIdx] ?? "").startsWith("-") &&
           placeholderIdx > 0 &&
           OPTION_FLAG_RE.test(hSpec.args[placeholderIdx - 1] ?? "")
             ? placeholderIdx - 1

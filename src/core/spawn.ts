@@ -461,6 +461,8 @@ export async function runHeadlessPeer(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let stdinDeliveryError: string | undefined;
+    const doRedact = opts.redact !== false;
 
     const killGroup = (sig: NodeJS.Signals) => {
       if (!child.pid) return;
@@ -489,9 +491,12 @@ export async function runHeadlessPeer(
     child.stderr.on("error", () => {
       // Ignore stream errors; exit/error handlers settle the promise.
     });
-    child.stdin.on("error", () => {
-      // Ignore EPIPE / ERR_STREAM_DESTROYED when a worker exits before consuming stdin;
-      // the child `close` handler reports the worker's exit status and stderr diagnostic.
+    child.stdin.on("error", (err) => {
+      // Record stdin delivery errors (e.g. EPIPE when a worker exits before consuming stdin)
+      // without letting an unhandled stream error crash the coordinator.
+      if (plan.stdinPrompt !== undefined && !stdinDeliveryError) {
+        stdinDeliveryError = formatSanitizedError(err, doRedact);
+      }
     });
     child.stdout.on("data", (chunk: string) => {
       if (stdout.length < MAX_BYTES) stdout += chunk;
@@ -503,17 +508,17 @@ export async function runHeadlessPeer(
     if (plan.stdinPrompt !== undefined) {
       try {
         child.stdin.write(plan.stdinPrompt, "utf8");
-      } catch {
-        // Settled by child close/error handler.
+      } catch (err: unknown) {
+        if (!stdinDeliveryError) stdinDeliveryError = formatSanitizedError(err, doRedact);
       }
     }
     try {
       child.stdin.end();
-    } catch {
-      // Settled by child close/error handler.
+    } catch (err: unknown) {
+      if (plan.stdinPrompt !== undefined && !stdinDeliveryError) {
+        stdinDeliveryError = formatSanitizedError(err, doRedact);
+      }
     }
-
-    const doRedact = opts.redact !== false;
 
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -556,10 +561,15 @@ export async function runHeadlessPeer(
         const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
         const clean = stripTerminalControls(parsed.replyMarkdown || "");
         const safeBody = doRedact ? redactSecrets(clean) : clean;
+        const deliveryFailed = Boolean(stdinDeliveryError);
+        const parsedErr = formatHeadlessError(parsed.error, doRedact);
+        const finalError = deliveryFailed
+          ? parsedErr || `Prompt stdin delivery failed (${stdinDeliveryError})`
+          : parsedErr;
 
         resolvePromise({
           harness: adapter.id,
-          ok: parsed.ok,
+          ok: parsed.ok && !deliveryFailed,
           durationMs,
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
@@ -576,7 +586,7 @@ export async function runHeadlessPeer(
             content: safeBody,
             redact: doRedact,
           }),
-          error: formatHeadlessError(parsed.error, doRedact),
+          error: finalError,
         });
       } catch (err: unknown) {
         resolvePromise({

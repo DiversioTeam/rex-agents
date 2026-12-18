@@ -740,22 +740,45 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
         }),
       }),
     };
-    const epipeRegistry = new AdapterRegistry([stubAdapter, earlyExitStdinAdapter]);
-    const bigPrompt = "A".repeat(1_250_000);
+    const earlyExitZeroStdinAdapter: HarnessAdapter = {
+      ...earlyExitStdinAdapter,
+      id: "stub-early-exit-zero-stdin",
+      displayName: "Stub Early Exit Zero Stdin",
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: ["-e", "process.stdout.write('usage\\n'); process.exit(0);"],
+        stdinPrompt: opts.prompt,
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+        parseOutput: (stdout, stderr, exitCode) => ({
+          ok: exitCode === 0,
+          replyMarkdown: stdout.trim(),
+          error: exitCode !== 0 ? stderr.trim() || `exited ${exitCode}` : undefined,
+        }),
+      }),
+    };
+    const epipeRegistry = new AdapterRegistry([stubAdapter, earlyExitStdinAdapter, earlyExitZeroStdinAdapter]);
+    const bigPrompt = "A".repeat(2_000_000);
     const epipeRes = await fanoutPeers(null as unknown as RexClient, epipeRegistry, {
-      harnesses: ["stub-headless", "stub-early-exit-stdin"],
+      harnesses: ["stub-headless", "stub-early-exit-stdin", "stub-early-exit-zero-stdin"],
       mode: "headless",
       cwd: repoA,
       prompt: bigPrompt,
       permissionProfile: "read-only",
     });
-    assert.equal(epipeRes.results.length, 2);
+    assert.equal(epipeRes.results.length, 3);
     const epipeOk = epipeRes.results.find((r) => r.harness === "stub-headless");
     const epipeFail = epipeRes.results.find((r) => r.harness === "stub-early-exit-stdin");
+    const epipeZeroFail = epipeRes.results.find((r) => r.harness === "stub-early-exit-zero-stdin");
     assert.equal(epipeOk?.ok, true);
     assert.equal(epipeOk?.replyMarkdown, "stub-ok");
     assert.equal(epipeFail?.ok, false);
     assert.match(epipeFail?.error ?? "", /early exit|exited 1/);
+    assert.equal(epipeZeroFail?.ok, false, "zero-exit worker with EPIPE stdin failure must report ok=false");
+    assert.match(epipeZeroFail?.error ?? "", /stdin delivery failed|EPIPE/i);
   } finally {
     process.chdir(prevCwd);
     rmSync(tmp, { recursive: true, force: true });

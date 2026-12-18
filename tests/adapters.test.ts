@@ -515,6 +515,25 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
     });
     assert.deepEqual(dollarInline.args, ["run", "--auto-approve", `--text=${dollarPrompt}`]);
 
+    // Templated option value (`--text task={prompt}`) keeps `--text` paired with its value
+    const templatedVal = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "templated-val",
+      displayName: "Templated Val CLI",
+      binaryNames: ["goose"],
+      readOnlyArgs: ["--read-only"],
+      headless: { args: ["run", "--text", "task={prompt}"], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const templatedRo = templatedVal.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "hello",
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.equal(templatedRo.readOnlyEnforced, true);
+    assert.deepEqual(templatedRo.args, ["run", "--read-only", "--text", "task=hello"]);
+
     // Declarative headless adapters without readOnlyArgs still deliver read-only advisory instructions
     // across placeholder, trailing-arg, and stdin delivery while reporting `readOnlyEnforced: false`.
     const declRoPlaceholder = goose.buildHeadlessExec!({
