@@ -323,6 +323,8 @@ export const claudeAdapter: HarnessAdapter = {
     const maxTurns = opts?.maxTurns ?? 20;
     const slicedTurns = turns.length > maxTurns ? turns.slice(-maxTurns) : turns;
     const isIdle = lastStopReason === null || lastStopReason === "end_turn";
+    const matchedReplyFinalized =
+      matchedRequestTurnSeen && replyFinalized && replyChunksForRequest.length > 0;
 
     return {
       cursor: { lineCount: lines.length, byteSize: st.size },
@@ -330,10 +332,8 @@ export const claudeAdapter: HarnessAdapter = {
       isIdle,
       hasPendingSubagents: false,
       matchedRequestTurnSeen,
-      matchedReplyMarkdown:
-        matchedRequestTurnSeen && replyFinalized && replyChunksForRequest.length > 0
-          ? replyChunksForRequest.join("\n\n")
-          : undefined,
+      matchedReplyFinalized,
+      matchedReplyMarkdown: matchedReplyFinalized ? replyChunksForRequest.join("\n\n") : undefined,
     };
   },
 

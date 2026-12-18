@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
+import { codexAdapter } from "../src/adapters/codex.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
 import {
@@ -1574,8 +1575,111 @@ console.log("{}");
     });
     assert.equal(exitPartialOnlyWait.status, "failed");
     assert.match(exitPartialOnlyWait.error ?? "", /exited with status 1/);
-    // Remove synthetic local-exit block so later checks remain unaffected.
-    localRex.blocks = localRex.blocks.filter((b) => b.block_id !== "block:local-exit");
+
+    // Case 4 (missing-pane recovery): local pane closes (`no such block`) AFTER writing its
+    // sentinel-terminated drop file and BEFORE the first wait -> `wait` & `get_result` recover it!
+    localRex.processes.set("block:local-exit", { foreground: { pid: process.pid, name: "claude", cwd } });
+    localRex.statuses.set("block:local-exit", [{ owner: { pid: process.pid, name: "claude" }, state: "idle" }]);
+    const closedAfterDropReq = await askPeer(localRex, localExitReg, {
+      target: "block:local-exit",
+      prompt: "Write reply file then close pane",
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      join(stateDir, "replies", `${closedAfterDropReq.requestId}.md`),
+      `Recovered before pane closed\n${buildReplySentinel(closedAfterDropReq.requestId)}\n`,
+      "utf8",
+    );
+    localRex.onGetBlockProcess = (bid) => {
+      if (bid === "block:local-exit") {
+        throw new Error("no such block: block:local-exit");
+      }
+      return localRex.processes.get(bid) ?? {};
+    };
+    const closedDropWait = await waitForPeerRequest(localRex, localExitReg, closedAfterDropReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    localRex.onGetBlockProcess = undefined;
+    assert.equal(closedDropWait.status, "completed");
+    assert.equal(closedDropWait.fidelity, "file_drop");
+    assert.equal(closedDropWait.replyMarkdown, "Recovered before pane closed");
+    assert.equal(getPeerRequestResult(closedAfterDropReq.requestId, { env }).status, "completed");
+
+    // Case 5 (real built-in Codex adapter): request A gets final_answer + task_complete, then turn B
+    // starts (task_started + user message, leaving txState.isIdle=false) and exits / closes pane.
+    // Both `wait(A)` and `get_result(A)` MUST recover A's finalized transcript answer!
+    const codexRolloutPath = join(tmp, "rollout-2026-12-18T11-00-00-019b0000-0000-7000-8000-000000000001.jsonl");
+    writeFileSync(codexRolloutPath, "", "utf8");
+    const codexLocalAdapter: HarnessAdapter = {
+      ...codexAdapter,
+      detectProcess: (snap) =>
+        snap.process.foreground?.name === "codex"
+          ? { adapterId: "codex", harnessPid: snap.process.foreground.pid, isForegroundItself: true }
+          : null,
+      resolveTranscript: () => ({
+        adapterId: "codex",
+        status: "ready",
+        confidence: "exact",
+        path: codexRolloutPath,
+        evidence: "test",
+      }),
+    };
+    const codexLocalReg = new AdapterRegistry([codexLocalAdapter], { loadUserDeclarative: false });
+    localRex.blocks.push({
+      block_id: "block:local-codex",
+      window_id: "window:peer",
+      creator_name: "com.superlogical.terminal",
+      host_id: localRex.who.host_id,
+    });
+    localRex.processes.set("block:local-codex", { foreground: { pid: process.pid, name: "codex", cwd } });
+    localRex.statuses.set("block:local-codex", [{ owner: { pid: process.pid, name: "codex" }, state: "idle" }]);
+    localRex.screens.set("block:local-codex", "› ");
+    const codexReqA = await askPeer(localRex, codexLocalReg, {
+      target: "block:local-codex",
+      prompt: "Codex Turn A question",
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      codexRolloutPath,
+      [
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: `request_id=${codexReqA.requestId}\nCodex Turn A question` }] },
+        }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Codex Turn A finalized answer" }] },
+        }),
+        JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } }),
+        // Later Turn B starts and leaves transcript non-idle before worker exits!
+        JSON.stringify({ type: "event_msg", payload: { type: "task_started" } }),
+        JSON.stringify({
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Unrelated Turn B prompt" }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    localRex.processes.set("block:local-codex", { last_exit: 1 });
+    localRex.statuses.set("block:local-codex", []);
+    const codexWaitA = await waitForPeerRequest(localRex, codexLocalReg, codexReqA.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(codexWaitA.status, "completed");
+    assert.equal(codexWaitA.fidelity, "structured_transcript");
+    assert.equal(codexWaitA.replyMarkdown, "Codex Turn A finalized answer");
+    const codexStoredA = getPeerRequestResult(codexReqA.requestId, { env });
+    assert.equal(codexStoredA.status, "completed");
+    assert.equal(codexStoredA.replyMarkdown, "Codex Turn A finalized answer");
+
+    // Remove synthetic local-exit / local-codex blocks so later checks remain unaffected.
+    localRex.blocks = localRex.blocks.filter(
+      (b) => b.block_id !== "block:local-exit" && b.block_id !== "block:local-codex",
+    );
 
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!

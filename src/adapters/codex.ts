@@ -353,6 +353,7 @@ export const codexAdapter: HarnessAdapter = {
         isIdle = true;
         if (collectingForRequest) {
           taskCompletedAfterRequest = true;
+          collectingForRequest = false;
         }
       } else if (rtype === "event_msg" && payload.type === "task_started") {
         isIdle = false;
@@ -360,16 +361,16 @@ export const codexAdapter: HarnessAdapter = {
     });
 
     const maxTurns = opts?.maxTurns ?? 20;
+    const matchedReplyFinalized =
+      matchedRequestTurnSeen && taskCompletedAfterRequest && Boolean(latestAssistantAfterRequest);
     return {
       cursor: { lineCount: lines.length, byteSize: st.size, path: resolvedPath },
       turns: turns.length > maxTurns ? turns.slice(-maxTurns) : turns,
       isIdle,
       hasPendingSubagents: false,
       matchedRequestTurnSeen,
-      matchedReplyMarkdown:
-        matchedRequestTurnSeen && taskCompletedAfterRequest && latestAssistantAfterRequest
-          ? latestAssistantAfterRequest
-          : undefined,
+      matchedReplyFinalized,
+      matchedReplyMarkdown: matchedReplyFinalized ? latestAssistantAfterRequest : undefined,
     };
   },
 

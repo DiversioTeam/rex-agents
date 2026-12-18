@@ -81,6 +81,7 @@ export interface TranscriptReadResult {
   isIdle: boolean;
   hasPendingSubagents: boolean;
   matchedRequestTurnSeen?: boolean;
+  matchedReplyFinalized?: boolean;
   matchedReplyMarkdown?: string;
 }
 

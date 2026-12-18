@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { AdapterRegistry } from "../adapters/registry.js";
-import type { SubagentPolicy } from "../adapters/types.js";
+import type { HarnessAdapter, SubagentPolicy } from "../adapters/types.js";
 import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
@@ -668,6 +668,42 @@ function tryExtractRemoteScreenReply(
   return { kind: "completed", replyMarkdown: replyRegion.slice(0, sentinelIdx).trim() };
 }
 
+function tryRecoverLocalCompletedReply(
+  adapter: HarnessAdapter,
+  record: PeerRequestRecord,
+): { fidelity: "file_drop" | "structured_transcript"; replyMarkdown: string } | null {
+  // Require the request's EOF sentinel for drop-file recovery so an interrupted partial write
+  // is never accepted as complete; then check the request-matched finalized structured transcript.
+  const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, false);
+  if (droppedReply !== null) {
+    return { fidelity: "file_drop", replyMarkdown: droppedReply };
+  }
+  if (record.transcriptPath && existsSync(record.transcriptPath)) {
+    const txRef = {
+      adapterId: adapter.id,
+      status: "ready" as const,
+      confidence: record.transcriptConfidence,
+      evidence: "resolved",
+      path: record.transcriptPath,
+      secondaryPath:
+        adapter.id === "agy"
+          ? record.transcriptPath.replace(/transcript\.jsonl$/, "transcript_full.jsonl")
+          : undefined,
+    };
+    const txState = adapter.readTranscript(txRef, {
+      sinceCursor: record.preSendCursor,
+      requestId: record.requestId,
+    });
+    const requestIsFinal =
+      txState.matchedReplyFinalized === true ||
+      (txState.matchedReplyFinalized === undefined && txState.isIdle && !txState.hasPendingSubagents);
+    if (txState.matchedRequestTurnSeen && txState.matchedReplyMarkdown && requestIsFinal) {
+      return { fidelity: "structured_transcript", replyMarkdown: txState.matchedReplyMarkdown };
+    }
+  }
+  return null;
+}
+
 async function pollRequestUntilSettled(
   rex: RexClient,
   registry: AdapterRegistry,
@@ -708,6 +744,21 @@ async function pollRequestUntilSettled(
       if (!isConfirmedBlockMissingError(err)) {
         await new Promise((r) => setTimeout(r, 450));
         continue;
+      }
+      // If a local pane closed after writing its completed reply (drop file with EOF sentinel or
+      // finalized structured transcript) before the first wait, recover that answer instead of failing.
+      if (!record.isRemoteServer) {
+        const recovered = tryRecoverLocalCompletedReply(adapter, record);
+        if (recovered) {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: recovered.fidelity,
+            replyMarkdown: recovered.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
       }
       const safeErr = sanitizeDiagnostic(
         `Target pane ${record.targetBlockId} closed or became unreachable: ${err instanceof Error ? err.message : String(err)}`,
@@ -788,50 +839,16 @@ async function pollRequestUntilSettled(
           };
         }
       } else {
-        // Require the request's EOF sentinel for drop-file recovery on exit so an interrupted
-        // partial write is never accepted as complete; then check the finalized structured transcript.
-        const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, false);
-        if (droppedReply !== null) {
+        const recovered = tryRecoverLocalCompletedReply(adapter, record);
+        if (recovered) {
           record = {
             ...record,
             status: "completed",
-            fidelity: "file_drop",
-            replyMarkdown: droppedReply,
+            fidelity: recovered.fidelity,
+            replyMarkdown: recovered.replyMarkdown,
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-        }
-        if (record.transcriptPath && existsSync(record.transcriptPath)) {
-          const txRef = {
-            adapterId: adapter.id,
-            status: "ready" as const,
-            confidence: record.transcriptConfidence,
-            evidence: "resolved",
-            path: record.transcriptPath,
-            secondaryPath:
-              adapter.id === "agy"
-                ? record.transcriptPath.replace(/transcript\.jsonl$/, "transcript_full.jsonl")
-                : undefined,
-          };
-          const txState = adapter.readTranscript(txRef, {
-            sinceCursor: record.preSendCursor,
-            requestId: record.requestId,
-          });
-          if (
-            txState.matchedRequestTurnSeen &&
-            txState.matchedReplyMarkdown &&
-            txState.isIdle &&
-            !txState.hasPendingSubagents
-          ) {
-            record = {
-              ...record,
-              status: "completed",
-              fidelity: "structured_transcript",
-              replyMarkdown: txState.matchedReplyMarkdown,
-            };
-            record = await saveRequestRecordAtomic(record, opts.env);
-            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-          }
         }
       }
 
@@ -914,13 +931,13 @@ async function pollRequestUntilSettled(
           };
         }
       } else {
-        const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, false);
-        if (droppedReply !== null) {
+        const recovered = tryRecoverLocalCompletedReply(adapter, record);
+        if (recovered) {
           record = {
             ...record,
             status: "completed",
-            fidelity: "file_drop",
-            replyMarkdown: droppedReply,
+            fidelity: recovered.fidelity,
+            replyMarkdown: recovered.replyMarkdown,
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
@@ -1148,13 +1165,13 @@ async function pollRequestUntilSettled(
         }
       }
 
-      if (
-        sawRequestInTranscript &&
-        txState.matchedReplyMarkdown &&
-        txState.isIdle &&
-        !txState.hasPendingSubagents &&
-        (isQuiescent || adapter.capabilities.osc7501Support === "none")
-      ) {
+      const requestIsFinal =
+        txState.matchedReplyFinalized === true ||
+        (txState.matchedReplyFinalized === undefined &&
+          txState.isIdle &&
+          !txState.hasPendingSubagents &&
+          (isQuiescent || adapter.capabilities.osc7501Support === "none"));
+      if (sawRequestInTranscript && txState.matchedReplyMarkdown && requestIsFinal) {
         record = {
           ...record,
           status: "completed",
