@@ -1,6 +1,6 @@
 {
   "name": "@diversio/rex-agents",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Cross-harness peer discovery, messaging, spawning, fan-out, and subagent orchestration for AI coding agents running in Rex",
   "license": "MIT",
   "type": "module",
