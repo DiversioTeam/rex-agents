@@ -503,32 +503,48 @@ export async function runHeadlessPeer(
         return;
       }
 
-      const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
-      const doRedact = opts.redact !== false;
-      const clean = stripTerminalControls(parsed.replyMarkdown || "");
-      const safeBody = doRedact ? redactSecrets(clean) : clean;
+      try {
+        const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
+        const doRedact = opts.redact !== false;
+        const clean = stripTerminalControls(parsed.replyMarkdown || "");
+        const safeBody = doRedact ? redactSecrets(clean) : clean;
 
-      resolvePromise({
-        harness: adapter.id,
-        ok: parsed.ok,
-        durationMs,
-        permissionProfile: effectiveProfile,
-        readOnlyEnforced: plan.readOnlyEnforced,
-        subagentPolicyEnforced: plan.subagentPolicyEnforced,
-        dangerousModeApplied,
-        dangerousFlagsUsed,
-        sessionId: parsed.sessionId,
-        replyMarkdown: safeBody,
-        framedReply: frameUntrustedPeerOutput({
+        resolvePromise({
           harness: adapter.id,
-          blockId: "headless",
-          cwd: targetCwd,
-          fidelity: "structured_transcript",
-          content: safeBody,
-          redact: doRedact,
-        }),
-        error: parsed.error,
-      });
+          ok: parsed.ok,
+          durationMs,
+          permissionProfile: effectiveProfile,
+          readOnlyEnforced: plan.readOnlyEnforced,
+          subagentPolicyEnforced: plan.subagentPolicyEnforced,
+          dangerousModeApplied,
+          dangerousFlagsUsed,
+          sessionId: parsed.sessionId,
+          replyMarkdown: safeBody,
+          framedReply: frameUntrustedPeerOutput({
+            harness: adapter.id,
+            blockId: "headless",
+            cwd: targetCwd,
+            fidelity: "structured_transcript",
+            content: safeBody,
+            redact: doRedact,
+          }),
+          error: parsed.error,
+        });
+      } catch (err: unknown) {
+        resolvePromise({
+          harness: adapter.id,
+          ok: false,
+          durationMs,
+          permissionProfile: effectiveProfile,
+          readOnlyEnforced: plan.readOnlyEnforced,
+          subagentPolicyEnforced: plan.subagentPolicyEnforced,
+          dangerousModeApplied,
+          dangerousFlagsUsed,
+          replyMarkdown: "",
+          framedReply: "",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     });
   });
 }

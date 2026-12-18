@@ -425,6 +425,40 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
     assert.equal(allowed.ok, true);
     assert.equal(allowed.dangerousModeApplied, true);
     assert.equal(existsSync(markerFile), true);
+
+    // If one headless worker's parseOutput throws, fanout settles with both the parser error and sibling's reply
+    const throwingParseAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-parse-throw",
+      displayName: "Stub Parse Throw",
+      buildHeadlessExec: (opts) => ({
+        executable: process.execPath,
+        args: ["-e", "console.log('raw-output')"],
+        cwd: opts.cwd,
+        readOnlyEnforced: false,
+        subagentPolicyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
+        parseOutput: () => {
+          throw new Error("boom from parseOutput");
+        },
+      }),
+    };
+    const batchRegistry = new AdapterRegistry([stubAdapter, throwingParseAdapter]);
+    const batchRes = await fanoutPeers(null as unknown as RexClient, batchRegistry, {
+      harnesses: ["stub-headless", "stub-parse-throw"],
+      mode: "headless",
+      cwd: repoA,
+      prompt: "hello",
+      permissionProfile: "read-only",
+    });
+    assert.equal(batchRes.results.length, 2);
+    const okWorker = batchRes.results.find((r) => r.harness === "stub-headless");
+    const badWorker = batchRes.results.find((r) => r.harness === "stub-parse-throw");
+    assert.equal(okWorker?.ok, true);
+    assert.equal(okWorker?.replyMarkdown, "stub-ok");
+    assert.equal(badWorker?.ok, false);
+    assert.match(badWorker?.error ?? "", /boom from parseOutput/);
   } finally {
     process.chdir(prevCwd);
     rmSync(tmp, { recursive: true, force: true });

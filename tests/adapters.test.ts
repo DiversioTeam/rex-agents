@@ -423,16 +423,33 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
     });
     assert.deepEqual(gLegacyHead.args, ["run", "--auto-approve", "--text", "hello"]);
 
-    // `--` end-of-options boundary keeps profile flags before `--` and handles prompts beginning with `-`
+    // `--` end-of-options boundary keeps profile flags before `--` in interactive and headless launches
     const delimited = createDeclarativeAdapter({
       schemaVersion: 1,
       id: "delimited",
       displayName: "Delimited CLI",
       binaryNames: ["goose"],
+      interactiveArgs: ["session", "--"],
       readOnlyArgs: ["--read-only"],
       dangerousArgs: ["--auto-approve"],
       headless: { args: ["run", "--", "{prompt}"], promptMode: "last_arg", outputFormat: "text" },
     });
+    const delIntRo = delimited.buildInteractiveLaunch({
+      cwd: tmp,
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.equal(delIntRo.readOnlyEnforced, true);
+    assert.deepEqual(delIntRo.command.slice(1), ["session", "--read-only", "--"]);
+    const delIntDanger = delimited.buildInteractiveLaunch({
+      cwd: tmp,
+      permissionProfile: "dangerous",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.equal(delIntDanger.dangerousModeApplied, true);
+    assert.deepEqual(delIntDanger.command.slice(1), ["session", "--auto-approve", "--"]);
     const delRo = delimited.buildHeadlessExec!({
       cwd: tmp,
       prompt: "-v --help",

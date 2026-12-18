@@ -136,12 +136,13 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
     buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
       const bin = this.resolveBinary(opts.env);
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
-      const args = [...bin.prefixArgs, ...(manifest.interactiveArgs ?? [])];
+      const interactiveArgs = manifest.interactiveArgs ?? [];
+      const extraProfileArgs: string[] = [];
       let readOnlyEnforced = false;
       let dangerousModeApplied = false;
       let dangerousFlagsUsed: string[] = [];
       if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
-        args.push(...manifest.readOnlyArgs);
+        extraProfileArgs.push(...manifest.readOnlyArgs);
         readOnlyEnforced = true;
       } else if (opts.permissionProfile === "dangerous") {
         const resolved = resolveDangerousModeFlags({
@@ -149,10 +150,20 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
           defaultFlags: defaultDangerousInteractive,
           env: opts.env,
         });
-        args.push(...resolved.flags);
+        extraProfileArgs.push(...resolved.flags);
         dangerousFlagsUsed = resolved.flags;
         dangerousModeApplied = resolved.flags.length > 0;
       }
+      const doubleDashIdx = interactiveArgs.indexOf("--");
+      const args =
+        doubleDashIdx !== -1
+          ? [
+              ...bin.prefixArgs,
+              ...interactiveArgs.slice(0, doubleDashIdx),
+              ...extraProfileArgs,
+              ...interactiveArgs.slice(doubleDashIdx),
+            ]
+          : [...bin.prefixArgs, ...interactiveArgs, ...extraProfileArgs];
       return {
         command: [bin.executable, ...args],
         readOnlyEnforced,
