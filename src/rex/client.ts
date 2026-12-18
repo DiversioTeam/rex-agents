@@ -244,6 +244,7 @@ export class CliRexClient implements RexClient {
           encoding: "utf8",
           timeout: this.timeoutMs,
           maxBuffer: 16 * 1024 * 1024,
+          ...(this.env ? { env: this.env } : {}),
         });
         if (res.error) throw res.error;
         if (res.status !== 0) {
@@ -259,6 +260,7 @@ export class CliRexClient implements RexClient {
         timeout: this.timeoutMs,
         maxBuffer: 16 * 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
+        ...(this.env ? { env: this.env } : {}),
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);

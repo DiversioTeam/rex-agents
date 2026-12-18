@@ -279,11 +279,20 @@ function asProfile(val: unknown, fallback: PermissionProfile): PermissionProfile
   return fallback;
 }
 
-function assertSingleHost(host: string | undefined, toolName: string): string | undefined {
-  if (host && host.toLowerCase() === "all") {
+function parseOptionalHostArg(
+  raw: unknown,
+  toolName: string,
+  allowAll = false,
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(`${toolName} host must be a non-empty string when provided.`);
+  }
+  const trimmed = raw.trim();
+  if (!allowAll && trimmed.toLowerCase() === "all") {
     throw new Error(`${toolName} targets one Rex server at a time; pass a specific host label or omit host.`);
   }
-  return host;
+  return trimmed;
 }
 
 export function buildMcpClientConfigSnippet(command = "rex-agents"): Record<string, unknown> {
@@ -370,7 +379,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "list_agents") {
-      const host = asString(args.host);
+      const host = parseOptionalHostArg(args.host, "list_agents", true);
       const discoverOpts = {
         sessionId: asString(args.session) ?? "all",
         harnessFilter: asString(args.harness),
@@ -390,7 +399,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     if (name === "peek_agent") {
       const target = asString(args.target);
       if (!target) throw new Error("peek_agent requires target");
-      const host = assertSingleHost(asString(args.host), "peek_agent");
+      const host = parseOptionalHostArg(args.host, "peek_agent");
       return peekPeer(deps.getRex(host), deps.registry, {
         target,
         maxTurns: asNum(args.turns) ?? 6,
@@ -406,7 +415,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     if (name === "wait_request") {
       const requestId = asString(args.request_id);
       if (!requestId) throw new Error("wait_request requires request_id");
-      const host = assertSingleHost(asString(args.host), "wait_request");
+      const host = parseOptionalHostArg(args.host, "wait_request");
       const waitSec = asNum(args.wait_seconds) ?? 180;
       return waitForPeerRequest(deps.getRex(host), deps.registry, requestId, {
         waitMs: Math.max(1000, Math.round(waitSec * 1000)),
@@ -429,7 +438,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       }
       const subagents = asSubagents(args.subagents);
       const waitMs = Math.max(1000, Math.round((asNum(args.wait_seconds) ?? 240) * 1000));
-      const host = assertSingleHost(asString(args.host), "ask_agent");
+      const host = parseOptionalHostArg(args.host, "ask_agent");
 
       if (target.startsWith("new:")) {
         const harness = target.slice(4).trim();
@@ -473,12 +482,21 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           env,
         });
         const outcome = sp.initialAskOutcome!;
+        let kept = keep || outcome.status !== "completed";
+        let cleanupWarning: string | undefined;
         if (!keep && outcome.status === "completed") {
-          await closeLeasedPanes(rex, { blockIds: [sp.blockId], env });
+          const closed = await closeLeasedPanes(rex, { blockIds: [sp.blockId], env });
+          if (!closed.closedBlocks.includes(sp.blockId)) {
+            kept = true;
+            cleanupWarning =
+              closed.skipped.find((s) => s.blockId === sp.blockId)?.reason ??
+              "Pane remained open after cleanup attempt.";
+          }
         }
         return {
           spawnedBlockId: sp.blockId,
-          kept: keep || outcome.status !== "completed",
+          kept,
+          ...(cleanupWarning ? { cleanupWarning } : {}),
           ...outcome,
         };
       }
@@ -512,7 +530,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const prompt = typeof args.prompt === "string" ? args.prompt : "";
       if (!prompt.trim()) throw new Error("fanout_agents requires a non-empty prompt");
       const mode = args.mode === "headless" ? "headless" : "pane";
-      const host = assertSingleHost(asString(args.host), "fanout_agents");
+      const host = parseOptionalHostArg(args.host, "fanout_agents");
       if (mode === "headless" && host) {
         throw new Error("Cannot combine host with mode='headless'; headless runs locally.");
       }
@@ -539,7 +557,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     if (name === "spawn_agent") {
       const harness = asString(args.harness);
       if (!harness) throw new Error("spawn_agent requires harness");
-      const host = assertSingleHost(asString(args.host), "spawn_agent");
+      const host = parseOptionalHostArg(args.host, "spawn_agent");
       const rex = deps.getRex(host);
       const splitDir = asString(args.split) as "right" | "left" | "above" | "below" | undefined;
       if (splitDir && !["right", "left", "above", "below"].includes(splitDir)) {
@@ -574,7 +592,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "close_agents") {
-      const host = assertSingleHost(asString(args.host), "close_agents");
+      const host = parseOptionalHostArg(args.host, "close_agents");
       const onlyMine = asBool(args.only_mine) ?? false;
       const targetsRaw = args.targets;
       if (targetsRaw !== undefined && !Array.isArray(targetsRaw)) {
@@ -598,7 +616,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
 
     if (name === "manage_alias") {
       const action = asString(args.action);
-      const host = assertSingleHost(asString(args.host), "manage_alias");
+      const host = parseOptionalHostArg(args.host, "manage_alias");
       const rex = deps.getRex(host);
       const who = rex.whoami();
 

@@ -682,13 +682,33 @@ async function main(): Promise<void> {
           redact,
         });
         const outcome = sp.initialAskOutcome!;
+        let kept = keep || outcome.status !== "completed";
+        let cleanupWarning: string | undefined;
         if (!keep && outcome.status === "completed") {
-          await closeLeasedPanes(getRex(), { blockIds: [sp.blockId] });
+          const closed = await closeLeasedPanes(getRex(), { blockIds: [sp.blockId] });
+          if (!closed.closedBlocks.includes(sp.blockId)) {
+            kept = true;
+            cleanupWarning =
+              closed.skipped.find((s) => s.blockId === sp.blockId)?.reason ??
+              "Pane remained open after cleanup attempt.";
+          }
         }
         if (jsonOut) {
-          console.log(JSON.stringify({ spawnedBlockId: sp.blockId, kept: keep || outcome.status !== "completed", ...outcome }, null, 2));
+          console.log(
+            JSON.stringify(
+              {
+                spawnedBlockId: sp.blockId,
+                kept,
+                ...(cleanupWarning ? { cleanupWarning } : {}),
+                ...outcome,
+              },
+              null,
+              2,
+            ),
+          );
         } else if (outcome.framedReply) {
           console.log(outcome.framedReply);
+          if (cleanupWarning) console.error(`Warning: pane ${sp.blockId} kept open (${cleanupWarning})`);
         } else {
           console.log(`Request ${outcome.requestId} on ${sp.blockId}: status=${outcome.status} ${outcome.error ?? ""}`);
         }

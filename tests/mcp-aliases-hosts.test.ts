@@ -425,6 +425,14 @@ test("Pane aliases: validation, private storage, stale-alias safety, self refusa
     assert.equal(listActiveLeases({ blockId: "block:spawned-worker" }, env).length, 1);
     assert.equal(listPaneAliases({ blockId: "block:spawned-worker" }, env).length, 1);
 
+    // Leased worker MUST NOT close itself through its own @alias or blockId!
+    const selfEnv: NodeJS.ProcessEnv = { ...env, REX_BLOCK: "block:spawned-worker" };
+    const selfClose = await closeLeasedPanes(rex, { blockIds: ["@worker"], env: selfEnv });
+    assert.equal(selfClose.closedBlocks.length, 0);
+    assert.match(selfClose.skipped[0]?.reason ?? "", /caller's own active Rex pane/);
+    assert.equal(rex.closedBlocks.length, 0);
+    assert.equal(listActiveLeases({ blockId: "block:spawned-worker" }, env).length, 1);
+
     rex.onCloseBlock = undefined;
     const closed = await closeLeasedPanes(rex, { blockIds: ["@worker"], env });
     assert.deepEqual(closed.closedBlocks, ["block:spawned-worker"]);
@@ -628,13 +636,92 @@ if (args.includes("hosts")) {
     assert.equal(multi.hostErrors[0]?.host, "offline-box");
     assert.ok(!multi.hostErrors[0]?.error.includes("sk-ant-api03"));
 
-    // 3. Unchanged remote screen with an OLD `--- END PEER QUESTION ---` marker MUST NOT complete
-    //    even if OSC transitions working -> done!
+    // Verify BOTH `no such block` (confirmed missing -> release) and `remote host not found` (transient -> retain)
+    // through the REAL CliRexClient carrying `--server worker` in its argv!
+    const fakeErrRexBin = join(tmp, "fake-err-rex");
+    writeFileSync(
+      fakeErrRexBin,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("whoami")) {
+  console.log(JSON.stringify({ instance_id: "inst-worker", host_id: "host-worker", rex_version: "1.0.2" }));
+  process.exit(0);
+}
+if (args.includes("process")) {
+  const mode = process.env.FAKE_ERR_MODE || "missing";
+  process.stderr.write(mode === "missing" ? "Error: no such block\\n" : "Error: remote host not found\\n");
+  process.exit(1);
+}
+console.log("{}");
+`,
+      "utf8",
+    );
+    chmodSync(fakeErrRexBin, 0o755);
+
+    const leaseErrMissing = await createPreSpawnLease(
+      {
+        hostId: "host-worker",
+        serverInstanceId: "inst-worker",
+        sessionId: "session:w1",
+        harness: "claude",
+        cwd: "/srv/w",
+        ownerBlockId: "block:caller-A",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      leaseErrMissing.leaseId,
+      { status: "active", blockId: "block:w-missing", spawnedPid: 8001 },
+      env,
+    );
+    await setPaneAlias(
+      {
+        alias: "@w-missing",
+        blockId: "block:w-missing",
+        serverInstanceId: "inst-worker",
+        hostId: "host-worker",
+        server: "worker",
+      },
+      env,
+    );
+    const cliWorkerTransient = new CliRexClient({
+      binaryPath: fakeErrRexBin,
+      server: "worker",
+      env: { ...env, FAKE_ERR_MODE: "host" },
+    });
+    const hostErrClose = await closeLeasedPanes(cliWorkerTransient, {
+      blockIds: ["@w-missing"],
+      env: { ...env, FAKE_ERR_MODE: "host" },
+    });
+    assert.match(hostErrClose.skipped[0]?.reason ?? "", /retained/);
+    assert.equal(listActiveLeases({ blockId: "block:w-missing" }, env).length, 1);
+    assert.equal(listPaneAliases({ blockId: "block:w-missing" }, env).length, 1);
+
+    const cliWorkerMissing = new CliRexClient({
+      binaryPath: fakeErrRexBin,
+      server: "worker",
+      env: { ...env, FAKE_ERR_MODE: "missing" },
+    });
+    const missingClose = await closeLeasedPanes(cliWorkerMissing, {
+      blockIds: ["@w-missing"],
+      env: { ...env, FAKE_ERR_MODE: "missing" },
+    });
+    assert.match(missingClose.skipped[0]?.reason ?? "", /Already closed/);
+    assert.equal(listActiveLeases({ blockId: "block:w-missing" }, env).length, 0);
+    assert.equal(listPaneAliases({ blockId: "block:w-missing" }, env).length, 0);
+
+    // 3. Footer-only viewport change + OSC working->done with an OLD `--- END PEER QUESTION ---` marker
+    //    MUST NOT complete with `Previous turn only`!
     remoteRex.onSubmit = (blockId) => {
       remoteRex.statuses.set(blockId, [
         { owner: { pid: 9001, name: "claude" }, id: "root", state: "working", msg: "thinking" },
       ]);
       setTimeout(() => {
+        remoteRex.screens.set(
+          blockId,
+          "--- END PEER QUESTION ---\nPrevious turn only\n❯ \ncontext: 84% remaining",
+        );
         remoteRex.statuses.set(blockId, [
           { owner: { pid: 9001, name: "claude" }, id: "root", state: "done", msg: "done" },
         ]);
@@ -932,6 +1019,35 @@ if (args.includes("hosts")) {
     });
     assert.equal(leasedNoWait.readOnlyMode, "enforced_by_lease");
     assert.equal(getPeerRequestResult(leasedNoWait.requestId, { env }).readOnlyMode, "enforced_by_lease");
+
+    // Resuming a local request through a mismatched remote client without `forServer` MUST reject
+    // WITHOUT mutating the local request record to `failed`!
+    const remoteNoSwitch: RexClient = {
+      ...remoteRex,
+      server: "mac-mini",
+      forServer: undefined,
+      whoami: () => remoteRex.whoami(),
+      listSessions: () => remoteRex.listSessions(),
+      listWindows: () => remoteRex.listWindows(),
+      inspectSession: (s) => remoteRex.inspectSession(s),
+      listBlocks: () => remoteRex.listBlocks(),
+      getBlockProcess: (b) => remoteRex.getBlockProcess(b),
+      getBlockProgramStatus: (b) => remoteRex.getBlockProgramStatus(b),
+      getBlockResumeRecords: (b) => remoteRex.getBlockResumeRecords(b),
+      getBlockTitle: (b) => remoteRex.getBlockTitle(b),
+      getBlockModes: () => remoteRex.getBlockModes(),
+      captureBlock: (b) => remoteRex.captureBlock(b),
+      submitText: (b, t) => remoteRex.submitText(b, t),
+      openWindow: (o) => remoteRex.openWindow(o),
+      openSplit: (o) => remoteRex.openSplit(o),
+      closeBlock: (b) => remoteRex.closeBlock(b),
+      closeWindow: () => remoteRex.closeWindow(),
+    };
+    await assert.rejects(
+      () => waitForPeerRequest(remoteNoSwitch, registry, leasedNoWait.requestId, { env }),
+      /local Rex server.*cannot switch servers/,
+    );
+    assert.equal(getPeerRequestResult(leasedNoWait.requestId, { env }).status, "delivered");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1068,7 +1184,7 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     assert.ok(!blockedText.includes("sk-ant-api03"), "blocked OSC diagnostic must be redacted");
     assert.match(blockedText, /"status": "blocked"/);
 
-    // 5. MCP close_agents rejects empty `{}` and `{ targets: [] }` and closes ZERO panes across two owners!
+    // 5. MCP close_agents rejects empty `{}`, `{ targets: [] }`, AND whitespace-only `host: "   "`!
     const closeEmpty = await dispatch({
       jsonrpc: "2.0",
       id: 6,
@@ -1083,7 +1199,94 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       params: { name: "close_agents", arguments: { targets: [] } },
     });
     assert.equal((closeEmptyArr?.result as { isError: boolean }).isError, true);
+    const closeBlankHost = await dispatch({
+      jsonrpc: "2.0",
+      id: 71,
+      method: "tools/call",
+      params: { name: "close_agents", arguments: { host: "   ", only_mine: true } },
+    });
+    assert.equal((closeBlankHost?.result as { isError: boolean }).isError, true);
     assert.equal(localRex.closedBlocks.length, 0);
+
+    // 5b. Ephemeral MCP `ask_agent(target="new:...")` reports `kept: true` + `cleanupWarning` when close skips!
+    const ephemAdapter: HarnessAdapter = {
+      id: "claude",
+      displayName: "Claude Code",
+      aliases: [],
+      testedVersions: "test",
+      capabilities: {
+        interactiveTui: true,
+        headlessExec: false,
+        structuredTranscript: "none",
+        osc7501Support: "native",
+        sameCwdDisambiguation: "none",
+        enforcesReadOnlyFlags: true,
+        enforcesSubagentFlags: false,
+        subagents: {
+          supported: false,
+          callerDelegationHint: "",
+          calleeEncourageHint: "",
+          calleeForbidHint: "",
+        },
+      },
+      resolveBinary: () => ({ executable: "/usr/local/bin/claude", prefixArgs: [], source: "path" }),
+      detectProcess: (snap) =>
+        snap.process.foreground?.name === "claude"
+          ? { adapterId: "claude", harnessPid: snap.process.foreground.pid, isForegroundItself: true }
+          : null,
+      resolveTranscript: () => ({
+        adapterId: "claude",
+        status: "unavailable",
+        confidence: "none",
+        evidence: "none",
+      }),
+      readTranscript: () => ({ turns: [], isIdle: true, hasPendingSubagents: false, cursor: {} }),
+      classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+      buildInteractiveLaunch: () => ({
+        command: ["/usr/local/bin/claude", "--permission-mode", "plan"],
+        readOnlyEnforced: true,
+        subagentPolicyEnforced: false,
+      }),
+    };
+    const ephemReg = new AdapterRegistry([ephemAdapter], { loadUserDeclarative: false });
+    const ephemDispatch = createMcpDispatcher({
+      registry: ephemReg,
+      getRex: () => localRex,
+      version: "0.3.0-test",
+      env,
+    });
+    localRex.onOpenWindow = () => {
+      attachClaudePane(localRex, {
+        blockId: "block:ephem-kept",
+        windowId: "window:ephem",
+        pid: process.pid,
+        cwd,
+        state: "idle",
+        screen: "❯ ",
+      });
+      return { window_id: "window:ephem", block_ids: ["block:ephem-kept"] };
+    };
+    localRex.onSubmit = (_blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      const dropPath = join(stateDir, "replies", `${reqId}.md`);
+      writeFileSync(dropPath, `Ephemeral answer\n${buildReplySentinel(reqId)}\n`, "utf8");
+    };
+    localRex.onCloseBlock = () => {
+      throw new Error("ECONNREFUSED socket busy");
+    };
+    const ephemAsk = await ephemDispatch({
+      jsonrpc: "2.0",
+      id: 72,
+      method: "tools/call",
+      params: { name: "ask_agent", arguments: { target: "new:claude", prompt: "Quick check" } },
+    });
+    const ephemPayload = JSON.parse(
+      (ephemAsk?.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { status: string; kept: boolean; cleanupWarning?: string };
+    assert.equal(ephemPayload.status, "completed");
+    assert.equal(ephemPayload.kept, true);
+    assert.match(ephemPayload.cleanupWarning ?? "", /retained/);
+    localRex.onCloseBlock = undefined;
 
     // 6. Rejects host="all" on single-host tools.
     const badHost = await dispatch({

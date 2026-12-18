@@ -170,13 +170,31 @@ function buildRemoteDirectCommand(
   return [remoteAbsBin, ...rest];
 }
 
+function extractRexStderrOrMessage(err: unknown): string {
+  if (err && typeof err === "object") {
+    const stderrVal = (err as { stderr?: unknown }).stderr;
+    if (typeof stderrVal === "string" && stderrVal.trim().length > 0) {
+      return stderrVal.trim();
+    }
+    if (Buffer.isBuffer(stderrVal)) {
+      const text = stderrVal.toString("utf8").trim();
+      if (text.length > 0) return text;
+    }
+  }
+  const msg = safeErrorMessage(err);
+  // Strip Node execFileSync's "Command failed: <binary> --server <host> ...\n" header so CLI flags
+  // such as `--server` never mask Rex's actual stderr diagnostic.
+  const stripped = msg.replace(/^Command failed:[^\n]*\n?/, "").trim();
+  return stripped || msg;
+}
+
 function isConfirmedBlockMissingError(err: unknown): boolean {
-  const raw = safeErrorMessage(err);
-  if (/\b(host|server|socket|connection|network|dns|timeout|timed out)\b/i.test(raw)) {
+  const detail = extractRexStderrOrMessage(err);
+  if (/\b(host|server|socket|connection|network|dns|timeout|timed out|refused|unreachable)\b/i.test(detail)) {
     return false;
   }
   return /\b(block\b[^\n]*\b(not found|does not exist|already closed)|no such block|unknown block)\b/i.test(
-    raw,
+    detail,
   );
 }
 
@@ -753,9 +771,22 @@ export async function closeLeasedPanes(
   const env = opts.env ?? process.env;
   const isRemoteServer = Boolean(rex.server);
   const who = rex.whoami();
+  let isSameLocalInstance = !isRemoteServer;
+  if (isRemoteServer) {
+    if (who.block_id) {
+      isSameLocalInstance = true;
+    } else if (rex.forServer) {
+      try {
+        isSameLocalInstance = rex.forServer(undefined).whoami().instance_id === who.instance_id;
+      } catch {
+        isSameLocalInstance = false;
+      }
+    }
+  }
   const callerBlockId = isRemoteServer
-    ? env.REX_BLOCK?.trim() || null
+    ? env.REX_BLOCK?.trim() || (isSameLocalInstance ? who.block_id || null : null)
     : env.REX_BLOCK?.trim() || who.block_id || null;
+  const localSelfBlockId = isSameLocalInstance ? callerBlockId : null;
 
   if (opts.onlyMine && !callerBlockId) {
     throw new Error(
@@ -800,6 +831,13 @@ export async function closeLeasedPanes(
 
   for (const item of targets) {
     const { blockId, lease } = item;
+    if (localSelfBlockId && blockId === localSelfBlockId) {
+      skipped.push({
+        blockId,
+        reason: "Refusing to close caller's own active Rex pane",
+      });
+      continue;
+    }
     if (!lease) {
       skipped.push({
         blockId,

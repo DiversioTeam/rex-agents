@@ -514,10 +514,19 @@ export async function waitForPeerRequest(
   if (record.status === "completed" && record.replyMarkdown !== undefined) {
     return formatCompletedOutcome(record, savedReadOnlyMode, opts?.redact);
   }
-  const effectiveRex =
-    record.server && rex.server !== record.server && rex.forServer
-      ? rex.forServer(record.server)
-      : rex;
+  const targetServer = record.server ?? undefined;
+  const currentServer = rex.server ?? undefined;
+  let effectiveRex = rex;
+  if (currentServer !== targetServer) {
+    if (rex.forServer) {
+      effectiveRex = rex.forServer(targetServer);
+    } else {
+      throw new Error(
+        `Request "${requestId}" targets ${targetServer ? `remote host "${targetServer}"` : "the local Rex server"}, ` +
+          `but the provided Rex client is bound to ${currentServer ? `remote host "${currentServer}"` : "the local Rex server"} and cannot switch servers.`,
+      );
+    }
+  }
   return pollRequestUntilSettled(effectiveRex, registry, record, {
     waitMs: opts?.waitMs ?? 180_000,
     readOnlyMode: savedReadOnlyMode,
@@ -710,23 +719,25 @@ async function pollRequestUntilSettled(
         const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
         const endMarker = "--- END PEER QUESTION ---";
         const headerIdx = rawScreen.lastIndexOf(requestHeader);
-        const afterPromptIdx =
-          headerIdx !== -1
-            ? rawScreen.indexOf(endMarker, headerIdx)
-            : rawScreen.lastIndexOf(endMarker);
+        const afterCurrentPromptIdx =
+          headerIdx !== -1 ? rawScreen.indexOf(endMarker, headerIdx) : -1;
         const replyRegion =
-          afterPromptIdx !== -1 ? rawScreen.slice(afterPromptIdx + endMarker.length) : rawScreen;
+          afterCurrentPromptIdx !== -1
+            ? rawScreen.slice(afterCurrentPromptIdx + endMarker.length)
+            : rawScreen;
         const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
         const hasStandaloneSentinel = sentinelIdx !== -1;
 
-        const screenChanged =
-          opts.preSendScreen !== undefined ? rawScreen !== opts.preSendScreen : headerIdx !== -1;
+        // Without the standalone request sentinel, only complete via OSC working->resting
+        // when the current request_id header + end marker are present AND non-empty reply text
+        // follows them (never matching a prior turn's marker or a footer-only viewport change).
         const hasVerifiedOscReply =
           !isNonOsc &&
           isQuiescent &&
           sawWorkingTransition &&
-          screenChanged &&
-          (headerIdx !== -1 || opts.preSendScreen !== undefined);
+          headerIdx !== -1 &&
+          afterCurrentPromptIdx !== -1 &&
+          replyRegion.trim().length > 0;
 
         if (hasStandaloneSentinel || hasVerifiedOscReply) {
           const extracted = hasStandaloneSentinel ? replyRegion.slice(0, sentinelIdx) : replyRegion;
