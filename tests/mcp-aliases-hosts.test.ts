@@ -2835,6 +2835,27 @@ console.log("{}");
       ["block:remote-bash-worker"],
       "shell-backed worker must be discovered after boot while bare login shell and unrelated script stay excluded",
     );
+    // In Bash, `-e` is exit-on-error (NOT eval!), so `interactiveArgs: ["-e", "/opt/peer/agent.sh"]`
+    // (without explicit `scriptPath`) MUST still infer `/opt/peer/agent.sh` and discover the worker PID!
+    const bashExitOnErrAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "bash-e-agent",
+      displayName: "Bash -e Agent",
+      binaryNames: ["/bin/bash"],
+      interactiveArgs: ["-e", "/opt/peer/agent.sh"],
+      readyPromptRegex: "ready>",
+    });
+    const bashExitOnErrReg = new AdapterRegistry([bashExitOnErrAdapter], { loadUserDeclarative: false });
+    const bashFlagDisc = discoverAgents(remoteRex, bashExitOnErrReg, {
+      cwdFilter: "/srv/bash-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      bashFlagDisc.agents.map((a) => ({ blockId: a.blockId, pid: a.harnessPid })),
+      [{ blockId: "block:remote-bash-worker", pid: 66040 }],
+      "bash -e /opt/peer/agent.sh must infer script path and discover the worker PID",
+    );
     // While the shell-backed worker (in `/srv/bash-app`) runs a foreground `sh` child in a DIFFERENT
     // directory (`/srv/other-project`), ordinary discovery MUST still list it with the parent harness's
     // cwd (`/srv/bash-app`), `idleOnly` MUST exclude it until the child exits, AND an ask scoped to
@@ -3192,6 +3213,14 @@ console.log("{}");
       interactiveArgs: ["-m", "worker_module", "format.py"],
       readyPromptRegex: "ready>",
     });
+    const pyModAttachedAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-mod-attached-agent",
+      displayName: "Python Attached Module Agent",
+      binaryNames: ["python3"],
+      interactiveArgs: ["-mworker_module", "format.py"],
+      readyPromptRegex: "ready>",
+    });
     const pyCmdAdapter = createDeclarativeAdapter({
       schemaVersion: 1,
       id: "py-cmd-agent",
@@ -3200,7 +3229,9 @@ console.log("{}");
       interactiveArgs: ["-c", "import worker", "format.py"],
       readyPromptRegex: "ready>",
     });
-    const pyModReg = new AdapterRegistry([pyModAdapter, pyCmdAdapter], { loadUserDeclarative: false });
+    const pyModReg = new AdapterRegistry([pyModAdapter, pyModAttachedAdapter, pyCmdAdapter], {
+      loadUserDeclarative: false,
+    });
     remoteRex.blocks.push({
       block_id: "block:remote-py-standalone-format",
       window_id: "window:remote-py-mod",

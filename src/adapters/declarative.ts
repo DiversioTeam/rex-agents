@@ -25,55 +25,111 @@ import type {
   TranscriptRef,
 } from "./types.js";
 
-const VALUE_TAKING_INTERPRETER_FLAGS = new Set([
-  // Python
-  "-W",
-  "-X",
-  "--check-hash-based-pycs",
-  // Node / Bun / Deno
-  "-r",
-  "--require",
-  "--import",
-  "--loader",
-  "--experimental-loader",
-  "-C",
-  "--conditions",
-  "--env-file",
-  "--env-file-if-exists",
-  "--preload",
-  "--config",
-  // Java
-  "-cp",
-  "-classpath",
-  "--class-path",
-  "--module-path",
-  "--add-opens",
-  "--add-exports",
-  // uv
-  "--directory",
-  "--project",
-  "--python",
-  "--with",
-]);
+type InterpreterFamily = "python" | "shell" | "js" | "ruby" | "perl" | "php" | "lua" | "java" | "uv" | "other";
 
-/**
- * Interpreter flags that switch execution into module or inline-command mode, where all
- * subsequent positional arguments belong to the module/command rather than a script file.
- */
-const NON_SCRIPT_EXEC_MODE_FLAGS = new Set([
-  "-c",
-  "-m",
-  "-e",
-  "--eval",
-  "-p",
-  "--print",
-]);
+interface InterpreterArgGrammar {
+  stopShort: string;
+  valueShort: string;
+  stopLong: ReadonlySet<string>;
+  valueLong: ReadonlySet<string>;
+}
 
-function extractConfiguredScript(manifest: DeclarativeAdapterManifest): string | null {
+const INTERPRETER_GRAMMARS: Record<InterpreterFamily, InterpreterArgGrammar> = {
+  python: {
+    stopShort: "cm",
+    valueShort: "WX",
+    stopLong: new Set(),
+    valueLong: new Set(["--check-hash-based-pycs"]),
+  },
+  shell: {
+    stopShort: "cs",
+    valueShort: "o",
+    stopLong: new Set(),
+    valueLong: new Set(["--rcfile", "--init-file"]),
+  },
+  js: {
+    stopShort: "ep",
+    valueShort: "rC",
+    stopLong: new Set(["--eval", "--print"]),
+    valueLong: new Set([
+      "--require",
+      "--import",
+      "--loader",
+      "--experimental-loader",
+      "--conditions",
+      "--env-file",
+      "--env-file-if-exists",
+      "--preload",
+      "--config",
+    ]),
+  },
+  ruby: {
+    stopShort: "e",
+    valueShort: "Ir",
+    stopLong: new Set(),
+    valueLong: new Set(),
+  },
+  perl: {
+    stopShort: "eE",
+    valueShort: "I",
+    stopLong: new Set(),
+    valueLong: new Set(),
+  },
+  php: {
+    stopShort: "rBREF",
+    valueShort: "dc",
+    stopLong: new Set(),
+    valueLong: new Set(),
+  },
+  lua: {
+    stopShort: "e",
+    valueShort: "l",
+    stopLong: new Set(),
+    valueLong: new Set(),
+  },
+  java: {
+    stopShort: "",
+    valueShort: "",
+    stopLong: new Set(),
+    valueLong: new Set(["-cp", "-classpath", "--class-path", "--module-path", "--add-opens", "--add-exports"]),
+  },
+  uv: {
+    stopShort: "",
+    valueShort: "",
+    stopLong: new Set(),
+    valueLong: new Set(["--directory", "--project", "--python", "--with"]),
+  },
+  other: {
+    stopShort: "",
+    valueShort: "",
+    stopLong: new Set(),
+    valueLong: new Set(),
+  },
+};
+
+function getInterpreterFamily(rawBase: string): InterpreterFamily {
+  const lower = rawBase.toLowerCase().replace(/\.exe$/, "");
+  if (/^(?:pythonw?|pypy)\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "python";
+  if (/^(?:sh|bash|zsh|fish|dash|ash|ksh|csh|tcsh)\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "shell";
+  if (/^(?:node(?:js)?\d*(?:\.\d+)*[a-z]?|bun|deno|tsx|npx)$/.test(lower)) return "js";
+  if (/^ruby\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "ruby";
+  if (/^perl\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "perl";
+  if (/^php\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "php";
+  if (/^luajit?\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "lua";
+  if (/^java\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "java";
+  if (lower === "uv" || lower === "uvx") return "uv";
+  return "other";
+}
+
+function extractConfiguredScript(
+  manifest: DeclarativeAdapterManifest,
+  interpreterFamily: InterpreterFamily,
+): string | null {
   const explicit = manifest.scriptPath?.trim();
   if (explicit) return explicit;
   const args = manifest.interactiveArgs;
   if (!args) return null;
+  const grammar = INTERPRETER_GRAMMARS[interpreterFamily];
   let afterDoubleDash = false;
   let skipNext = false;
   for (const raw of args) {
@@ -88,13 +144,31 @@ function extractConfiguredScript(manifest: DeclarativeAdapterManifest): string |
         afterDoubleDash = true;
         continue;
       }
-      if (trimmed.startsWith("-")) {
+      if (interpreterFamily === "shell" && trimmed.startsWith("+") && trimmed.length > 1) {
+        if (trimmed === "+o") skipNext = true;
+        continue;
+      }
+      if (trimmed.startsWith("-") && trimmed.length > 1) {
         const flagName = trimmed.includes("=") ? trimmed.slice(0, trimmed.indexOf("=")) : trimmed;
-        if (NON_SCRIPT_EXEC_MODE_FLAGS.has(flagName)) {
+        if (grammar.stopLong.has(flagName)) {
           return null;
         }
-        if (!trimmed.includes("=") && VALUE_TAKING_INTERPRETER_FLAGS.has(trimmed)) {
-          skipNext = true;
+        if (grammar.valueLong.has(flagName)) {
+          if (!trimmed.includes("=")) skipNext = true;
+          continue;
+        }
+        if (!trimmed.startsWith("--")) {
+          const cluster = trimmed.slice(1);
+          for (let i = 0; i < cluster.length; i++) {
+            const ch = cluster[i]!;
+            if (grammar.stopShort.includes(ch)) {
+              return null;
+            }
+            if (grammar.valueShort.includes(ch)) {
+              if (i === cluster.length - 1) skipNext = true;
+              break;
+            }
+          }
         }
         continue;
       }
@@ -165,7 +239,9 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       bareDedicatedBinSet.add(lower);
     }
   }
-  const configuredScript = extractConfiguredScript(manifest);
+  const interpreterFamily: InterpreterFamily =
+    interpreterBins.length > 0 ? getInterpreterFamily(interpreterBins[0]!.base) : "other";
+  const configuredScript = extractConfiguredScript(manifest, interpreterFamily);
   const remoteBinEnvVar = getRemoteBinaryEnvVar(manifest.id);
   const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
   const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
