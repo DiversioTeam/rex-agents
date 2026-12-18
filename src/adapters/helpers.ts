@@ -251,7 +251,12 @@ export function getUserConfigPath(env: NodeJS.ProcessEnv = process.env): string 
 }
 
 export function getDangerousArgsEnvVar(adapterId: string): string {
-  return `REX_AGENTS_DANGEROUS_ARGS_${adapterId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+  const encoded = Array.from(adapterId.toLowerCase(), (ch) =>
+    /^[a-z0-9]$/.test(ch)
+      ? ch.toUpperCase()
+      : `_${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(2, "0")}_`,
+  ).join("");
+  return `REX_AGENTS_DANGEROUS_ARGS_${encoded}`;
 }
 
 /**

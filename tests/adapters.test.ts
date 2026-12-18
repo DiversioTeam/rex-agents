@@ -610,6 +610,48 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
     assert.deepEqual(parseArgOverrideString('["--label","","--auto-approve"]'), ["--label", "", "--auto-approve"]);
     assert.deepEqual(parseArgOverrideString('--label "" --auto-approve'), ["--label", "", "--auto-approve"]);
 
+    // Hyphenated and underscored declarative adapter IDs map to distinct env override variables
+    const teamHyphen = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "team-cli",
+      displayName: "Team Hyphen CLI",
+      binaryNames: ["goose"],
+      dangerousArgs: ["--hyphen-default"],
+      headless: { args: ["run"], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const teamUnderscore = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "team_cli",
+      displayName: "Team Underscore CLI",
+      binaryNames: ["goose"],
+      dangerousArgs: ["--underscore-default"],
+      headless: { args: ["run"], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const hyphenVar = teamHyphen.capabilities.dangerousMode!.envOverrideVar;
+    const underscoreVar = teamUnderscore.capabilities.dangerousMode!.envOverrideVar;
+    assert.notEqual(hyphenVar, underscoreVar);
+    const overrideOnlyHyphenEnv = { ...baseEnv, [hyphenVar]: "--hyphen-override" };
+    assert.deepEqual(
+      teamHyphen.buildHeadlessExec!({
+        cwd: tmp,
+        prompt: "hi",
+        permissionProfile: "dangerous",
+        subagentPolicy: "allow",
+        env: overrideOnlyHyphenEnv,
+      }).dangerousFlagsUsed,
+      ["--hyphen-override"],
+    );
+    assert.deepEqual(
+      teamUnderscore.buildHeadlessExec!({
+        cwd: tmp,
+        prompt: "hi",
+        permissionProfile: "dangerous",
+        subagentPolicy: "allow",
+        env: overrideOnlyHyphenEnv,
+      }).dangerousFlagsUsed,
+      ["--underscore-default"],
+    );
+
     // World-writable config.json is ignored for security
     chmodSync(cfgPath, 0o666);
     const ignoredUnsafe = resolveDangerousModeFlags({
