@@ -386,6 +386,37 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
     });
     assert.equal(staleSigAsk.status, "delivered");
     assert.equal(staleSigAsk.readOnlyMode, "advisory");
+
+    // Missing or fallback `"alive"` start signature must also fall back to `advisory`
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid, spawnedStartSig: null },
+      env,
+    );
+    const missingSigAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(missingSigAsk.status, "delivered");
+    assert.equal(missingSigAsk.readOnlyMode, "advisory");
+
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { spawnedPid: process.pid, spawnedStartSig: "alive" },
+      env,
+    );
+    const fallbackAliveSigAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(fallbackAliveSigAsk.status, "delivered");
+    assert.equal(fallbackAliveSigAsk.readOnlyMode, "advisory");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -568,6 +599,30 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
       /outside-repository directory.*--allow-cross-repo/,
     );
     assert.equal(existsSync(markerFile), false, "headless fanout must not execute stub without --allow-cross-repo");
+
+    // An adapter returning an out-of-scope `plan.cwd` (e.g. repoB when caller requested repoA)
+    // must be rejected BEFORE executing the binary unless `allowCrossRepo: true`.
+    const escapingCwdAdapter: HarnessAdapter = {
+      ...stubAdapter,
+      id: "stub-escaping-cwd",
+      displayName: "Stub Escaping Cwd",
+      buildHeadlessExec: (opts) => ({
+        ...stubAdapter.buildHeadlessExec!(opts),
+        cwd: repoB,
+      }),
+    };
+    const escapingRegistry = new AdapterRegistry([escapingCwdAdapter]);
+    await assert.rejects(
+      () =>
+        runHeadlessPeer(escapingRegistry, {
+          harness: "stub-escaping-cwd",
+          cwd: repoA,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+        }),
+      /outside-repository directory.*--allow-cross-repo/,
+    );
+    assert.equal(existsSync(markerFile), false, "adapter returning out-of-scope plan.cwd must not execute");
 
     const allowed = await runHeadlessPeer(registry, {
       harness: "stub-headless",

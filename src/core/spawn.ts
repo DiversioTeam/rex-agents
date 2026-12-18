@@ -440,6 +440,8 @@ export async function runHeadlessPeer(
     subagentPolicy: opts.subagentPolicy ?? "allow",
     env,
   });
+  const effectivePlanCwd = safeRealpath(plan.cwd || targetCwd);
+  assertWithinLaunchScope(effectivePlanCwd, adapter.id, opts.allowCrossRepo, "run headless");
   const dangerousModeApplied = plan.dangerousModeApplied ?? false;
   const dangerousFlagsUsed = plan.dangerousFlagsUsed ?? [];
 
@@ -449,7 +451,7 @@ export async function runHeadlessPeer(
 
   return new Promise<HeadlessRunResult>((resolvePromise) => {
     const child = spawn(plan.executable, plan.args, {
-      cwd: plan.cwd,
+      cwd: effectivePlanCwd,
       env: childEnv,
       detached: true,
       stdio: ["pipe", "pipe", "pipe"],
@@ -551,7 +553,7 @@ export async function runHeadlessPeer(
           framedReply: frameUntrustedPeerOutput({
             harness: adapter.id,
             blockId: "headless",
-            cwd: targetCwd,
+            cwd: effectivePlanCwd,
             fidelity: "structured_transcript",
             content: safeBody,
             redact: doRedact,

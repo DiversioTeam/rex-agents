@@ -123,10 +123,9 @@ function isReadOnlyEnforcedByActiveLease(peer: DiscoveredAgentPane): boolean {
   if (lease.harness !== peer.harness) return false;
   if (!lease.spawnedPid || lease.spawnedPid !== peer.harnessPid) return false;
   if (peer.privilege === "bypass") return false;
-  if (lease.spawnedStartSig) {
-    const liveSig = getProcessStartSignature(peer.harnessPid);
-    if (!liveSig || liveSig !== lease.spawnedStartSig) return false;
-  }
+  if (!lease.spawnedStartSig || lease.spawnedStartSig === "alive") return false;
+  const liveSig = getProcessStartSignature(peer.harnessPid);
+  if (!liveSig || liveSig === "alive" || liveSig !== lease.spawnedStartSig) return false;
   return true;
 }
 
