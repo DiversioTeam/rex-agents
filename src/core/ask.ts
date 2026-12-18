@@ -674,15 +674,21 @@ function tryExtractRemoteScreenReply(
   return { kind: "completed", replyMarkdown: replyRegion.slice(0, sentinelIdx).trim() };
 }
 
-function tryRecoverLocalCompletedReply(
+type LocalRecoveryOutcome =
+  | { kind: "completed"; fidelity: "file_drop" | "structured_transcript"; replyMarkdown: string }
+  | { kind: "failed"; error: string };
+
+function tryRecoverLocalTranscriptOutcome(
   adapter: HarnessAdapter,
   record: PeerRequestRecord,
-): { fidelity: "file_drop" | "structured_transcript"; replyMarkdown: string } | null {
+  redact?: boolean,
+): LocalRecoveryOutcome | null {
   // Require the request's EOF sentinel for drop-file recovery so an interrupted partial write
-  // is never accepted as complete; then check the request-matched finalized structured transcript.
+  // is never accepted as complete; then check the request-matched structured transcript for
+  // either a finalized reply or a matched terminal failure (e.g. Pi `aborted`/`error`).
   const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, false);
   if (droppedReply !== null) {
-    return { fidelity: "file_drop", replyMarkdown: droppedReply };
+    return { kind: "completed", fidelity: "file_drop", replyMarkdown: droppedReply };
   }
   if (record.transcriptPath && existsSync(record.transcriptPath)) {
     const txRef = {
@@ -704,7 +710,17 @@ function tryRecoverLocalCompletedReply(
       txState.matchedReplyFinalized === true ||
       (txState.matchedReplyFinalized === undefined && txState.isIdle && !txState.hasPendingSubagents);
     if (txState.matchedRequestTurnSeen && txState.matchedReplyMarkdown && requestIsFinal) {
-      return { fidelity: "structured_transcript", replyMarkdown: txState.matchedReplyMarkdown };
+      return { kind: "completed", fidelity: "structured_transcript", replyMarkdown: txState.matchedReplyMarkdown };
+    }
+    if (txState.matchedRequestTurnSeen && !requestIsFinal && txState.matchedReplyError) {
+      return {
+        kind: "failed",
+        error:
+          sanitizeDiagnostic(
+            `Target ${record.targetBlockId} (${record.targetHarness}) failed in transcript: ${txState.matchedReplyError}`,
+            redact,
+          ) ?? txState.matchedReplyError,
+      };
     }
   }
   return null;
@@ -752,10 +768,11 @@ async function pollRequestUntilSettled(
         continue;
       }
       // If a local pane closed after writing its completed reply (drop file with EOF sentinel or
-      // finalized structured transcript) before the first wait, recover that answer instead of failing.
+      // finalized structured transcript) or a matched transcript failure before the first wait,
+      // recover that request-specific outcome instead of overwriting it with pane closure.
       if (!record.isRemoteServer) {
-        const recovered = tryRecoverLocalCompletedReply(adapter, record);
-        if (recovered) {
+        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
+        if (recovered?.kind === "completed") {
           record = {
             ...record,
             status: "completed",
@@ -764,6 +781,13 @@ async function pollRequestUntilSettled(
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (recovered?.kind === "failed") {
+          record = await saveRequestRecordAtomic(
+            { ...record, status: "failed", error: recovered.error },
+            opts.env,
+          );
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
         }
       }
       const safeErr = sanitizeDiagnostic(
@@ -845,8 +869,8 @@ async function pollRequestUntilSettled(
           };
         }
       } else {
-        const recovered = tryRecoverLocalCompletedReply(adapter, record);
-        if (recovered) {
+        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
+        if (recovered?.kind === "completed") {
           record = {
             ...record,
             status: "completed",
@@ -855,6 +879,13 @@ async function pollRequestUntilSettled(
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (recovered?.kind === "failed") {
+          record = await saveRequestRecordAtomic(
+            { ...record, status: "failed", error: recovered.error },
+            opts.env,
+          );
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
         }
       }
 
@@ -886,7 +917,11 @@ async function pollRequestUntilSettled(
       sawWorkingTransition = true;
       restingStreak = 0;
       if (record.status !== "running") {
-        record = await saveRequestRecordAtomic({ ...record, status: "running" }, opts.env);
+        record = await saveRequestRecordAtomic(
+          { ...record, status: "running", blockedKind: null, error: undefined },
+          opts.env,
+          { allowUnblock: true },
+        );
         if (record.status === "completed" && record.replyMarkdown !== undefined) {
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
         }
@@ -937,8 +972,8 @@ async function pollRequestUntilSettled(
           };
         }
       } else {
-        const recovered = tryRecoverLocalCompletedReply(adapter, record);
-        if (recovered) {
+        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
+        if (recovered?.kind === "completed") {
           record = {
             ...record,
             status: "completed",
@@ -947,6 +982,13 @@ async function pollRequestUntilSettled(
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (recovered?.kind === "failed") {
+          record = await saveRequestRecordAtomic(
+            { ...record, status: "failed", error: recovered.error },
+            opts.env,
+          );
+          return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
         }
       }
       const safeBlocked = sanitizeDiagnostic(

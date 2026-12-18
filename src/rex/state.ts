@@ -474,6 +474,7 @@ export interface PeerRequestRecord {
   replyMarkdown?: string;
   blockedKind?: string | null;
   error?: string;
+  revision?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -487,15 +488,22 @@ export function getReplyFilePath(requestId: string, env?: NodeJS.ProcessEnv): st
   return join(dir, `${safeFileKey(requestId)}.md`);
 }
 
-const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", "failed", "blocked", "timed_out"]);
+const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", "failed", "timed_out"]);
+
+export interface SaveRequestOptions {
+  allowUnblock?: boolean;
+}
 
 function applyRequestRecordTransition(
   filePath: string,
   rec: PeerRequestRecord,
+  saveOpts?: SaveRequestOptions,
 ): PeerRequestRecord {
   // Never let a stale update (running timeout, or an overlapping waiter observing pane closure
   // as "failed") overwrite an already-persisted completed reply, nor let a non-terminal status
-  // regress an already-terminal record.
+  // regress an already-terminal record. For `blocked`, preserve a block recorded by a concurrent
+  // waiter, while allowing a fresh waiter started after the block (`rec.revision >= existing.revision`
+  // with `allowUnblock: true`) to record resumed progress once the user approves the prompt.
   const existing = readJsonIfExists<PeerRequestRecord>(filePath);
   if (existing?.status === "completed" && rec.status !== "completed") {
     return existing;
@@ -507,26 +515,43 @@ function applyRequestRecordTransition(
   ) {
     return existing;
   }
-  const saved: PeerRequestRecord = { ...rec, updatedAt: new Date().toISOString() };
+  if (existing?.status === "blocked" && !TERMINAL_REQUEST_STATUSES.has(rec.status) && rec.status !== "blocked") {
+    const existingRev = existing.revision ?? 0;
+    const candidateRev = rec.revision ?? 0;
+    if (!saveOpts?.allowUnblock || candidateRev < existingRev) {
+      return existing;
+    }
+  }
+  const nextRevision = Math.max(existing?.revision ?? 0, rec.revision ?? 0) + 1;
+  const saved: PeerRequestRecord = {
+    ...rec,
+    revision: nextRevision,
+    updatedAt: new Date().toISOString(),
+  };
   writePrivateJson(filePath, saved);
   return saved;
 }
 
-export function saveRequestRecord(rec: PeerRequestRecord, env?: NodeJS.ProcessEnv): PeerRequestRecord {
+export function saveRequestRecord(
+  rec: PeerRequestRecord,
+  env?: NodeJS.ProcessEnv,
+  saveOpts?: SaveRequestOptions,
+): PeerRequestRecord {
   const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
   const filePath = join(dir, `${safeFileKey(rec.requestId)}.json`);
-  return applyRequestRecordTransition(filePath, rec);
+  return applyRequestRecordTransition(filePath, rec, saveOpts);
 }
 
 export async function saveRequestRecordAtomic(
   rec: PeerRequestRecord,
   env?: NodeJS.ProcessEnv,
+  saveOpts?: SaveRequestOptions,
 ): Promise<PeerRequestRecord> {
   const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
   const key = safeFileKey(rec.requestId);
   const lockPath = join(dir, `${key}.lock`);
   const filePath = join(dir, `${key}.json`);
-  return withFileMutex(lockPath, () => applyRequestRecordTransition(filePath, rec));
+  return withFileMutex(lockPath, () => applyRequestRecordTransition(filePath, rec, saveOpts));
 }
 
 export function readRequestRecord(

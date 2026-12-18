@@ -933,6 +933,20 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "close") {
+      const allowedCloseValueFlags = new Set(["--host", "--server", "-H"]);
+      const allowedCloseBoolFlags = new Set(["--json", "--mine", "--include-needs-human"]);
+      for (const k of flags.values.keys()) {
+        if (!allowedCloseValueFlags.has(k)) {
+          throw new Error(
+            `Flag ${k} is not supported by \`close\`. Pass targets positionally (e.g. \`rex-agents close @reviewer\`) or use \`--mine\`.`,
+          );
+        }
+      }
+      for (const k of flags.booleans) {
+        if (!allowedCloseBoolFlags.has(k)) {
+          throw new Error(`Unknown flag ${k} for \`close\`.`);
+        }
+      }
       const res = await closeLeasedPanes(getRex(), {
         blockIds: flags.positionals.length > 0 ? flags.positionals : undefined,
         onlyMine: flags.booleans.has("--mine"),

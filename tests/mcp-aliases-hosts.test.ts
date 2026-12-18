@@ -55,6 +55,7 @@ import {
   readRequestRecord,
   removePaneAlias,
   saveRequestRecord,
+  saveRequestRecordAtomic,
   setPaneAlias,
   updateLease,
 } from "../src/rex/state.js";
@@ -646,6 +647,83 @@ if (args.includes("hosts")) {
     assert.equal(spaceTurns.length, 1);
     assert.match(spaceTurns[0]!.text, /--read-only audit/);
     assert.deepEqual(spaceTurns, eqTurns);
+
+    // Verify `close --alias reviewer` and `close --as reviewer` are rejected before lease selection
+    // (0 close calls), while `close @reviewer` closes ONLY the aliased pane!
+    const cliCloseLease1 = await createPreSpawnLease(
+      {
+        hostId: "host-local-cli",
+        serverInstanceId: "inst-local-cli",
+        sessionId: "session:r1",
+        harness: "claude",
+        cwd: process.cwd(),
+        ownerBlockId: "block:owner-1",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      cliCloseLease1.leaseId,
+      { status: "active", blockId: "block:cli-close-1", spawnedPid: 9001 },
+      env,
+    );
+    const cliCloseLease2 = await createPreSpawnLease(
+      {
+        hostId: "host-local-cli",
+        serverInstanceId: "inst-local-cli",
+        sessionId: "session:r1",
+        harness: "claude",
+        cwd: process.cwd(),
+        ownerBlockId: "block:owner-2",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      cliCloseLease2.leaseId,
+      { status: "active", blockId: "block:cli-close-2", spawnedPid: 9001 },
+      env,
+    );
+    await setPaneAlias(
+      {
+        alias: "@reviewer",
+        blockId: "block:cli-close-1",
+        serverInstanceId: "inst-local-cli",
+        hostId: "host-local-cli",
+        harness: "claude",
+      },
+      env,
+    );
+    const countCliCloseCalls = () =>
+      readFileSync(argLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((l) => {
+          const a = JSON.parse(l) as string[];
+          return a.includes("close");
+        }).length;
+    const closesBeforeBadFlags = countCliCloseCalls();
+    for (const badCloseArgs of [
+      ["close", "--alias", "reviewer"],
+      ["close", "--as", "reviewer"],
+    ]) {
+      const r = spawnSync(process.execPath, [cliEntry, ...badCloseArgs], {
+        env: { ...env, REX_CLI_PATH: fakeRexBin },
+        encoding: "utf8",
+      });
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, /not supported by `close`/);
+    }
+    assert.equal(countCliCloseCalls(), closesBeforeBadFlags, "close --alias/--as must make zero close calls");
+    const goodAliasClose = spawnSync(process.execPath, [cliEntry, "close", "@reviewer", "--json"], {
+      env: { ...env, REX_CLI_PATH: fakeRexBin },
+      encoding: "utf8",
+    });
+    assert.equal(goodAliasClose.status, 0, goodAliasClose.stderr);
+    const goodAliasCloseJson = JSON.parse(goodAliasClose.stdout) as { closedBlocks: string[] };
+    assert.deepEqual(goodAliasCloseJson.closedBlocks, ["block:cli-close-1"]);
+    assert.equal(countCliCloseCalls(), closesBeforeBadFlags + 1, "close @reviewer must close exactly one pane");
+    assert.equal(listActiveLeases({ blockId: "block:cli-close-2" }, env).length, 1);
 
     // Verify `list --host all` prints unreachable-host warnings even when 0 agents are found!
     const fakeEmptyMultiBin = join(tmp, "fake-empty-multi-rex");
@@ -2038,6 +2116,93 @@ console.log("{}");
     });
     assert.equal(piToolDone.status, "completed");
     assert.equal(piToolDone.replyMarkdown, "Finished after toolUse");
+
+    // Case 6e (Pi aborted A while Turn B is blocked on approval prompt):
+    // `wait(A)` and `get_result(A)` MUST report `failed` with A's own aborted reason, NOT B's `blocked`!
+    writeFileSync(piSessionPath, "", "utf8");
+    localRex.processes.set("block:local-pi", { foreground: { pid: process.pid, name: "pi", cwd } });
+    localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
+    const piAbortedWhileBBlocked = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: "Turn A that will abort before B blocks",
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      piSessionPath,
+      [
+        JSON.stringify({
+          type: "message",
+          id: "ab1",
+          parentId: null,
+          message: {
+            role: "user",
+            content: [{ type: "text", text: `[REX-AGENTS PEER REQUEST | request_id=${piAbortedWhileBBlocked.requestId}]\nTurn A` }],
+          },
+        }),
+        JSON.stringify({
+          type: "message",
+          id: "ab2",
+          parentId: "ab1",
+          message: { role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "Aborted partial" }] },
+        }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    localRex.statuses.set("block:local-pi", [
+      { owner: { pid: process.pid, name: "pi" }, state: "blocked", kind: "approval", msg: "Approve Turn B tool" },
+    ]);
+    const piAbortedBlockedWait = await waitForPeerRequest(
+      localRex,
+      piLocalReg,
+      piAbortedWhileBBlocked.requestId,
+      { waitMs: 3000, env },
+    );
+    assert.equal(piAbortedBlockedWait.status, "failed");
+    assert.match(piAbortedBlockedWait.error ?? "", /aborted/);
+    assert.equal(getPeerRequestResult(piAbortedWhileBBlocked.requestId, { env }).status, "failed");
+
+    // Case 6f (Resuming after `blocked` -> `working` approval vs stale concurrent waiter):
+    // A fresh wait started after `blocked` once the pane resumes `working` transitions to `running`
+    // with a resumeCommand, while a stale revision save still preserves `blocked`!
+    writeFileSync(piSessionPath, "", "utf8");
+    localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
+    const unblockReq = await askPeer(localRex, piLocalReg, {
+      target: "block:local-pi",
+      prompt: "Requires approval then resumes working",
+      noWait: true,
+      env,
+    });
+    const staleBeforeBlock = readRequestRecord(unblockReq.requestId, env)!;
+    localRex.statuses.set("block:local-pi", [
+      { owner: { pid: process.pid, name: "pi" }, state: "blocked", kind: "approval", msg: "Approve edit?" },
+    ]);
+    const blockedFirstWait = await waitForPeerRequest(localRex, piLocalReg, unblockReq.requestId, {
+      waitMs: 3000,
+      env,
+    });
+    assert.equal(blockedFirstWait.status, "blocked");
+    // A concurrent stale waiter (older revision) MUST NOT overwrite the newer `blocked` status!
+    const staleOverwrite = await saveRequestRecordAtomic(
+      { ...staleBeforeBlock, status: "running", blockedKind: null, error: undefined },
+      env,
+      { allowUnblock: true },
+    );
+    assert.equal(staleOverwrite.status, "blocked", "stale revision must not overwrite newer blocked state");
+    // Now user approves the prompt -> pane transitions to `working`, and a fresh waiter starts!
+    localRex.statuses.set("block:local-pi", [
+      { owner: { pid: process.pid, name: "pi" }, state: "working", msg: "Resumed after approval" },
+    ]);
+    const resumedAfterApprovalWait = await waitForPeerRequest(localRex, piLocalReg, unblockReq.requestId, {
+      waitMs: 900,
+      env,
+    });
+    assert.equal(resumedAfterApprovalWait.status, "running");
+    assert.ok(resumedAfterApprovalWait.resumeCommand, "resumed running wait must include resumeCommand");
+    assert.equal(resumedAfterApprovalWait.error, undefined);
+    const storedResumed = getPeerRequestResult(unblockReq.requestId, { env });
+    assert.equal(storedResumed.status, "running");
+    assert.ok(storedResumed.resumeCommand);
 
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(
