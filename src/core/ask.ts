@@ -271,6 +271,11 @@ export async function askPeer(
   }
 
   const readOnly = opts.readOnly ?? !peer.lease;
+  const readOnlyMode: AskOutcome["readOnlyMode"] = readOnly
+    ? peer.lease?.readOnlyEnforced === true
+      ? "enforced_by_lease"
+      : "advisory"
+    : "off";
   if (!peer.lease && peer.privilege === "bypass" && !readOnly && !opts.allowPrivilegedTarget) {
     throw new Error(
       `Refusing action-enabled request to unleased bypass-permissions pane ${peer.blockId} (${peer.harness}). ` +
@@ -339,7 +344,7 @@ export async function askPeer(
           targetBlockId: peer.blockId,
           targetHarness: peer.harness,
           targetCwd: peer.cwd,
-          readOnlyMode: readOnly ? (peer.lease ? "enforced_by_lease" : "advisory") : "off",
+          readOnlyMode,
           blockedKind: record.blockedKind,
           error: check.reason,
         };
@@ -357,7 +362,7 @@ export async function askPeer(
           targetBlockId: peer.blockId,
           targetHarness: peer.harness,
           targetCwd: peer.cwd,
-          readOnlyMode: readOnly ? (peer.lease ? "enforced_by_lease" : "advisory") : "off",
+          readOnlyMode,
           error: record.error,
         };
       }
@@ -411,7 +416,7 @@ export async function askPeer(
         targetBlockId: peer.blockId,
         targetHarness: peer.harness,
         targetCwd: peer.cwd,
-        readOnlyMode: readOnly ? (peer.lease ? "enforced_by_lease" : "advisory") : "off",
+        readOnlyMode,
         resumeCommand: `rex-agents wait ${requestId} --for 180`,
       };
     }
@@ -419,7 +424,7 @@ export async function askPeer(
     // 5. Wait for completion within bounded window (default 240s, safely under Claude's 600s Bash cap).
     return await pollRequestUntilSettled(rex, registry, record, {
       waitMs: opts.waitReplyMs ?? 240_000,
-      readOnlyMode: readOnly ? (peer.lease ? "enforced_by_lease" : "advisory") : "off",
+      readOnlyMode,
       redact: opts.redact,
       env,
     });

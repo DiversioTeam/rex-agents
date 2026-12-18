@@ -341,6 +341,8 @@ export interface PaneLease {
   sessionUuid?: string;
   ownerBlockId?: string | null;
   ephemeral: boolean;
+  permissionProfile?: "read-only" | "default" | "dangerous";
+  readOnlyEnforced?: boolean;
   createdAt: string;
   expiresAt: string;
 }
@@ -360,6 +362,8 @@ export async function createPreSpawnLease(
     ownerBlockId?: string | null;
     ephemeral: boolean;
     ownsWindow?: boolean;
+    permissionProfile?: "read-only" | "default" | "dangerous";
+    readOnlyEnforced?: boolean;
     ttlMs?: number;
   },
   env?: NodeJS.ProcessEnv,
@@ -382,6 +386,8 @@ export async function createPreSpawnLease(
     sessionUuid: init.sessionUuid,
     ownerBlockId: init.ownerBlockId ?? null,
     ephemeral: init.ephemeral,
+    permissionProfile: init.permissionProfile,
+    readOnlyEnforced: init.readOnlyEnforced,
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + (init.ttlMs ?? 4 * 60 * 60 * 1000)).toISOString(),
   };

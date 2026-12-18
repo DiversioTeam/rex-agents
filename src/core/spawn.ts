@@ -173,6 +173,8 @@ export async function spawnPeerInRex(
       ownerBlockId: callerBlockId,
       ephemeral: opts.ephemeral ?? false,
       ownsWindow,
+      permissionProfile,
+      readOnlyEnforced: plan.readOnlyEnforced,
     },
     env,
   );

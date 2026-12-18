@@ -167,7 +167,11 @@ export const opencodeAdapter: HarnessAdapter = {
       dangerousFlagsUsed = resolved.flags;
       dangerousModeApplied = resolved.flags.length > 0;
     }
-    args.push(opts.prompt);
+    const deliveredPrompt =
+      opts.permissionProfile === "read-only"
+        ? `READ-ONLY REQUEST: Inspect and answer only. Do NOT edit, stage, commit, delete repository files, or run mutating commands.\n\n${opts.prompt}`
+        : opts.prompt;
+    args.push(deliveredPrompt);
 
     return {
       executable: bin.executable,

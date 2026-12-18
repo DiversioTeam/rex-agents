@@ -232,6 +232,102 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
     );
     const leasedClose = await closeLeasedPanes(fake, { blockIds: ["block:claude-2"], env });
     assert.deepEqual(leasedClose.closedBlocks, ["block:claude-2"]);
+
+    // Follow-up read-only asks report `enforced_by_lease` ONLY when the lease explicitly recorded
+    // `readOnlyEnforced: true`, never for dangerous leases or legacy leases omitting the field.
+    fake.onSubmit = undefined;
+    const dangerLease = await createPreSpawnLease(
+      {
+        hostId: "host-local",
+        serverInstanceId: "inst-test-1",
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ephemeral: true,
+        permissionProfile: "dangerous",
+        readOnlyEnforced: false,
+      },
+      env,
+    );
+    await updateLease(
+      dangerLease.leaseId,
+      { status: "active", blockId: "block:belka-1", spawnedPid: process.pid },
+      env,
+    );
+    fake.resumes.set("block:belka-1", [
+      {
+        program: "claude",
+        rule: "claude",
+        command: ["claude", "--dangerously-skip-permissions", "--resume", "11111111-1111-1111-1111-111111111111"],
+      },
+    ]);
+    const dangerRoAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(dangerRoAsk.status, "delivered");
+    assert.equal(dangerRoAsk.readOnlyMode, "advisory");
+
+    await updateLease(dangerLease.leaseId, { status: "released" }, env);
+
+    const legacyLease = await createPreSpawnLease(
+      {
+        hostId: "host-local",
+        serverInstanceId: "inst-test-1",
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      legacyLease.leaseId,
+      { status: "active", blockId: "block:belka-1", spawnedPid: process.pid },
+      env,
+    );
+    const legacyRoAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(legacyRoAsk.status, "delivered");
+    assert.equal(legacyRoAsk.readOnlyMode, "advisory");
+
+    await updateLease(legacyLease.leaseId, { status: "released" }, env);
+
+    const enforcedRoLease = await createPreSpawnLease(
+      {
+        hostId: "host-local",
+        serverInstanceId: "inst-test-1",
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ephemeral: true,
+        permissionProfile: "read-only",
+        readOnlyEnforced: true,
+      },
+      env,
+    );
+    await updateLease(
+      enforcedRoLease.leaseId,
+      { status: "active", blockId: "block:belka-1", spawnedPid: process.pid },
+      env,
+    );
+    const enforcedRoAsk = await askPeer(fake, registry, {
+      target: "block:belka-1",
+      prompt: "Inspect only",
+      readOnly: true,
+      noWait: true,
+      env,
+    });
+    assert.equal(enforcedRoAsk.status, "delivered");
+    assert.equal(enforcedRoAsk.readOnlyMode, "enforced_by_lease");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

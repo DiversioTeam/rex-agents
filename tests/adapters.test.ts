@@ -375,6 +375,25 @@ test("Dangerous mode emits explicit per-harness flags only when opted in and sup
           assert.equal(hDanger.args.includes("--restore-chat-history"), false);
           assert.equal(hDanger.args.includes("false"), false, "aider must not pass positional false filename");
         }
+        if (adapter.id === "opencode") {
+          const hRo = adapter.buildHeadlessExec({
+            cwd: tmp,
+            prompt: "Summarize the README",
+            permissionProfile: "read-only",
+            subagentPolicy: "allow",
+            env: baseEnv,
+          });
+          const hDef = adapter.buildHeadlessExec({
+            cwd: tmp,
+            prompt: "Summarize the README",
+            permissionProfile: "default",
+            subagentPolicy: "allow",
+            env: baseEnv,
+          });
+          assert.equal(hRo.readOnlyEnforced, false);
+          assert.match(hRo.args[hRo.args.length - 1] ?? "", /^READ-ONLY REQUEST:.*Summarize the README$/s);
+          assert.equal(hDef.args[hDef.args.length - 1], "Summarize the README");
+        }
       }
     }
 
