@@ -8,8 +8,10 @@ import {
   assertWithinLaunchScope,
   closeLeasedPanes,
   formatSanitizedError,
+  openPeerPaneInRex,
   runHeadlessPeer,
-  spawnPeerInRex,
+  waitForOpenedPeerPane,
+  type OpenedPeerPane,
 } from "./spawn.js";
 
 function formatWorkerError(err: unknown, doRedact: boolean): string {
@@ -27,6 +29,7 @@ export interface FanoutOptions {
   allowCrossRepo?: boolean;
   timeoutMs?: number;
   redact?: boolean;
+  onProgress?: (message: string) => void;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -96,6 +99,13 @@ export async function fanoutPeers(
   const permissionProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
   const subagents: SubagentPolicy = opts.subagents ?? "allow";
   const timeoutMs = opts.timeoutMs ?? 240_000;
+  const emitProgress = (msg: string): void => {
+    try {
+      opts.onProgress?.(msg);
+    } catch {
+      // Never let a progress listener abort fanout execution.
+    }
+  };
 
   if (opts.harnesses.length === 0) {
     throw new Error("fanout requires at least one harness (e.g. --harnesses claude,codex,agy)");
@@ -130,6 +140,7 @@ export async function fanoutPeers(
   }
 
   if (mode === "headless") {
+    emitProgress(`launching ${opts.harnesses.length} headless peer(s): ${opts.harnesses.join(", ")}`);
     const runs = await Promise.all(
       opts.harnesses.map(async (h): Promise<FanoutPeerOutcome> => {
         const t0 = Date.now();
@@ -145,6 +156,10 @@ export async function fanoutPeers(
             redact: opts.redact,
             env,
           });
+          emitProgress(
+            `${res.harness} ${res.ok ? "completed" : "failed"} (${(res.durationMs / 1000).toFixed(1)}s)` +
+              (!res.ok && res.error ? `: ${res.error.split(/\r?\n/, 1)[0]}` : ""),
+          );
           return {
             harness: res.harness,
             mode: "headless",
@@ -160,6 +175,8 @@ export async function fanoutPeers(
             error: res.error,
           };
         } catch (err: unknown) {
+          const errMsg = formatWorkerError(err, opts.redact !== false);
+          emitProgress(`${h} failed (${((Date.now() - t0) / 1000).toFixed(1)}s): ${errMsg.split(/\r?\n/, 1)[0]}`);
           return {
             harness: h,
             mode: "headless",
@@ -172,7 +189,7 @@ export async function fanoutPeers(
             dangerousFlagsUsed: [],
             replyMarkdown: "",
             framedReply: "",
-            error: formatWorkerError(err, opts.redact !== false),
+            error: errMsg,
           };
         }
       }),
@@ -188,16 +205,14 @@ export async function fanoutPeers(
     };
   }
 
-  // `mode === "pane"`: Open first peer in a dedicated unfocused window, then tile siblings inside it!
-  const spawned: Array<{
+  // `mode === "pane"`: Open the dedicated unfocused window + tiled splits immediately,
+  // then boot-wait and ask all peers concurrently so a slow or dialog-blocked sibling
+  // never delays faster peers.
+  const openedEntries: Array<{
     harness: string;
-    blockId?: string;
-    windowId?: string;
-    cwd?: string;
-    readOnlyEnforced: boolean;
-    dangerousModeApplied: boolean;
-    dangerousFlagsUsed: readonly string[];
-    bootError?: string;
+    opened?: OpenedPeerPane;
+    spawnOpts?: Parameters<typeof waitForOpenedPeerPane>[3];
+    openError?: string;
   }> = [];
 
   let sharedWindowId: string | undefined;
@@ -241,7 +256,7 @@ export async function fanoutPeers(
                     ratio: 50,
                   } as const);
 
-      const sp = await spawnPeerInRex(rex, registry, {
+      const spawnOpts = {
         harness: h,
         cwd: targetCwd,
         placement,
@@ -251,40 +266,37 @@ export async function fanoutPeers(
         focus: false,
         allowCrossRepo: opts.allowCrossRepo,
         env,
-      });
+      };
+      const opened = await openPeerPaneInRex(rex, registry, spawnOpts);
 
       if (!firstBlockId) {
-        sharedWindowId = sp.windowId;
-        firstBlockId = sp.blockId;
+        sharedWindowId = opened.windowId;
+        firstBlockId = opened.blockId;
       } else if (!secondBlockId) {
-        secondBlockId = sp.blockId;
+        secondBlockId = opened.blockId;
       }
 
-      spawned.push({
-        harness: sp.harness,
-        blockId: sp.blockId,
-        windowId: sp.windowId ?? sharedWindowId,
-        cwd: sp.cwd,
-        readOnlyEnforced: sp.readOnlyEnforced,
-        dangerousModeApplied: sp.dangerousModeApplied,
-        dangerousFlagsUsed: sp.dangerousFlagsUsed,
+      emitProgress(`${opened.adapter.id} pane opened (${opened.blockId})`);
+      openedEntries.push({
+        harness: opened.adapter.id,
+        opened,
+        spawnOpts,
       });
     } catch (err: unknown) {
-      spawned.push({
+      const errMsg = formatWorkerError(err, opts.redact !== false);
+      emitProgress(`${h} spawn_failed: ${errMsg.split(/\r?\n/, 1)[0]}`);
+      openedEntries.push({
         harness: h,
-        readOnlyEnforced: false,
-        dangerousModeApplied: false,
-        dangerousFlagsUsed: [],
-        bootError: formatWorkerError(err, opts.redact !== false),
+        openError: errMsg,
       });
     }
   }
 
-  // Ask all successfully booted panes in parallel!
+  // Wait for readiness and ask each pane concurrently!
   const results = await Promise.all(
-    spawned.map(async (entry): Promise<FanoutPeerOutcome> => {
+    openedEntries.map(async (entry): Promise<FanoutPeerOutcome> => {
       const t0 = Date.now();
-      if (!entry.blockId || entry.bootError) {
+      if (!entry.opened || !entry.spawnOpts || entry.openError) {
         return {
           harness: entry.harness,
           mode: "pane",
@@ -292,23 +304,49 @@ export async function fanoutPeers(
           status: "spawn_failed",
           durationMs: Date.now() - t0,
           permissionProfile,
-          readOnlyEnforced: entry.readOnlyEnforced,
-          dangerousModeApplied: entry.dangerousModeApplied,
-          dangerousFlagsUsed: entry.dangerousFlagsUsed,
+          readOnlyEnforced: false,
+          dangerousModeApplied: false,
+          dangerousFlagsUsed: [],
           replyMarkdown: "",
           framedReply: "",
-          error: entry.bootError || "Failed to spawn pane",
+          error: entry.openError || "Failed to spawn pane",
         };
       }
 
+      let sp;
+      try {
+        sp = await waitForOpenedPeerPane(rex, registry, entry.opened, entry.spawnOpts);
+      } catch (err: unknown) {
+        const errMsg = formatWorkerError(err, opts.redact !== false);
+        emitProgress(
+          `${entry.harness} spawn_failed (${((Date.now() - t0) / 1000).toFixed(1)}s): ${errMsg.split(/\r?\n/, 1)[0]}`,
+        );
+        return {
+          harness: entry.harness,
+          mode: "pane",
+          ok: false,
+          status: "spawn_failed",
+          blockId: entry.opened.blockId,
+          durationMs: Date.now() - t0,
+          permissionProfile,
+          readOnlyEnforced: entry.opened.plan.readOnlyEnforced,
+          dangerousModeApplied: entry.opened.plan.dangerousModeApplied ?? false,
+          dangerousFlagsUsed: entry.opened.plan.dangerousFlagsUsed ?? [],
+          replyMarkdown: "",
+          framedReply: "",
+          error: errMsg,
+        };
+      }
+
+      emitProgress(`${sp.harness} ready (${sp.blockId}); sending prompt`);
       try {
         const askRes = await askPeer(rex, registry, {
-          target: entry.blockId,
+          target: sp.blockId,
           prompt: opts.prompt,
           cwdFilter: isEffectivelyRemote
             ? targetCwd !== "."
               ? targetCwd
-              : entry.cwd || targetCwd
+              : sp.cwd || targetCwd
             : opts.cwd?.trim()
               ? targetCwd
               : undefined,
@@ -319,36 +357,44 @@ export async function fanoutPeers(
           redact: opts.redact,
           env,
         });
+        const durationMs = Date.now() - t0;
+        emitProgress(
+          `${sp.harness} ${askRes.status} (${(durationMs / 1000).toFixed(1)}s)` +
+            (askRes.status !== "completed" && askRes.error ? `: ${askRes.error.split(/\r?\n/, 1)[0]}` : ""),
+        );
         return {
-          harness: entry.harness,
+          harness: sp.harness,
           mode: "pane",
           ok: askRes.status === "completed",
           status: askRes.status,
-          blockId: entry.blockId,
-          durationMs: Date.now() - t0,
+          blockId: sp.blockId,
+          durationMs,
           permissionProfile,
-          readOnlyEnforced: entry.readOnlyEnforced,
-          dangerousModeApplied: entry.dangerousModeApplied,
-          dangerousFlagsUsed: entry.dangerousFlagsUsed,
+          readOnlyEnforced: sp.readOnlyEnforced,
+          dangerousModeApplied: sp.dangerousModeApplied,
+          dangerousFlagsUsed: sp.dangerousFlagsUsed,
           replyMarkdown: askRes.replyMarkdown ?? "",
           framedReply: askRes.framedReply ?? "",
           error: askRes.error,
         };
       } catch (err: unknown) {
+        const errMsg = formatWorkerError(err, opts.redact !== false);
+        const durationMs = Date.now() - t0;
+        emitProgress(`${sp.harness} failed (${(durationMs / 1000).toFixed(1)}s): ${errMsg.split(/\r?\n/, 1)[0]}`);
         return {
-          harness: entry.harness,
+          harness: sp.harness,
           mode: "pane",
           ok: false,
           status: "failed",
-          blockId: entry.blockId,
-          durationMs: Date.now() - t0,
+          blockId: sp.blockId,
+          durationMs,
           permissionProfile,
-          readOnlyEnforced: entry.readOnlyEnforced,
-          dangerousModeApplied: entry.dangerousModeApplied,
-          dangerousFlagsUsed: entry.dangerousFlagsUsed,
+          readOnlyEnforced: sp.readOnlyEnforced,
+          dangerousModeApplied: sp.dangerousModeApplied,
+          dangerousFlagsUsed: sp.dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
-          error: formatWorkerError(err, opts.redact !== false),
+          error: errMsg,
         };
       }
     }),
@@ -393,10 +439,20 @@ export async function fanoutPeers(
     }
   }
 
+  const hadStartupDialogFailure = results.some(
+    (r) =>
+      r.status === "spawn_failed" &&
+      /requires human confirmation|stopped on a startup prompt/i.test(r.error ?? ""),
+  );
+  const hadMidTurnBlock = results.some((r) => r.status === "blocked");
   const advisory =
-    permissionProfile === "default" && opts.harnesses.length >= 2
-      ? "Interactive write-capable fanout without --dangerous may pause on per-tool permission prompts. With explicit user consent, pass --dangerous (run `rex-agents adapters` to inspect per-harness flags)."
-      : undefined;
+    hadStartupDialogFailure && permissionProfile === "read-only" && !isEffectivelyRemote
+      ? "One or more panes stopped on an interactive startup dialog. For unattended one-shot read-only consultations without TUI trust/update modals, pass --headless."
+      : hadMidTurnBlock && permissionProfile === "default"
+        ? "One or more panes paused mid-turn on a permission prompt. Inspect `rex-agents adapters --json`, ask the user once for confirmation naming exact flags, and re-run with --dangerous for unattended parallel work."
+        : permissionProfile === "default" && opts.harnesses.length >= 2
+          ? "Interactive write-capable fanout without --dangerous may pause on per-tool permission prompts. With explicit user consent, pass --dangerous (run `rex-agents adapters` to inspect per-harness flags)."
+          : undefined;
 
   return {
     fanoutId,

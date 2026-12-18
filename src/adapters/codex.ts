@@ -115,6 +115,15 @@ function extractCodexMessageText(content: unknown): string {
   return parts.join("\n\n").trim();
 }
 
+function extractCodexErrorMessage(err: unknown): string | undefined {
+  if (typeof err === "string" && err.trim()) return err.trim();
+  if (err && typeof err === "object") {
+    const msg = (err as { message?: unknown }).message;
+    if (typeof msg === "string" && msg.trim()) return msg.trim();
+  }
+  return undefined;
+}
+
 export const codexAdapter: HarnessAdapter = {
   id: "codex",
   displayName: "Codex",
@@ -305,6 +314,7 @@ export const codexAdapter: HarnessAdapter = {
     let collectingForRequest = false;
     let latestAssistantAfterRequest: string | undefined;
     let taskCompletedAfterRequest = false;
+    let matchedReplyError: string | undefined;
 
     lines.forEach((line, idx) => {
       let rec: Record<string, unknown>;
@@ -338,6 +348,7 @@ export const codexAdapter: HarnessAdapter = {
             collectingForRequest = true;
             latestAssistantAfterRequest = undefined;
             taskCompletedAfterRequest = false;
+            matchedReplyError = undefined;
           } else if (collectingForRequest) {
             collectingForRequest = false;
           }
@@ -357,8 +368,36 @@ export const codexAdapter: HarnessAdapter = {
       } else if (rtype === "event_msg" && payload.type === "task_complete") {
         isIdle = true;
         if (collectingForRequest) {
-          taskCompletedAfterRequest = true;
+          const taskErr = extractCodexErrorMessage(payload.error);
+          if (taskErr) {
+            matchedReplyError = taskErr;
+          } else {
+            if (
+              !latestAssistantAfterRequest &&
+              typeof payload.last_agent_message === "string" &&
+              payload.last_agent_message.trim()
+            ) {
+              latestAssistantAfterRequest = payload.last_agent_message.trim();
+            }
+            taskCompletedAfterRequest = true;
+          }
           collectingForRequest = false;
+        }
+      } else if (rtype === "event_msg" && (payload.type === "error" || payload.type === "turn_aborted")) {
+        if (payload.type === "turn_aborted") {
+          isIdle = true;
+        }
+        if (collectingForRequest) {
+          const evErr =
+            extractCodexErrorMessage(payload.error) ??
+            extractCodexErrorMessage(payload.message) ??
+            extractCodexErrorMessage(payload.reason);
+          if (evErr) {
+            matchedReplyError = evErr;
+          }
+          if (payload.type === "turn_aborted") {
+            collectingForRequest = false;
+          }
         }
       } else if (rtype === "event_msg" && payload.type === "task_started") {
         isIdle = false;
@@ -376,6 +415,7 @@ export const codexAdapter: HarnessAdapter = {
       matchedRequestTurnSeen,
       matchedReplyFinalized,
       matchedReplyMarkdown: matchedReplyFinalized ? latestAssistantAfterRequest : undefined,
+      matchedReplyError: matchedReplyFinalized ? undefined : matchedReplyError,
     };
   },
 
@@ -384,13 +424,18 @@ export const codexAdapter: HarnessAdapter = {
     if (/Fetching downloads for: codex|Downloading\s+\d/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false, reason: "self_updating" };
     }
+    if (/Update available|1\.\s*Update now|enter continue\s*·\s*esc skip/i.test(tail)) {
+      return { state: "dialog_blocked", hasUnsentDraft: false, reason: "update_modal" };
+    }
     if (/Allow command|Approve|Do you trust|Press enter to confirm/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false, reason: "approval_dialog" };
     }
     if (/• Working\s*\(|esc to interrupt/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false };
     }
-    const promptLine = tail.split(/\r?\n/).find((ln) => /^\s*›(?:\s|$)/.test(ln));
+    const promptLine = tail
+      .split(/\r?\n/)
+      .find((ln) => /^\s*›(?:\s|$)/.test(ln) && !/^\s*›\s*\d+\.\s+/.test(ln));
     if (promptLine !== undefined) {
       const after = promptLine.replace(/^\s*›\s*/, "").trim();
       const isPlaceholder = /^Ask Codex to do anything/i.test(after);
@@ -405,7 +450,13 @@ export const codexAdapter: HarnessAdapter = {
   buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("Codex (`codex`) binary not found");
-    const args: string[] = [...bin.prefixArgs, "-C", opts.cwd];
+    const args: string[] = [
+      ...bin.prefixArgs,
+      "-c",
+      "check_for_update_on_startup=false",
+      "-C",
+      opts.cwd,
+    ];
     if (opts.model) args.push("-m", opts.model);
     let readOnlyEnforced = false;
     let dangerousModeApplied = false;
@@ -435,7 +486,15 @@ export const codexAdapter: HarnessAdapter = {
   buildHeadlessExec(opts: HeadlessExecOptions): HeadlessExecPlan {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("Codex (`codex`) binary not found");
-    const args: string[] = [...bin.prefixArgs, "exec", "--json", "-C", opts.cwd];
+    const args: string[] = [
+      ...bin.prefixArgs,
+      "-c",
+      "check_for_update_on_startup=false",
+      "exec",
+      "--json",
+      "-C",
+      opts.cwd,
+    ];
     if (opts.model) args.push("-m", opts.model);
     let readOnlyEnforced = false;
     let dangerousModeApplied = false;

@@ -2,6 +2,16 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- Unwrapped Claude Code's leading `<pasted_content ...>` tag in `matchesPeerRequestTurn()` so multi-line pasted peer requests settle immediately when Claude completes its turn instead of polling until `--wait` timeout.
+- Passed `-c check_for_update_on_startup=false` on Codex interactive and headless launches and classified Codex's `Update available` modal as `dialog_blocked` (`update_modal`), preventing spawned Codex panes from hanging or self-updating on startup.
+- Classified Antigravity's `"Do you trust the contents of this project?"` workspace prompt (`workspace_trust_dialog`) and Claude Code's onboarding/safety prompts as `dialog_blocked`, preventing selection cursors (`> Yes, ...`, `› 1. ...`, `❯ ✔ ...`) from being misclassified as ready input prompts.
+- Surfaced Codex `event_msg` `task_complete.error` / `error` / `turn_aborted` failures (such as usage limits) in `codexAdapter.readTranscript()`, and aligned local `askPeer` OSC 7501 error detection with `isFreshOscError` plus a redacted screen diagnostic tail so fast turn failures settle immediately.
+- Parallelized pane-mode `fanoutPeers` readiness waits and prompt deliveries after opening tiled panes, preserved failed boot `blockId` entries in `keptPanes`, added optional `onProgress` callbacks with live `stderr` updates in CLI `fanout`, and updated `SKILL.md` to recommend `--headless` for unattended one-shot `--read-only` fanouts.
+
 ## 0.3.0 - 2026-12-18
 
 ### Added

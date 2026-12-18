@@ -784,3 +784,195 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("Pane fanout boots & asks peers concurrently while failing fast on dialog-blocked peers and fast local OSC errors", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rex-agents-fanout-par-"));
+  const stateDir = join(tmp, "state");
+  const repoDir = join(tmp, "repo");
+  const prevCwd = process.cwd();
+  try {
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repoDir });
+    process.chdir(repoDir);
+    const canonicalRepo = execFileSync("pwd", ["-P"], { cwd: repoDir, encoding: "utf8" }).trim();
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      REX_AGENTS_STATE_DIR: stateDir,
+      REX_BLOCK: "block:caller",
+    };
+
+    const rex = new FakeRexClient();
+    rex.blocks = [{ block_id: "block:caller", window_id: "window:caller" }];
+    rex.processes.set("block:caller", {
+      foreground: { pid: process.pid, name: "claude", argv0: "claude", cwd: canonicalRepo },
+      ancestors: [],
+    });
+
+    const openOrder: string[] = [];
+    let spawnSeq = 0;
+    const peerIds = ["block:fast", "block:blocked", "block:oscerr"];
+    rex.openWindow = () => {
+      const bid = peerIds[spawnSeq++]!;
+      openOrder.push(bid);
+      rex.blocks.push({ block_id: bid, window_id: "window:fanout" });
+      return { window_id: "window:fanout", block_ids: [bid] };
+    };
+    rex.openSplit = () => {
+      const bid = peerIds[spawnSeq++]!;
+      openOrder.push(bid);
+      rex.blocks.push({ block_id: bid, window_id: "window:fanout" });
+      return { block_ids: [bid] };
+    };
+
+    // Setup per-block state:
+    // - block:fast boots cleanly and completes immediately on submit.
+    // - block:blocked shows a workspace trust dialog on boot and must fail fast (leaving pane in keptPanes).
+    // - block:oscerr boots cleanly, then immediately transitions OSC 7501 to `error` (without an observed `working` tick!)
+    //   and must fail fast with a redacted screen diagnostic tail.
+    const synthSecret = "ghp_" + "9".repeat(36);
+    rex.processes.set("block:fast", {
+      foreground: { pid: process.pid, name: "fast-cli", argv0: "fast-cli", cwd: canonicalRepo },
+      ancestors: [],
+    });
+    rex.statuses.set("block:fast", [
+      { id: "r", state: "idle", app: "fast-cli", updated_at: "2026-12-18T10:00:00Z", owner: { pid: process.pid } },
+    ]);
+    rex.screens.set("block:fast", "ready>");
+
+    rex.processes.set("block:blocked", {
+      foreground: { pid: process.pid, name: "trust-cli", argv0: "trust-cli", cwd: canonicalRepo },
+      ancestors: [],
+    });
+    rex.statuses.set("block:blocked", [
+      { id: "r", state: "idle", app: "trust-cli", updated_at: "2026-12-18T10:00:00Z", owner: { pid: process.pid } },
+    ]);
+    rex.screens.set("block:blocked", "Do you trust the contents of this project?\n> Yes, I trust this folder");
+
+    rex.processes.set("block:oscerr", {
+      foreground: { pid: process.pid, name: "oscerr-cli", argv0: "oscerr-cli", cwd: canonicalRepo },
+      ancestors: [],
+    });
+    rex.statuses.set("block:oscerr", [
+      { id: "r", state: "idle", app: "oscerr-cli", updated_at: "2026-12-18T10:00:00Z", owner: { pid: process.pid } },
+    ]);
+    rex.screens.set("block:oscerr", "ready>");
+
+    let fastCompletedAt = 0;
+    rex.onSubmit = (blockId, text) => {
+      const m = text.match(/request_id=([a-f0-9]+)/i);
+      const reqId = m?.[1];
+      if (!reqId) return;
+      if (blockId === "block:fast") {
+        const replyDir = join(stateDir, "replies");
+        mkdirSync(replyDir, { recursive: true });
+        writeFileSync(
+          join(replyDir, `${reqId}.md`),
+          `Fast peer reply!\n${buildReplySentinel(reqId)}\n`,
+          "utf8",
+        );
+        fastCompletedAt = Date.now();
+      } else if (blockId === "block:oscerr") {
+        // Immediate error without any intermediate "working" poll tick, with empty OSC message and a secret on screen.
+        rex.statuses.set("block:oscerr", [
+          {
+            id: "r",
+            state: "error",
+            app: "oscerr-cli",
+            updated_at: "2026-12-18T10:00:02Z",
+            owner: { pid: process.pid },
+          },
+        ]);
+        rex.screens.set("block:oscerr", `You have hit your usage limit (token=${synthSecret})`);
+      }
+    };
+
+    const makeMockAdapter = (id: string, classify: (s: string) => { state: "ready" | "dialog_blocked"; hasUnsentDraft: boolean; reason?: string }): HarnessAdapter => ({
+      id,
+      displayName: id,
+      aliases: [],
+      testedVersions: "1.0.0",
+      capabilities: {
+        interactiveTui: true,
+        headlessExec: false,
+        structuredTranscript: "none",
+        osc7501Support: "native",
+        sameCwdDisambiguation: "none",
+        enforcesReadOnlyFlags: true,
+        enforcesSubagentFlags: false,
+        subagents: {
+          supported: false,
+          callerDelegationHint: "",
+          calleeEncourageHint: "",
+          calleeForbidHint: "",
+        },
+      },
+      detectProcess: (snap) =>
+        snap.process.foreground?.name === id
+          ? { adapterId: id, harnessPid: snap.process.foreground.pid, isForegroundItself: true }
+          : null,
+      resolveBinary: () => ({ executable: `/usr/local/bin/${id}`, prefixArgs: [], source: "path" }),
+      resolveTranscript: () => ({ adapterId: id, status: "unavailable", confidence: "none", evidence: "none" }),
+      readTranscript: () => ({ cursor: {}, turns: [], isIdle: true, hasPendingSubagents: false }),
+      classifyScreen: classify,
+      buildInteractiveLaunch: () => ({
+        command: [`/usr/local/bin/${id}`],
+        readOnlyEnforced: true,
+        subagentPolicyEnforced: false,
+      }),
+    });
+
+    const reg = new AdapterRegistry([
+      makeMockAdapter("fast-cli", () => ({ state: "ready", hasUnsentDraft: false })),
+      makeMockAdapter("trust-cli", (s) =>
+        /Do you trust/i.test(s)
+          ? { state: "dialog_blocked", hasUnsentDraft: false, reason: "workspace_trust_dialog" }
+          : { state: "ready", hasUnsentDraft: false },
+      ),
+      makeMockAdapter("oscerr-cli", () => ({ state: "ready", hasUnsentDraft: false })),
+    ]);
+
+    const progressLines: string[] = [];
+    const tStart = Date.now();
+    const res = await fanoutPeers(rex, reg, {
+      harnesses: ["fast-cli", "trust-cli", "oscerr-cli"],
+      mode: "pane",
+      cwd: canonicalRepo,
+      prompt: "Quick critique",
+      permissionProfile: "read-only",
+      timeoutMs: 15_000,
+      onProgress: (msg) => progressLines.push(msg),
+      env,
+    });
+    const elapsed = Date.now() - tStart;
+
+    assert.deepEqual(openOrder, ["block:fast", "block:blocked", "block:oscerr"], "all panes open up front in order");
+    assert.ok(elapsed < 8_000, `fanout must fail fast without waiting for 15s timeout (took ${elapsed}ms)`);
+    assert.ok(fastCompletedAt > 0);
+
+    const fastOut = res.results.find((r) => r.harness === "fast-cli");
+    const blockedOut = res.results.find((r) => r.harness === "trust-cli");
+    const oscErrOut = res.results.find((r) => r.harness === "oscerr-cli");
+
+    assert.equal(fastOut?.ok, true);
+    assert.equal(fastOut?.replyMarkdown, "Fast peer reply!");
+    assert.equal(blockedOut?.ok, false);
+    assert.equal(blockedOut?.status, "spawn_failed");
+    assert.equal(blockedOut?.blockId, "block:blocked");
+    assert.match(blockedOut?.error ?? "", /workspace_trust_dialog/);
+    assert.ok(res.keptPanes.includes("block:blocked"), "dialog-blocked pane must be tracked in keptPanes");
+
+    assert.equal(oscErrOut?.ok, false);
+    assert.equal(oscErrOut?.status, "failed");
+    assert.match(oscErrOut?.error ?? "", /usage limit/i);
+    assert.equal(oscErrOut?.error?.includes(synthSecret), false, "screen error tail must be redacted");
+    assert.ok(res.keptPanes.includes("block:oscerr"));
+    assert.ok(res.closedPanes.includes("block:fast"));
+    assert.ok(progressLines.some((l) => l.includes("fast-cli completed")));
+    assert.ok(progressLines.some((l) => l.includes("trust-cli spawn_failed")));
+    assert.ok(progressLines.some((l) => l.includes("oscerr-cli failed")));
+    assert.match(res.advisory ?? "", /--headless/, "read-only startup dialog failure should advise --headless");
+  } finally {
+    process.chdir(prevCwd);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

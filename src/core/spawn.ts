@@ -146,11 +146,26 @@ function getRemoteAbsoluteBinaryPath(
   );
 }
 
-export async function spawnPeerInRex(
+export interface OpenedPeerPane {
+  lease: PaneLease;
+  blockId: string;
+  windowId?: string;
+  adapter: HarnessAdapter;
+  plan: InteractiveLaunchPlan;
+  targetCwd: string;
+  isEffectivelyRemote: boolean;
+  permissionProfile: PermissionProfile;
+  subagentPolicy: SubagentPolicy;
+  normalizedAlias?: string;
+  hostId: string;
+  serverInstanceId: string;
+}
+
+export async function openPeerPaneInRex(
   rex: RexClient,
   registry: AdapterRegistry,
   opts: SpawnOptions,
-): Promise<SpawnResult> {
+): Promise<OpenedPeerPane> {
   const env = opts.env ?? process.env;
   const isRemoteServer = Boolean(rex.server);
   const normalizedAlias = opts.alias ? normalizeAliasName(opts.alias) : undefined;
@@ -295,12 +310,54 @@ export async function spawnPeerInRex(
       env,
     )) ?? lease;
 
+  return {
+    lease,
+    blockId,
+    windowId: created.window_id,
+    adapter,
+    plan,
+    targetCwd,
+    isEffectivelyRemote,
+    permissionProfile,
+    subagentPolicy,
+    normalizedAlias,
+    hostId: who.host_id,
+    serverInstanceId: who.instance_id,
+  };
+}
+
+export async function waitForOpenedPeerPane(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opened: OpenedPeerPane,
+  opts: SpawnOptions,
+): Promise<SpawnResult> {
+  const env = opts.env ?? process.env;
+  const {
+    blockId,
+    windowId,
+    adapter,
+    plan,
+    targetCwd,
+    isEffectivelyRemote,
+    permissionProfile,
+    subagentPolicy,
+    normalizedAlias,
+    hostId,
+    serverInstanceId,
+  } = opened;
+  let lease = opened.lease;
+
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
   const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
   let spawnedPid: number | undefined;
   let reachedReady = false;
   let observedCwd = targetCwd;
 
+  const dialogHint =
+    permissionProfile === "read-only" && adapter.buildHeadlessExec && !isEffectivelyRemote
+      ? ` For unattended read-only runs without interactive startup dialogs, re-run with --headless (e.g. \`rex-agents ask new:${adapter.id} --headless --read-only\` or \`rex-agents fanout --headless ...\`).`
+      : "";
   while (Date.now() < bootDeadline) {
     await new Promise((r) => setTimeout(r, 450));
     const proc = rex.getBlockProcess(blockId);
@@ -340,7 +397,7 @@ export async function spawnPeerInRex(
           env,
         );
         throw new Error(
-          `Spawned ${adapter.displayName} pane (${blockId}) stopped on a startup prompt (${st.blockedKind}: ${st.blockedMessage}). Leaving pane open for user inspection.`,
+          `Spawned ${adapter.displayName} pane (${blockId}) stopped on a startup prompt (${st.blockedKind}: ${st.blockedMessage}). Leaving pane open for user inspection.${dialogHint}`,
         );
       }
 
@@ -357,7 +414,7 @@ export async function spawnPeerInRex(
           env,
         );
         throw new Error(
-          `Spawned ${adapter.displayName} pane (${blockId}) requires human confirmation (${classified.reason ?? "dialog"}). Leaving pane open.`,
+          `Spawned ${adapter.displayName} pane (${blockId}) requires human confirmation (${classified.reason ?? "dialog"}). Leaving pane open.${dialogHint}`,
         );
       }
 
@@ -422,7 +479,7 @@ export async function spawnPeerInRex(
   if (!isEffectivelyRemote && plan.sessionUuid) {
     registerPaneSession(
       {
-        hostId: who.host_id,
+        hostId,
         blockId,
         pid: spawnedPid,
         harness: adapter.id,
@@ -438,8 +495,8 @@ export async function spawnPeerInRex(
       {
         alias: normalizedAlias,
         blockId,
-        serverInstanceId: who.instance_id,
-        hostId: who.host_id,
+        serverInstanceId,
+        hostId,
         server: rex.server,
         harness: adapter.id,
       },
@@ -472,7 +529,7 @@ export async function spawnPeerInRex(
   return {
     lease,
     blockId,
-    windowId: created.window_id,
+    windowId,
     server: rex.server,
     alias: normalizedAlias,
     harness: adapter.id,
@@ -484,6 +541,15 @@ export async function spawnPeerInRex(
     dangerousFlagsUsed: plan.dangerousFlagsUsed ?? [],
     initialAskOutcome,
   };
+}
+
+export async function spawnPeerInRex(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opts: SpawnOptions,
+): Promise<SpawnResult> {
+  const opened = await openPeerPaneInRex(rex, registry, opts);
+  return waitForOpenedPeerPane(rex, registry, opened, opts);
 }
 
 export interface HeadlessRunResult {

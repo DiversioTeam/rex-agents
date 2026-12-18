@@ -506,13 +506,17 @@ export function resolveDangerousModeFlags(opts: {
 
 const PEER_ENVELOPE_HEADER_LINE_RE = /^\[REX-AGENTS PEER REQUEST \| request_id=([^\]\s]+)\]/;
 const BARE_REQUEST_ID_LINE_RE = /^request_id=([^\s]+)/;
+const LEADING_PASTE_WRAPPER_RE = /^<pasted_content(?:\s+[^>\r\n]*)?>\s*/i;
 
 /**
  * Match a peer request turn by its opening envelope header (or opening `request_id=<id>` line)
  * so mentioning another request's ID inside a follow-up question never hijacks the earlier request.
+ * Unwraps a leading `<pasted_content ...>` tag emitted by Claude Code on multi-line bracketed pastes
+ * while remaining strictly anchored at the start of the turn.
  */
 export function matchesPeerRequestTurn(text: string, requestId: string): boolean {
-  const firstLine = text.trimStart().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  const normalized = text.trimStart().replace(LEADING_PASTE_WRAPPER_RE, "").trimStart();
+  const firstLine = normalized.split(/\r?\n/, 1)[0]?.trim() ?? "";
   const envMatch = firstLine.match(PEER_ENVELOPE_HEADER_LINE_RE);
   if (envMatch) return envMatch[1] === requestId;
   const bareMatch = firstLine.match(BARE_REQUEST_ID_LINE_RE);
