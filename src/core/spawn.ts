@@ -5,7 +5,7 @@ import { inspect } from "node:util";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   createPreSpawnLease,
@@ -216,8 +216,21 @@ export async function spawnPeerInRex(
     );
   }
 
-  const targetCwd = isRemoteServer ? opts.cwd?.trim() || "." : safeRealpath(opts.cwd || process.cwd());
-  if (!isRemoteServer) {
+  const who = rex.whoami();
+  const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
+  const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
+
+  let targetCwd: string;
+  if (isEffectivelyRemote) {
+    const rawRemoteCwd = opts.cwd?.trim();
+    if (rawRemoteCwd && rawRemoteCwd !== "." && !rawRemoteCwd.startsWith("/")) {
+      throw new Error(
+        `Invalid remote --cwd "${opts.cwd}": explicit remote working directories must be absolute POSIX paths (e.g. /srv/project) so harnesses do not resolve relative paths twice.`,
+      );
+    }
+    targetCwd = rawRemoteCwd || ".";
+  } else {
+    targetCwd = safeRealpath(opts.cwd || process.cwd());
     assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
   }
 
@@ -228,30 +241,29 @@ export async function spawnPeerInRex(
     );
   }
 
-  const who = rex.whoami();
   // Preserve the originating local pane ID even when spawning onto a remote Rex server so
   // `close --host <label> --mine` stays scoped strictly to leases created by this caller.
-  const callerBlockId = isRemoteServer
+  const callerBlockId = isEffectivelyRemote
     ? env.REX_BLOCK?.trim() || null
     : env.REX_BLOCK?.trim() || who.block_id || null;
   const sessionId =
     (opts.placement?.kind === "window" ? opts.placement.sessionId : undefined) ||
-    (!isRemoteServer ? who.session_id : undefined) ||
+    (!isEffectivelyRemote ? who.session_id : undefined) ||
     rex.listSessions()[0]?.session_id;
   if (!sessionId) {
     throw new Error(
-      isRemoteServer
+      isEffectivelyRemote
         ? `No active Rex session found on remote host "${rex.server}" to spawn peer pane into.`
         : "No active Rex session found to spawn peer pane into.",
     );
   }
 
   const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
-  const remoteAbsBin = isRemoteServer
+  const remoteAbsBin = isEffectivelyRemote
     ? getRemoteAbsoluteBinaryPath(adapter, rex.server!, env)
     : undefined;
   const launchAdapter: HarnessAdapter =
-    isRemoteServer && !adapter.resolveBinary(env)
+    isEffectivelyRemote && !adapter.resolveBinary(env)
       ? Object.assign(Object.create(adapter) as HarnessAdapter, {
           resolveBinary: () => ({
             executable: remoteAbsBin!,
@@ -267,7 +279,7 @@ export async function spawnPeerInRex(
     subagentPolicy,
     env,
   });
-  const launchCommand = isRemoteServer
+  const launchCommand = isEffectivelyRemote
     ? buildRemoteDirectCommand(remoteAbsBin!, plan)
     : plan.command;
 
@@ -372,7 +384,7 @@ export async function spawnPeerInRex(
           {
             status: "needs_human",
             spawnedPid,
-            spawnedStartSig: isRemoteServer ? null : getProcessStartSignature(spawnedPid),
+            spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
           },
           env,
         );
@@ -389,7 +401,7 @@ export async function spawnPeerInRex(
           {
             status: "needs_human",
             spawnedPid,
-            spawnedStartSig: isRemoteServer ? null : getProcessStartSignature(spawnedPid),
+            spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
           },
           env,
         );
@@ -429,7 +441,7 @@ export async function spawnPeerInRex(
         ...(spawnedPid
           ? {
               spawnedPid,
-              spawnedStartSig: isRemoteServer ? null : getProcessStartSignature(spawnedPid),
+              spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
             }
           : {}),
       },
@@ -447,12 +459,12 @@ export async function spawnPeerInRex(
         status: "active",
         cwd: observedCwd,
         spawnedPid,
-        spawnedStartSig: isRemoteServer ? null : getProcessStartSignature(spawnedPid),
+        spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
       },
       env,
     )) ?? lease;
 
-  if (!isRemoteServer && plan.sessionUuid) {
+  if (!isEffectivelyRemote && plan.sessionUuid) {
     registerPaneSession(
       {
         hostId: who.host_id,
@@ -485,7 +497,7 @@ export async function spawnPeerInRex(
     initialAskOutcome = await askPeer(rex, registry, {
       target: blockId,
       prompt: opts.initialPrompt,
-      cwdFilter: isRemoteServer ? observedCwd : undefined,
+      cwdFilter: isEffectivelyRemote ? observedCwd : undefined,
       readOnly: permissionProfile === "read-only",
       subagents: subagentPolicy,
       allowCrossRepo: opts.allowCrossRepo,
@@ -789,21 +801,7 @@ export async function closeLeasedPanes(
   const env = opts.env ?? process.env;
   const isRemoteServer = Boolean(rex.server);
   const who = rex.whoami();
-  let isSameLocalInstance = !isRemoteServer;
-  if (isRemoteServer) {
-    if (who.block_id) {
-      isSameLocalInstance = true;
-    } else if (rex.forServer) {
-      try {
-        const localProbe = rex.forServer(undefined);
-        if (localProbe !== rex && !localProbe.server) {
-          isSameLocalInstance = localProbe.whoami().instance_id === who.instance_id;
-        }
-      } catch {
-        isSameLocalInstance = false;
-      }
-    }
-  }
+  const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
   const callerBlockId = isRemoteServer
     ? env.REX_BLOCK?.trim() || (isSameLocalInstance ? who.block_id || null : null)
     : env.REX_BLOCK?.trim() || who.block_id || null;

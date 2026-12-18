@@ -713,7 +713,7 @@ async function pollRequestUntilSettled(
       }
       if ((isQuiescent || isNonOsc) && st.activeChildTasks.length === 0) {
         const rawScreen = stripTerminalControls(
-          rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 16_000 }),
+          rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 }),
         );
         const sentinel = buildReplySentinel(record.requestId);
         const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
@@ -727,10 +727,34 @@ async function pollRequestUntilSettled(
             : rawScreen;
         const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
 
-        // Remote completion strictly requires the request-specific standalone reply sentinel
-        // (requested in the remote envelope) so terminal chrome, prompts, or footers can never
-        // be mistaken for an answer or trigger premature ephemeral cleanup.
+        // Remote completion strictly requires BOTH the current request's post-prompt start boundary
+        // AND its standalone reply sentinel. If the sentinel appears without the start boundary,
+        // the capture window truncated the beginning of the answer: fail cleanly so ephemeral panes
+        // stay open for operator inspection rather than discarding the full reply.
         if (sentinelIdx !== -1) {
+          if (afterCurrentPromptIdx === -1) {
+            const safeTruncErr = sanitizeDiagnostic(
+              `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+              opts.redact,
+            );
+            record = {
+              ...record,
+              status: "failed",
+              fidelity: "screen_advisory",
+              error: safeTruncErr,
+            };
+            saveRequestRecord(record, opts.env);
+            return {
+              requestId: record.requestId,
+              status: "failed",
+              targetBlockId: record.targetBlockId,
+              targetHarness: record.targetHarness,
+              targetCwd: record.targetCwd,
+              readOnlyMode: opts.readOnlyMode,
+              fidelity: "screen_advisory",
+              error: safeTruncErr,
+            };
+          }
           const extracted = replyRegion.slice(0, sentinelIdx);
           record = {
             ...record,

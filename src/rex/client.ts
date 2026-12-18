@@ -153,6 +153,23 @@ export interface RexClient {
   closeWindow(windowId: string): void;
 }
 
+export function isRexClientSameAsLocal(rex: RexClient, who?: RexWhoami): boolean {
+  if (!rex.server) return true;
+  const resolvedWho = who ?? rex.whoami();
+  if (resolvedWho.block_id) return true;
+  if (rex.forServer) {
+    try {
+      const localProbe = rex.forServer(undefined);
+      if (localProbe !== rex && !localProbe.server) {
+        return localProbe.whoami().instance_id === resolvedWho.instance_id;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function isExecutable(filePath: string): boolean {
   try {
     accessSync(filePath, constants.X_OK);

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { safeRealpath } from "../security/policy.js";
 import { askPeer } from "./ask.js";
 import {
@@ -74,7 +74,19 @@ export async function fanoutPeers(
   const fanoutId = randomBytes(4).toString("hex");
   const mode = opts.mode ?? "pane";
   const isRemoteServer = mode === "pane" && Boolean(rex?.server);
-  const targetCwd = isRemoteServer ? opts.cwd?.trim() || "." : safeRealpath(opts.cwd || process.cwd());
+  const isEffectivelyRemote = isRemoteServer && !isRexClientSameAsLocal(rex);
+  let targetCwd: string;
+  if (isEffectivelyRemote) {
+    const rawRemoteCwd = opts.cwd?.trim();
+    if (rawRemoteCwd && rawRemoteCwd !== "." && !rawRemoteCwd.startsWith("/")) {
+      throw new Error(
+        `Invalid remote --cwd "${opts.cwd}": explicit remote working directories must be absolute POSIX paths (e.g. /srv/project) so harnesses do not resolve relative paths twice.`,
+      );
+    }
+    targetCwd = rawRemoteCwd || ".";
+  } else {
+    targetCwd = safeRealpath(opts.cwd || process.cwd());
+  }
   const permissionProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
   const subagents: SubagentPolicy = opts.subagents ?? "allow";
   const timeoutMs = opts.timeoutMs ?? 240_000;
@@ -87,7 +99,7 @@ export async function fanoutPeers(
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
     }
-    if (!isRemoteServer) {
+    if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);
       if (!bin) {
         throw new Error(`Harness "${ad.id}" (${ad.displayName}) is not installed on this machine`);
@@ -102,7 +114,7 @@ export async function fanoutPeers(
       );
     }
   }
-  if (!isRemoteServer) {
+  if (!isEffectivelyRemote) {
     assertWithinLaunchScope(
       targetCwd,
       opts.harnesses.join(","),

@@ -1,7 +1,7 @@
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { isShellProcessName } from "../adapters/helpers.js";
 import type { BlockInspectionSnapshot, HarnessCapabilities, TranscriptRef } from "../adapters/types.js";
-import type { RexClient } from "../rex/client.js";
+import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree, type EvaluatedStatusTree } from "../rex/osc.js";
 import {
   listActiveLeases,
@@ -145,23 +145,8 @@ export function discoverAgents(
   const isRemoteServer = Boolean(rex.server);
   const who = rex.whoami();
   // Even when addressed via a host label/address, if the server reports this caller's block
-  // or shares the local Rex server's instance_id, preserve caller identity so self-targeting
-  // remains impossible through alternate addresses.
-  let isSameLocalInstance = !isRemoteServer;
-  if (isRemoteServer) {
-    if (who.block_id) {
-      isSameLocalInstance = true;
-    } else if (rex.forServer) {
-      try {
-        const localProbe = rex.forServer(undefined);
-        if (localProbe !== rex && !localProbe.server) {
-          isSameLocalInstance = localProbe.whoami().instance_id === who.instance_id;
-        }
-      } catch {
-        isSameLocalInstance = false;
-      }
-    }
-  }
+  // or shares the local Rex server's instance_id, preserve caller identity and local repo rules.
+  const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
   const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
   const callerBlockId = isSameLocalInstance ? env.REX_BLOCK?.trim() || who.block_id || null : null;
   const callerSessionId = isSameLocalInstance ? who.session_id || null : null;

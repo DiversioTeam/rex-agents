@@ -279,6 +279,14 @@ function asProfile(val: unknown, fallback: PermissionProfile): PermissionProfile
   return fallback;
 }
 
+function parseWaitSecondsMs(raw: unknown, defaultSec: number, toolName: string): number {
+  if (raw === undefined) return defaultSec * 1000;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 1 || raw > 600) {
+    throw new Error(`${toolName} wait_seconds must be a finite number between 1 and 600.`);
+  }
+  return Math.round(raw * 1000);
+}
+
 function parseOptionalHostArg(
   raw: unknown,
   toolName: string,
@@ -416,9 +424,9 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const requestId = asString(args.request_id);
       if (!requestId) throw new Error("wait_request requires request_id");
       const host = parseOptionalHostArg(args.host, "wait_request");
-      const waitSec = asNum(args.wait_seconds) ?? 180;
+      const waitMs = parseWaitSecondsMs(args.wait_seconds, 180, "wait_request");
       return waitForPeerRequest(deps.getRex(host), deps.registry, requestId, {
-        waitMs: Math.max(1000, Math.round(waitSec * 1000)),
+        waitMs,
         env,
       });
     }
@@ -437,7 +445,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         throw new Error("Cannot combine allow_actions=true with read_only=true.");
       }
       const subagents = asSubagents(args.subagents);
-      const waitMs = Math.max(1000, Math.round((asNum(args.wait_seconds) ?? 240) * 1000));
+      const waitMs = parseWaitSecondsMs(args.wait_seconds, 240, "ask_agent");
       const host = parseOptionalHostArg(args.host, "ask_agent");
 
       if (target.startsWith("new:")) {
@@ -538,7 +546,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         throw new Error("Cannot combine host with mode='headless'; headless runs locally.");
       }
       const permissionProfile = asProfile(args.permission_profile, "read-only");
-      const waitMs = Math.max(1000, Math.round((asNum(args.wait_seconds) ?? 240) * 1000));
+      const waitMs = parseWaitSecondsMs(args.wait_seconds, 240, "fanout_agents");
       return fanoutPeers(
         mode === "headless" ? (null as unknown as RexClient) : deps.getRex(host),
         deps.registry,

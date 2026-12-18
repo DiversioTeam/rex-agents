@@ -162,8 +162,10 @@ class MockRexServer implements RexClient {
   getBlockModes(): RexBlockModes {
     return { screen: "primary" };
   }
-  captureBlock(blockId: string): string {
-    return this.screens.get(blockId) ?? "";
+  captureBlock(blockId: string, opts?: { trim?: boolean; maxChars?: number }): string {
+    const out = this.screens.get(blockId) ?? "";
+    const cap = opts?.maxChars ?? 65_536;
+    return out.length > cap ? out.slice(-cap) : out;
   }
   submitText(blockId: string, text: string): void {
     this.onSubmit?.(blockId, text);
@@ -701,6 +703,34 @@ if (args.includes("hosts")) {
         }),
       /No peer agent/,
     );
+    // Same-instance labeled client MUST also enforce `assertWithinLaunchScope` on spawn & fanout
+    // BEFORE opening any pane (zero openWindow calls)!
+    const localAliasEnv: NodeJS.ProcessEnv = {
+      ...env,
+      REX_AGENTS_REMOTE_BIN_CLAUDE: "/usr/local/bin/claude",
+    };
+    await assert.rejects(
+      () =>
+        spawnPeerInRex(localAliasRex, registry, {
+          harness: "claude",
+          cwd: otherLocalDir,
+          allowCrossRepo: false,
+          env: localAliasEnv,
+        }),
+      /outside-repository directory/,
+    );
+    await assert.rejects(
+      () =>
+        fanoutPeers(localAliasRex, registry, {
+          harnesses: ["claude"],
+          prompt: "Should refuse across repos",
+          cwd: otherLocalDir,
+          allowCrossRepo: false,
+          env: localAliasEnv,
+        }),
+      /outside-repository directory/,
+    );
+    assert.equal(localAliasRex.openedWindows.length, 0, "refused local-alias launch must make zero Rex open calls");
 
     attachClaudePane(remoteRex, {
       blockId: "block:remote-claude",
@@ -845,6 +875,26 @@ console.log("{}");
     assert.equal(unchangedOutcome.status, "running");
     assert.equal(unchangedOutcome.replyMarkdown, undefined);
 
+    // 3b. Truncated remote reply (where a >262KB answer pushes `--- END PEER QUESTION ---` past the
+    //     capture cutoff while the EOF sentinel survives) MUST fail rather than returning a truncated
+    //     answer as `completed` (preserving ephemeral panes for inspection)!
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\nFIRST_LINE_LOST\n${"x".repeat(270_000)}\n${buildReplySentinel(reqId)}\n❯ `,
+      );
+    };
+    const truncatedOutcome = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Generate huge output",
+      cwdFilter: "/srv/remote/project",
+      waitReplyMs: 4000,
+      env,
+    });
+    assert.equal(truncatedOutcome.status, "failed");
+    assert.match(truncatedOutcome.error ?? "", /truncated before the screen capture boundary/);
+
     // 4. Remote ask with standalone sentinel completes cleanly, preserves readOnlyMode="off",
     //    and resumeCommand omits shell-unsafe `--host` while waitForPeerRequest still routes to stored server!
     let capturedEnvelope = "";
@@ -944,6 +994,30 @@ console.log("{}");
         }),
       /REX_AGENTS_REMOTE_BIN_CUSTOM_CODER=\/abs\/path\/to\/custom-coder-cli/,
     );
+
+    // Relative explicit remote `--cwd` (e.g. "project") MUST be refused before opening any pane
+    // so harnesses like Codex (`-C <cwd>`) never resolve relative paths twice!
+    const opensBeforeRelCwd = remoteRex.openedWindows.length;
+    await assert.rejects(
+      () =>
+        spawnPeerInRex(remoteRex, registry, {
+          harness: "codex",
+          cwd: "project",
+          env: { ...env, REX_AGENTS_REMOTE_BIN_CODEX: "/usr/local/bin/codex" },
+        }),
+      /must be absolute POSIX paths/,
+    );
+    await assert.rejects(
+      () =>
+        fanoutPeers(remoteRex, registry, {
+          harnesses: ["codex"],
+          prompt: "Check relative cwd",
+          cwd: "project",
+          env: { ...env, REX_AGENTS_REMOTE_BIN_CODEX: "/usr/local/bin/codex" },
+        }),
+      /must be absolute POSIX paths/,
+    );
+    assert.equal(remoteRex.openedWindows.length, opensBeforeRelCwd);
 
     const remoteBinEnv: NodeJS.ProcessEnv = {
       ...env,
@@ -1542,6 +1616,32 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       },
     });
     assert.equal((mcpCrossAsk?.result as { isError: boolean }).isError, true);
+
+    // 5d2. MCP `wait_seconds` enforces [1, 600] across wait_request, ask_agent, and fanout_agents!
+    for (const [toolName, toolArgs] of [
+      ["wait_request", { request_id: "req-any", wait_seconds: 601 }],
+      ["ask_agent", { target: "block:peer-mcp", prompt: "hi", wait_seconds: 601, no_wait: true }],
+      ["fanout_agents", { harnesses: ["claude"], prompt: "hi", wait_seconds: 601 }],
+    ] as const) {
+      const overMax = await dispatch({
+        jsonrpc: "2.0",
+        id: 76,
+        method: "tools/call",
+        params: { name: toolName, arguments: toolArgs },
+      });
+      assert.equal((overMax?.result as { isError: boolean }).isError, true, `${toolName} must reject 601`);
+      assert.match(
+        (overMax?.result as { content: Array<{ text: string }> }).content[0]!.text,
+        /between 1 and 600/,
+      );
+    }
+    const atMax = await dispatch({
+      jsonrpc: "2.0",
+      id: 77,
+      method: "tools/call",
+      params: { name: "ask_agent", arguments: { target: "block:peer-mcp", prompt: "ok at 600", wait_seconds: 600, no_wait: true } },
+    });
+    assert.equal((atMax?.result as { isError: boolean }).isError, false, "ask_agent must accept 600");
 
     // 5e. Concurrent MCP stdio dispatch: a `ping` sent right after a 1s `wait_request` finishes FIRST!
     const slowAsk = await askPeer(localRex, registry, {
