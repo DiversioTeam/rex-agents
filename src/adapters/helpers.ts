@@ -89,6 +89,21 @@ export function matchesActiveBinaryOverride(
 
   const isAbsOverride = rawOverride.startsWith("/");
   const normalizedOverride = isAbsOverride ? posix.normalize(rawOverride) : rawOverride;
+  const allowedExactPaths = new Set<string>();
+  if (isAbsOverride) {
+    allowedExactPaths.add(normalizedOverride);
+  }
+  if (!snapshot.isRemoteHost) {
+    try {
+      const resolved = realpathSync(rawOverride);
+      if (resolved && !isGenericInterpreterName(basename(resolved))) {
+        allowedExactPaths.add(resolved.startsWith("/") ? posix.normalize(resolved) : resolved);
+      }
+    } catch {
+      // Override path may not exist locally (e.g., synthetic test fixture).
+    }
+  }
+
   const entryPaths = [entry.script, entry.invoked_path, entry.path]
     .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
     .map((v) => {
@@ -96,9 +111,9 @@ export function matchesActiveBinaryOverride(
       return trimmed.startsWith("/") ? posix.normalize(trimmed) : trimmed;
     });
 
-  if (isAbsOverride) {
+  if (allowedExactPaths.size > 0) {
     if (entryPaths.length > 0) {
-      return entryPaths.some((p) => p === normalizedOverride);
+      return entryPaths.some((p) => allowedExactPaths.has(p));
     }
     const entryName = basename((entry.argv0 || entry.name || "").replace(/^-/, ""));
     return entryName === overrideBase;

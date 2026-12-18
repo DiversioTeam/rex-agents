@@ -2835,10 +2835,12 @@ console.log("{}");
       ["block:remote-bash-worker"],
       "shell-backed worker must be discovered after boot while bare login shell and unrelated script stay excluded",
     );
-    // While the shell-backed worker runs a foreground `sh` child, ordinary discovery MUST still list it
-    // (with `isForegroundItself: false`), while `idleOnly` excludes it until the child exits!
+    // While the shell-backed worker (in `/srv/bash-app`) runs a foreground `sh` child in a DIFFERENT
+    // directory (`/srv/other-project`), ordinary discovery MUST still list it with the parent harness's
+    // cwd (`/srv/bash-app`), `idleOnly` MUST exclude it until the child exits, AND an ask scoped to
+    // the child's directory (`/srv/other-project`) MUST NOT select it (0 submissions)!
     remoteRex.processes.set("block:remote-bash-worker", {
-      foreground: { pid: 66045, name: "sh", path: "/bin/sh", cwd: "/srv/bash-app" },
+      foreground: { pid: 66045, name: "sh", path: "/bin/sh", cwd: "/srv/other-project" },
       ancestors: [
         {
           pid: 66040,
@@ -2857,6 +2859,7 @@ console.log("{}");
       bashBusyAll.agents.map((a) => ({
         blockId: a.blockId,
         pid: a.harnessPid,
+        cwd: a.cwd,
         isForegroundItself: a.isForegroundItself,
         isReadyToReceive: a.isReadyToReceive,
       })),
@@ -2864,12 +2867,31 @@ console.log("{}");
         {
           blockId: "block:remote-bash-worker",
           pid: 66040,
+          cwd: "/srv/bash-app",
           isForegroundItself: false,
           isReadyToReceive: false,
         },
       ],
-      "ordinary discovery must retain a shell-backed worker while a shell child is in the foreground",
+      "ordinary discovery must retain a shell-backed worker with its own cwd while a shell child runs elsewhere",
     );
+    let childCwdSubmits = 0;
+    const prevSubmitForChildCwd = remoteRex.onSubmit;
+    remoteRex.onSubmit = () => {
+      childCwdSubmits++;
+    };
+    await assert.rejects(
+      () =>
+        askPeer(remoteRex, bashAgentReg, {
+          target: "bash-agent",
+          cwdFilter: "/srv/other-project",
+          prompt: "Must not cross into /srv/bash-app via child cwd",
+          waitReplyMs: 1000,
+          env,
+        }),
+      /No peer agent panes found/,
+    );
+    remoteRex.onSubmit = prevSubmitForChildCwd;
+    assert.equal(childCwdSubmits, 0, "ask scoped to child cwd must make zero submissions to parent worker");
     const bashBusyIdle = discoverAgents(remoteRex, bashAgentReg, {
       cwdFilter: "/srv/bash-app",
       idleOnly: true,
@@ -3006,6 +3028,58 @@ console.log("{}");
     await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-aider-override"], env: aiderOverrideEnv });
     remoteRex.blocks = remoteRex.blocks.filter(
       (b) => b.block_id !== "block:remote-aider-override" && b.block_id !== "block:remote-aider-wrong-path",
+    );
+
+    // Case 6j-7 (Declarative non-interpreter absolute remote override must reject same-basename decoys):
+    // With `REX_AGENTS_REMOTE_BIN_WORKER_2D_AGENT=/opt/bin/worker-stable`, `/usr/bin/worker-stable` MUST be excluded!
+    const workerDeclAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "worker-agent",
+      displayName: "Worker Agent",
+      binaryNames: ["worker-cli"],
+      readyPromptRegex: "ready>",
+    });
+    const workerDeclReg = new AdapterRegistry([workerDeclAdapter], { loadUserDeclarative: false });
+    const workerOverrideEnv: NodeJS.ProcessEnv = {
+      ...env,
+      [getRemoteBinaryEnvVar("worker-agent")]: "/opt/bin/worker-stable",
+    };
+    remoteRex.blocks.push(
+      {
+        block_id: "block:remote-worker-exact",
+        window_id: "window:remote-worker-override",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+      {
+        block_id: "block:remote-worker-decoy",
+        window_id: "window:remote-worker-override",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+    );
+    remoteRex.processes.set("block:remote-worker-exact", {
+      foreground: { pid: 66060, name: "worker-stable", path: "/opt/bin/worker-stable", cwd: "/srv/worker-app" },
+    });
+    remoteRex.statuses.set("block:remote-worker-exact", []);
+    remoteRex.screens.set("block:remote-worker-exact", "ready>");
+    remoteRex.processes.set("block:remote-worker-decoy", {
+      foreground: { pid: 66061, name: "worker-stable", path: "/usr/bin/worker-stable", cwd: "/srv/worker-app" },
+    });
+    remoteRex.statuses.set("block:remote-worker-decoy", []);
+    remoteRex.screens.set("block:remote-worker-decoy", "ready>");
+    const workerDisc = discoverAgents(remoteRex, workerDeclReg, {
+      cwdFilter: "/srv/worker-app",
+      idleOnly: true,
+      env: workerOverrideEnv,
+    });
+    assert.deepEqual(
+      workerDisc.agents.map((a) => a.blockId),
+      ["block:remote-worker-exact"],
+      "declarative absolute override must match exact normalized path and exclude same-basename decoys",
+    );
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-worker-exact" && b.block_id !== "block:remote-worker-decoy",
     );
 
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):

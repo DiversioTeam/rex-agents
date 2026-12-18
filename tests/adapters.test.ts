@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import { agyAdapter } from "../src/adapters/agy.js";
 import { aiderAdapter } from "../src/adapters/aider.js";
@@ -291,6 +291,72 @@ test("OpenCode, Aider, and Declarative JSON adapters pass conformance", () => {
     nonMatchingProcessSnapshot: zshSnapshot,
     readyScreenSample: "goose> \n",
   });
+
+  // Local binary override pointing to a symlinked JS entrypoint (`.mjs`) resolves to `[node, <realpath>, ...]`
+  // on launch; feeding that exact launched executable + script back into `detectProcess` MUST match while
+  // an unrelated Node script stays rejected!
+  const symTmp = mkdtempSync(join(tmpdir(), "rex-agents-symlink-override-"));
+  try {
+    const targetScript = join(symTmp, "worker-entry.mjs");
+    const otherScript = join(symTmp, "other-entry.mjs");
+    const symlinkBin = join(symTmp, "aider-stable");
+    writeFileSync(targetScript, "#!/usr/bin/env node\n", { mode: 0o755 });
+    writeFileSync(otherScript, "#!/usr/bin/env node\n", { mode: 0o755 });
+    symlinkSync(targetScript, symlinkBin);
+
+    const symEnv: NodeJS.ProcessEnv = { ...process.env, AIDER_CLI_PATH: symlinkBin };
+    const plan = aiderAdapter.buildInteractiveLaunch({
+      cwd: symTmp,
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: symEnv,
+    });
+    assert.equal(plan.command[0], process.execPath);
+    assert.ok(plan.command[1]?.endsWith("worker-entry.mjs"));
+
+    const roundTrip = aiderAdapter.detectProcess({
+      blockId: "block:aider-sym",
+      title: "",
+      process: {
+        foreground: {
+          pid: 904,
+          name: basename(plan.command[0]),
+          path: plan.command[0],
+          script: plan.command[1],
+          cwd: symTmp,
+        },
+        ancestors: [],
+      },
+      statusRecords: [],
+      resumeRecords: [],
+      env: symEnv,
+      isRemoteHost: false,
+    });
+    assert.equal(roundTrip?.adapterId, "aider");
+    assert.equal(roundTrip?.harnessPid, 904);
+
+    const unrelatedNode = aiderAdapter.detectProcess({
+      blockId: "block:node-other",
+      title: "",
+      process: {
+        foreground: {
+          pid: 905,
+          name: basename(plan.command[0]),
+          path: plan.command[0],
+          script: otherScript,
+          cwd: symTmp,
+        },
+        ancestors: [],
+      },
+      statusRecords: [],
+      resumeRecords: [],
+      env: symEnv,
+      isRemoteHost: false,
+    });
+    assert.equal(unrelatedNode, null);
+  } finally {
+    rmSync(symTmp, { recursive: true, force: true });
+  }
 });
 
 test("Dangerous mode emits explicit per-harness flags only when opted in and supports env/config overrides", () => {

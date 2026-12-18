@@ -278,10 +278,14 @@ export function discoverAgents(
         // Note: `list` usually passes `includeSelf: true` so caller sees itself labeled, while `resolveTargetPeer` excludes self.
       }
 
+      const harnessEntry =
+        proc.foreground?.pid === detected.harnessPid
+          ? proc.foreground
+          : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
       const paneCwd =
-        proc.foreground?.cwd ||
-        proc.ancestors?.find((a) => a.pid === detected.harnessPid)?.cwd ||
-        resumeRecords.find((r) => r.cwd)?.cwd ||
+        harnessEntry?.cwd ||
+        (detected.isForegroundItself ? proc.foreground?.cwd : undefined) ||
+        resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd ||
         "";
       const targetRepo = isForeignHost || !paneCwd
         ? { canonicalCwd: paneCwd, gitWorktreeRoot: null, gitCommonDir: null }

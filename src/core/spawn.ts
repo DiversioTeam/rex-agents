@@ -364,10 +364,14 @@ export async function spawnPeerInRex(
       const readyByScreen =
         adapter.capabilities.osc7501Support === "none" && classified.state === "ready";
       if (readyByOsc || readyByScreen) {
+        const harnessEntry =
+          proc.foreground?.pid === detected.harnessPid
+            ? proc.foreground
+            : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
         const procCwd =
-          proc.foreground?.cwd ||
-          proc.ancestors?.find((a) => a.pid === detected.harnessPid)?.cwd ||
-          resumeRecords.find((r) => r.cwd)?.cwd;
+          harnessEntry?.cwd ||
+          (detected.isForegroundItself ? proc.foreground?.cwd : undefined) ||
+          resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd;
         if (procCwd?.trim()) {
           observedCwd = procCwd.trim();
         }

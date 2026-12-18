@@ -5,6 +5,7 @@ import {
   getRemoteBinaryEnvVar,
   isGenericInterpreterName,
   isSshForeground,
+  matchesActiveBinaryOverride,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
@@ -209,7 +210,6 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
           ? env[manifest.envOverrideVar]?.trim()
           : undefined;
 
-      let effectiveDedicatedBinSet = dedicatedBinSet;
       let effectiveInterpreterBins = interpreterBins;
       if (activeOverrideRaw) {
         const overrideBase = basename(activeOverrideRaw);
@@ -221,21 +221,18 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
               base: overrideBase,
             },
           ];
-        } else {
-          const lower = activeOverrideRaw.toLowerCase();
-          const lowerBase = overrideBase.toLowerCase();
-          effectiveDedicatedBinSet = new Set(dedicatedBinSet);
-          effectiveDedicatedBinSet.add(lower);
-          if (lowerBase) effectiveDedicatedBinSet.add(lowerBase);
         }
       }
 
       const hit = matchProcessInHierarchy(snapshot.process, (tokens, entry) => {
+        if (matchesActiveBinaryOverride(entry, snapshot, manifest.id, manifest.envOverrideVar)) {
+          return true;
+        }
         const lowerTokens = tokens.map((t) => t.toLowerCase());
         if (
-          effectiveDedicatedBinSet.size > 0 &&
+          dedicatedBinSet.size > 0 &&
           lowerTokens.some(
-            (t) => effectiveDedicatedBinSet.has(t) || [...effectiveDedicatedBinSet].some((b) => t.endsWith(`/${b}`)),
+            (t) => dedicatedBinSet.has(t) || [...dedicatedBinSet].some((b) => t.endsWith(`/${b}`)),
           )
         ) {
           return true;
@@ -259,7 +256,10 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
 
         const entryScript = entry.script?.trim();
         if (configuredScript && entryScript) {
-          const paneCwd = entry.cwd?.trim() || snapshot.process.foreground?.cwd?.trim() || "";
+          const paneCwd =
+            entry.cwd?.trim() ||
+            (entry.pid === snapshot.process.foreground?.pid ? snapshot.process.foreground?.cwd?.trim() : "") ||
+            "";
           return matchesConfiguredScript(configuredScript, entryScript, paneCwd);
         }
         const st = evaluateProgramStatusTree(snapshot.statusRecords, entry.pid);
