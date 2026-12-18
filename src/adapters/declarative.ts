@@ -29,8 +29,6 @@ const VALUE_TAKING_INTERPRETER_FLAGS = new Set([
   // Python
   "-W",
   "-X",
-  "-c",
-  "-m",
   "--check-hash-based-pycs",
   // Node / Bun / Deno
   "-r",
@@ -44,8 +42,6 @@ const VALUE_TAKING_INTERPRETER_FLAGS = new Set([
   "--env-file-if-exists",
   "--preload",
   "--config",
-  "-e",
-  "--eval",
   // Java
   "-cp",
   "-classpath",
@@ -58,6 +54,19 @@ const VALUE_TAKING_INTERPRETER_FLAGS = new Set([
   "--project",
   "--python",
   "--with",
+]);
+
+/**
+ * Interpreter flags that switch execution into module or inline-command mode, where all
+ * subsequent positional arguments belong to the module/command rather than a script file.
+ */
+const NON_SCRIPT_EXEC_MODE_FLAGS = new Set([
+  "-c",
+  "-m",
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
 ]);
 
 function extractConfiguredScript(manifest: DeclarativeAdapterManifest): string | null {
@@ -80,6 +89,10 @@ function extractConfiguredScript(manifest: DeclarativeAdapterManifest): string |
         continue;
       }
       if (trimmed.startsWith("-")) {
+        const flagName = trimmed.includes("=") ? trimmed.slice(0, trimmed.indexOf("=")) : trimmed;
+        if (NON_SCRIPT_EXEC_MODE_FLAGS.has(flagName)) {
+          return null;
+        }
         if (!trimmed.includes("=") && VALUE_TAKING_INTERPRETER_FLAGS.has(trimmed)) {
           skipNext = true;
         }
@@ -286,7 +299,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
           return matchesConfiguredScript(configuredScript, entryScript, paneCwd);
         }
         const st = evaluateProgramStatusTree(snapshot.statusRecords, entry.pid);
-        if (st.effectiveApp && oscApps.has(st.effectiveApp)) {
+        if (st.effectiveApp && oscApps.has(st.effectiveApp) && st.rootOwnerPid === entry.pid) {
           return true;
         }
         if (snapshot.registration?.harness === manifest.id && snapshot.registration.pid === entry.pid) {

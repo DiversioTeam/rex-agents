@@ -3182,6 +3182,113 @@ console.log("{}");
     );
     assert.equal(existsSync(spyFanoutMarker), false, "direct remote headless fanout must launch zero local workers");
 
+    // Case 6j-9 (`python3 -m worker_module format.py` and `-c` module/command modes MUST stop script inference
+    // so an unrelated standalone script `/srv/child/format.py` is NEVER matched):
+    const pyModAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-mod-agent",
+      displayName: "Python Module Agent",
+      binaryNames: ["python3"],
+      interactiveArgs: ["-m", "worker_module", "format.py"],
+      readyPromptRegex: "ready>",
+    });
+    const pyCmdAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-cmd-agent",
+      displayName: "Python Cmd Agent",
+      binaryNames: ["python3"],
+      interactiveArgs: ["-c", "import worker", "format.py"],
+      readyPromptRegex: "ready>",
+    });
+    const pyModReg = new AdapterRegistry([pyModAdapter, pyCmdAdapter], { loadUserDeclarative: false });
+    remoteRex.blocks.push({
+      block_id: "block:remote-py-standalone-format",
+      window_id: "window:remote-py-mod",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-py-standalone-format", {
+      foreground: {
+        pid: 66070,
+        name: "python3",
+        path: "/usr/bin/python3",
+        script: "/srv/child/format.py",
+        cwd: "/srv/child",
+      },
+    });
+    remoteRex.statuses.set("block:remote-py-standalone-format", []);
+    remoteRex.screens.set("block:remote-py-standalone-format", "ready>");
+    const pyModDisc = discoverAgents(remoteRex, pyModReg, {
+      cwdFilter: "/srv/child",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      pyModDisc.agents.map((a) => a.blockId),
+      [],
+      "-m/-c module and command modes must not infer trailing arguments like format.py as a worker script",
+    );
+    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-py-standalone-format");
+
+    // Case 6j-10 (OSC 7501 app name owned by ancestor worker PID 202 in `/srv/worker` while foreground
+    // Python child PID 101 runs in `/srv/child` with no script):
+    // Discovery MUST require `st.rootOwnerPid === entry.pid`, selecting PID 202 in `/srv/worker`
+    // and excluding the pane from `/srv/child`!
+    const pyOscAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-osc-agent",
+      displayName: "Python OSC Agent",
+      binaryNames: ["python3"],
+      osc7501AppNames: ["py-osc-agent"],
+      readyPromptRegex: "ready>",
+    });
+    const pyOscReg = new AdapterRegistry([pyOscAdapter], { loadUserDeclarative: false });
+    remoteRex.blocks.push({
+      block_id: "block:remote-py-osc-tree",
+      window_id: "window:remote-py-osc",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-py-osc-tree", {
+      foreground: { pid: 101, name: "python3", path: "/usr/bin/python3", cwd: "/srv/child" },
+      ancestors: [{ pid: 202, name: "python3", path: "/usr/bin/python3", cwd: "/srv/worker" }],
+    });
+    remoteRex.statuses.set("block:remote-py-osc-tree", [
+      { owner: { pid: 202, name: "python3" }, app: "py-osc-agent", state: "working" },
+    ]);
+    remoteRex.screens.set("block:remote-py-osc-tree", "working...");
+    const oscWorkerDisc = discoverAgents(remoteRex, pyOscReg, {
+      cwdFilter: "/srv/worker",
+      env,
+    });
+    assert.deepEqual(
+      oscWorkerDisc.agents.map((a) => ({
+        blockId: a.blockId,
+        pid: a.harnessPid,
+        cwd: a.cwd,
+        isForegroundItself: a.isForegroundItself,
+      })),
+      [
+        {
+          blockId: "block:remote-py-osc-tree",
+          pid: 202,
+          cwd: "/srv/worker",
+          isForegroundItself: false,
+        },
+      ],
+      "OSC app match must attribute the pane to owning ancestor PID 202 in /srv/worker",
+    );
+    const oscChildDisc = discoverAgents(remoteRex, pyOscReg, {
+      cwdFilter: "/srv/child",
+      env,
+    });
+    assert.deepEqual(
+      oscChildDisc.agents.map((a) => a.blockId),
+      [],
+      "foreground child PID 101 must not inherit ancestor OSC app identity into /srv/child",
+    );
+    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-py-osc-tree");
+
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
     // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the
     // live registered PID, and MUST refuse delivery (0 sends) if the pane is replaced by a different PID!
