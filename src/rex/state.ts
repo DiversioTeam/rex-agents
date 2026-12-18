@@ -460,6 +460,11 @@ export interface PeerRequestRecord {
   transcriptPath?: string | null;
   transcriptConfidence: "exact" | "inferred" | "none";
   preSendCursor?: Record<string, unknown> | null;
+  preSendStatus?: {
+    rootState: string;
+    rootMessage: string;
+    updatedAt?: string | null;
+  } | null;
   replyFilePath: string;
   readOnlyMode?: "enforced_by_lease" | "advisory" | "off";
   server?: string;

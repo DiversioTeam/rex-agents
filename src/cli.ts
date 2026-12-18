@@ -56,9 +56,16 @@ const VALUE_FLAGS = new Set([
   "--alias",
 ]);
 
+const HYPHEN_VALUE_FLAGS = new Set(["--search"]);
+
 function hasPreSeparatorJsonFlag(args: readonly string[]): boolean {
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
     if (arg === "--") return false;
+    if (HYPHEN_VALUE_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
     if (arg === "--json") return true;
   }
   return false;
@@ -91,7 +98,7 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
     }
     if (VALUE_FLAGS.has(arg)) {
       const next = argv[i + 1];
-      if (next === undefined || (next.startsWith("-") && next !== "-")) {
+      if (next === undefined || (!HYPHEN_VALUE_FLAGS.has(arg) && next.startsWith("-") && next !== "-")) {
         throw new Error(`Flag ${arg} requires a value.`);
       }
       values.set(arg, argv[++i]!);
@@ -377,6 +384,7 @@ async function main(): Promise<void> {
         `\`${cmd}\` targets one Rex server at a time; pass a specific --host <label> or omit --host.`,
       );
     }
+    const defaultHost = hostOpt && hostOpt.toLowerCase() !== "all" ? hostOpt : undefined;
     const rexCache = new Map<string | undefined, CliRexClient>();
     const getLocalRex = (): CliRexClient => {
       let inst = rexCache.get(undefined);
@@ -387,7 +395,7 @@ async function main(): Promise<void> {
       return inst;
     };
     const getRex = (serverOverride?: string): CliRexClient => {
-      const effectiveServer = serverOverride ?? (hostOpt && hostOpt.toLowerCase() !== "all" ? hostOpt : undefined);
+      const effectiveServer = serverOverride ?? defaultHost;
       if (effectiveServer === undefined) return getLocalRex();
       let inst = rexCache.get(effectiveServer);
       if (!inst) {
@@ -409,6 +417,7 @@ async function main(): Promise<void> {
         registry,
         getRex: (srv) => getRex(srv),
         getLocalRex,
+        defaultHost,
         version: pkg.version ?? "0.0.0",
       });
       return;

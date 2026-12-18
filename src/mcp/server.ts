@@ -48,6 +48,7 @@ export interface McpServerDeps {
   registry: AdapterRegistry;
   getRex: (server?: string) => RexClient;
   getLocalRex?: () => RexClient;
+  defaultHost?: string;
   version: string;
   env?: NodeJS.ProcessEnv;
 }
@@ -479,7 +480,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
               ? "default"
               : "read-only";
         if (headless) {
-          if (host) {
+          const effectiveHost = host ?? deps.defaultHost;
+          if (effectiveHost) {
             throw new Error("Cannot combine host with headless=true; headless runs locally.");
           }
           if (noWait) {
@@ -571,7 +573,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       }
       const mode: "pane" | "headless" = rawMode ?? "pane";
       const host = parseOptionalHostArg(args.host, "fanout_agents");
-      if (mode === "headless" && host) {
+      const effectiveHost = host ?? deps.defaultHost;
+      if (mode === "headless" && effectiveHost) {
         throw new Error("Cannot combine host with mode='headless'; headless runs locally.");
       }
       const permissionProfile = asProfile(args.permission_profile, "read-only");

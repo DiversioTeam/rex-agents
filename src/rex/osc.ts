@@ -23,6 +23,7 @@ export interface EvaluatedStatusTree {
   rootOwnerPid: number | null;
   effectiveApp: string | null;
   rootMessage: string;
+  rootUpdatedAt: string | null;
   isResting: boolean;
   isBlocked: boolean;
   blockedKind: string | null;
@@ -48,6 +49,7 @@ export function evaluateProgramStatusTree(
       rootOwnerPid: null,
       effectiveApp: null,
       rootMessage: "",
+      rootUpdatedAt: null,
       isResting: false,
       isBlocked: false,
       blockedKind: null,
@@ -90,6 +92,7 @@ export function evaluateProgramStatusTree(
     rootOwnerPid,
     effectiveApp: matchingRoot?.effective_app || matchingRoot?.app || null,
     rootMessage: sanitizeSingleLine(matchingRoot?.msg || matchingRoot?.title, 160),
+    rootUpdatedAt: typeof matchingRoot?.updated_at === "string" ? matchingRoot.updated_at : null,
     isResting:
       ownerMatches &&
       !blockedRec &&

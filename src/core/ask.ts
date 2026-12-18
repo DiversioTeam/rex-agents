@@ -179,7 +179,9 @@ function verifySendableNow(
   registry: AdapterRegistry,
   peer: DiscoveredAgentPane,
   opts: { forceSend?: boolean; serverHostId: string },
-): { ok: true } | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
+):
+  | { ok: true; statusTree: ReturnType<typeof evaluateProgramStatusTree> }
+  | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
   if (peer.isRemoteSsh) {
     return {
       ok: false,
@@ -276,7 +278,7 @@ function verifySendableNow(
     }
   }
 
-  return { ok: true };
+  return { ok: true, statusTree: st };
 }
 
 function checkReplyDropFile(
@@ -394,12 +396,20 @@ export async function askPeer(
 
     // 2. Wait for the 4-part Sendable Predicate to pass.
     const idleDeadline = Date.now() + waitIdleMs;
+    let preSendStatus: PeerRequestRecord["preSendStatus"] = null;
     while (true) {
       const check = verifySendableNow(rex, registry, peer, {
         forceSend: opts.forceSend,
         serverHostId: discovery.callerHostId,
       });
-      if (check.ok) break;
+      if (check.ok) {
+        preSendStatus = {
+          rootState: check.statusTree.rootState,
+          rootMessage: check.statusTree.rootMessage,
+          updatedAt: check.statusTree.rootUpdatedAt,
+        };
+        break;
+      }
       if (check.permanent) {
         const safeReason = sanitizeDiagnostic(check.reason, opts.redact);
         record = {
@@ -482,6 +492,7 @@ export async function askPeer(
       ...record,
       status: "delivered",
       preSendCursor: preRead?.cursor ?? null,
+      preSendStatus,
     };
     record = await saveRequestRecordAtomic(record, env);
 
@@ -523,8 +534,11 @@ export async function waitForPeerRequest(
     throw new Error(`Unknown request_id "${requestId}"`);
   }
   const savedReadOnlyMode = record.readOnlyMode ?? "advisory";
-  if (record.status === "completed" && record.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(record, savedReadOnlyMode, opts?.redact);
+  if (
+    (record.status === "completed" && record.replyMarkdown !== undefined) ||
+    record.status === "failed"
+  ) {
+    return formatStoredOutcome(record, savedReadOnlyMode, opts?.redact);
   }
   const targetServer = record.server ?? undefined;
   const currentServer = rex.server ?? undefined;
@@ -724,7 +738,13 @@ async function pollRequestUntilSettled(
     // so require verifiable turn evidence (standalone reply sentinel after the prompt, or a verified
     // working -> resting OSC transition with changed screen). Never complete an unchanged idle pane on a timer.
     if (record.isRemoteServer) {
-      if (st.rootState === "error" && sawWorkingTransition && isQuiescent) {
+      const isFreshOscError =
+        sawWorkingTransition ||
+        (record.preSendStatus != null &&
+          (record.preSendStatus.rootState !== "error" ||
+            st.rootMessage !== record.preSendStatus.rootMessage ||
+            (Boolean(st.rootUpdatedAt) && st.rootUpdatedAt !== record.preSendStatus.updatedAt)));
+      if (st.rootState === "error" && isFreshOscError && isQuiescent) {
         const safeOscErr = sanitizeDiagnostic(
           `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
           opts.redact,

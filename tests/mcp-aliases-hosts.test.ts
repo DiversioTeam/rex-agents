@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -537,7 +537,7 @@ if (args.includes("hosts")) {
 } else if (args.includes("title")) {
   console.log(JSON.stringify({ title: "Remote Claude" }));
 } else if (args.includes("capture")) {
-  console.log("CLI remote screen fallback content");
+  console.log("CLI remote screen fallback content (--read-only audit)");
 } else if (args.includes("window") && args.includes("new")) {
   console.log(JSON.stringify({ window_id: "window:rn", block_ids: ["block:rn1"] }));
 } else if (args.includes("split")) {
@@ -625,6 +625,25 @@ if (args.includes("hosts")) {
     });
     assert.equal(adaptersJsonFlag.status, 0);
     assert.ok(Array.isArray((JSON.parse(adaptersJsonFlag.stdout) as { adapters?: unknown[] }).adapters));
+
+    // Verify `--search '--read-only'` and `--search=--read-only` both match hyphen-prefixed regexes!
+    const peekSearchSpace = spawnSync(
+      process.execPath,
+      [cliEntry, "peek", "block:r-cli", "--host", "mac-mini", "--cwd", "/srv/remote/project", "--search", "--read-only", "--json"],
+      { env: { ...env, REX_CLI_PATH: fakeRexBin }, encoding: "utf8" },
+    );
+    assert.equal(peekSearchSpace.status, 0, peekSearchSpace.stderr);
+    const peekSearchEq = spawnSync(
+      process.execPath,
+      [cliEntry, "peek", "block:r-cli", "--host", "mac-mini", "--cwd", "/srv/remote/project", "--search=--read-only", "--json"],
+      { env: { ...env, REX_CLI_PATH: fakeRexBin }, encoding: "utf8" },
+    );
+    assert.equal(peekSearchEq.status, 0, peekSearchEq.stderr);
+    const spaceTurns = (JSON.parse(peekSearchSpace.stdout) as { turns: Array<{ text: string }> }).turns;
+    const eqTurns = (JSON.parse(peekSearchEq.stdout) as { turns: Array<{ text: string }> }).turns;
+    assert.equal(spaceTurns.length, 1);
+    assert.match(spaceTurns[0]!.text, /--read-only audit/);
+    assert.deepEqual(spaceTurns, eqTurns);
 
     // Verify `list --host all` prints unreachable-host warnings even when 0 agents are found!
     const fakeEmptyMultiBin = join(tmp, "fake-empty-multi-rex");
@@ -1149,6 +1168,25 @@ console.log("{}");
     assert.equal(singleCaptureNoWait.status, "delivered");
     assert.equal(noWaitCaptures, 1, "ready remote noWait ask should capture once for readiness only");
     assert.equal(noWaitSubmits, 1);
+
+    // 3g. If a remote `noWait` worker fails with OSC `error` BEFORE the first `waitForPeerRequest`
+    // poll (so `sawWorkingTransition` is never observed), `wait` and `get_result` MUST both report `failed`!
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "error", msg: "upstream rate limit" },
+    ]);
+    const preWaitFailed = await waitForPeerRequest(remoteRex, registry, singleCaptureNoWait.requestId, {
+      waitMs: 3000,
+      env,
+    });
+    assert.equal(preWaitFailed.status, "failed");
+    assert.match(preWaitFailed.error ?? "", /upstream rate limit/);
+    const storedPreWaitFailed = getPeerRequestResult(singleCaptureNoWait.requestId, { env });
+    assert.equal(storedPreWaitFailed.status, "failed");
+    assert.match(storedPreWaitFailed.error ?? "", /upstream rate limit/);
+    // Restore resting state for subsequent checks.
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
 
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
@@ -2533,9 +2571,24 @@ if (args.includes("hosts")) {
     );
     chmodSync(fakeTwoHostBin, 0o755);
 
+    const spyBinDir = join(tmp, "spy-headless-bin");
+    mkdirSync(spyBinDir, { recursive: true });
+    const spyMarkerFile = join(tmp, "spy-headless-launched.txt");
+    const spyClaude = join(spyBinDir, "claude");
+    writeFileSync(
+      spyClaude,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+fs.appendFileSync(${JSON.stringify(spyMarkerFile)}, "launched\\n");
+console.log("should never run");
+`,
+      "utf8",
+    );
+    chmodSync(spyClaude, 0o755);
+
     const twoHostLines = await new Promise<string[]>((resolvePromise, rejectPromise) => {
       const child = spawn(process.execPath, [cliEntry, "mcp", "--host", "mac-mini"], {
-        env: { ...env, PATH: process.env.PATH, REX_CLI_PATH: fakeTwoHostBin },
+        env: { ...env, PATH: `${spyBinDir}:${process.env.PATH ?? ""}`, REX_CLI_PATH: fakeTwoHostBin },
         stdio: ["pipe", "pipe", "pipe"],
       });
       let out = "";
@@ -2572,6 +2625,18 @@ if (args.includes("hosts")) {
             method: "tools/call",
             params: { name: "list_agents", arguments: { allow_cross_repo: true } },
           }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: { name: "ask_agent", arguments: { target: "new:claude", prompt: "Reject remote default headless", headless: true } },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 6,
+            method: "tools/call",
+            params: { name: "fanout_agents", arguments: { harnesses: ["claude"], prompt: "Reject remote default headless", mode: "headless" } },
+          }),
         ].join("\n") + "\n",
       );
       child.stdin.end();
@@ -2603,6 +2668,13 @@ if (args.includes("hosts")) {
       serverInstanceId?: string;
     };
     assert.equal(defaultHostPayload.serverInstanceId, "inst-remote-mini");
+
+    // Both headless calls with omitted `host` under `mcp --host mac-mini` MUST fail with host conflict and 0 local launches!
+    assert.equal(byId.get(5)?.result?.isError, true);
+    assert.match(byId.get(5)?.result?.content?.[0]?.text ?? "", /Cannot combine host with headless=true/);
+    assert.equal(byId.get(6)?.result?.isError, true);
+    assert.match(byId.get(6)?.result?.content?.[0]?.text ?? "", /Cannot combine host with mode='headless'/);
+    assert.equal(existsSync(spyMarkerFile), false, "headless calls under remote default host must make zero local launches");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
