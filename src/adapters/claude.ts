@@ -6,6 +6,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   isShellProcessName,
   isSshForeground,
+  matchesActiveBinaryOverride,
   matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
@@ -145,8 +146,11 @@ export const claudeAdapter: HarnessAdapter = {
       return null;
     }
 
-    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-      tokens.some((t) => t === "claude" || t.endsWith("/claude")),
+    const hit = matchProcessInHierarchy(
+      snapshot.process,
+      (tokens, entry) =>
+        tokens.some((t) => t === "claude" || t.endsWith("/claude")) ||
+        matchesActiveBinaryOverride(entry, snapshot, "claude", "CLAUDE_CLI_PATH"),
     );
     if (!hit) return null;
 

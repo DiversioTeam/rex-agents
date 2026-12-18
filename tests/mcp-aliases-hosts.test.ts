@@ -2835,6 +2835,61 @@ console.log("{}");
       ["block:remote-bash-worker"],
       "shell-backed worker must be discovered after boot while bare login shell and unrelated script stay excluded",
     );
+    // While the shell-backed worker runs a foreground `sh` child, ordinary discovery MUST still list it
+    // (with `isForegroundItself: false`), while `idleOnly` excludes it until the child exits!
+    remoteRex.processes.set("block:remote-bash-worker", {
+      foreground: { pid: 66045, name: "sh", path: "/bin/sh", cwd: "/srv/bash-app" },
+      ancestors: [
+        {
+          pid: 66040,
+          name: "bash",
+          path: "/bin/bash",
+          script: "/opt/peer/agent.sh",
+          cwd: "/srv/bash-app",
+        },
+      ],
+    });
+    const bashBusyAll = discoverAgents(remoteRex, bashAgentReg, {
+      cwdFilter: "/srv/bash-app",
+      env,
+    });
+    assert.deepEqual(
+      bashBusyAll.agents.map((a) => ({
+        blockId: a.blockId,
+        pid: a.harnessPid,
+        isForegroundItself: a.isForegroundItself,
+        isReadyToReceive: a.isReadyToReceive,
+      })),
+      [
+        {
+          blockId: "block:remote-bash-worker",
+          pid: 66040,
+          isForegroundItself: false,
+          isReadyToReceive: false,
+        },
+      ],
+      "ordinary discovery must retain a shell-backed worker while a shell child is in the foreground",
+    );
+    const bashBusyIdle = discoverAgents(remoteRex, bashAgentReg, {
+      cwdFilter: "/srv/bash-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      bashBusyIdle.agents.map((a) => a.blockId),
+      [],
+      "idleOnly discovery must exclude the shell-backed worker while its shell child is running",
+    );
+    // Once the `sh` child exits, the worker returns to foreground and accepts `askPeer`.
+    remoteRex.processes.set("block:remote-bash-worker", {
+      foreground: {
+        pid: 66040,
+        name: "bash",
+        path: "/bin/bash",
+        script: "/opt/peer/agent.sh",
+        cwd: "/srv/bash-app",
+      },
+    });
     const prevRemoteSubmitForBash = remoteRex.onSubmit;
     remoteRex.onSubmit = (blockId, text) => {
       if (blockId === "block:remote-bash-worker") {
@@ -2862,6 +2917,96 @@ console.log("{}");
       "block:remote-bash-other",
     ]);
     remoteRex.blocks = remoteRex.blocks.filter((b) => !bashCleanupIds.has(b.block_id));
+
+    // Case 6j-6 (Built-in adapter remote binary override, e.g. `REX_AGENTS_REMOTE_BIN_AIDER=/opt/bin/aider-stable`):
+    // Boot detection, discovery, and pre-send verification MUST recognize the overridden executable
+    // across its first ask while excluding a differently-pathed `/usr/bin/aider-stable` process!
+    const aiderOverrideEnv: NodeJS.ProcessEnv = {
+      ...env,
+      REX_AGENTS_REMOTE_BIN_AIDER: "/opt/bin/aider-stable",
+    };
+    let capturedAiderCmd: readonly string[] | undefined;
+    const prevRemoteOpenForAider = remoteRex.onOpenWindow;
+    remoteRex.onOpenWindow = (o) => {
+      capturedAiderCmd = o.command;
+      remoteRex.blocks.push({
+        block_id: "block:remote-aider-override",
+        window_id: "window:remote-aider-override",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-aider-override", {
+        foreground: {
+          pid: 66050,
+          name: "aider-stable",
+          path: "/opt/bin/aider-stable",
+          cwd: "/srv/aider-app",
+        },
+      });
+      remoteRex.statuses.set("block:remote-aider-override", []);
+      remoteRex.screens.set("block:remote-aider-override", "ask> ");
+      return { window_id: "window:remote-aider-override", block_ids: ["block:remote-aider-override"] };
+    };
+    await spawnPeerInRex(remoteRex, registry, {
+      harness: "aider",
+      cwd: "/srv/aider-app",
+      placement: { kind: "window", name: "aider-override" },
+      bootTimeoutMs: 4000,
+      env: aiderOverrideEnv,
+    });
+    remoteRex.onOpenWindow = prevRemoteOpenForAider;
+    assert.deepEqual(capturedAiderCmd, ["/opt/bin/aider-stable", "--no-auto-commits"]);
+    remoteRex.blocks.push({
+      block_id: "block:remote-aider-wrong-path",
+      window_id: "window:remote-aider-override",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-aider-wrong-path", {
+      foreground: {
+        pid: 66051,
+        name: "aider-stable",
+        path: "/usr/bin/aider-stable",
+        cwd: "/srv/aider-app",
+      },
+    });
+    remoteRex.statuses.set("block:remote-aider-wrong-path", []);
+    remoteRex.screens.set("block:remote-aider-wrong-path", "ask> ");
+    const aiderDisc = discoverAgents(remoteRex, registry, {
+      harnessFilter: "aider",
+      cwdFilter: "/srv/aider-app",
+      idleOnly: true,
+      env: aiderOverrideEnv,
+    });
+    assert.deepEqual(
+      aiderDisc.agents.map((a) => a.blockId),
+      ["block:remote-aider-override"],
+      "built-in adapter remote binary override must discover exact overridden path and exclude other paths",
+    );
+    const prevRemoteSubmitForAider = remoteRex.onSubmit;
+    remoteRex.onSubmit = (blockId, text) => {
+      if (blockId === "block:remote-aider-override") {
+        const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+        remoteRex.screens.set(
+          blockId,
+          `${text}\nRenamed remote aider reply.\n${buildReplySentinel(reqId)}\nask> `,
+        );
+      }
+    };
+    const aiderAsk = await askPeer(remoteRex, registry, {
+      target: "aider",
+      cwdFilter: "/srv/aider-app",
+      prompt: "Verify renamed remote aider ask",
+      waitReplyMs: 4000,
+      env: aiderOverrideEnv,
+    });
+    remoteRex.onSubmit = prevRemoteSubmitForAider;
+    assert.equal(aiderAsk.status, "completed");
+    assert.match(aiderAsk.replyMarkdown ?? "", /Renamed remote aider reply/);
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-aider-override"], env: aiderOverrideEnv });
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-aider-override" && b.block_id !== "block:remote-aider-wrong-path",
+    );
 
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
     // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the

@@ -5,6 +5,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   isSshForeground,
   listOpenFilesForProcessTree,
+  matchesActiveBinaryOverride,
   matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
@@ -160,8 +161,11 @@ export const codexAdapter: HarnessAdapter = {
       return null;
     }
 
-    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-      tokens.some((t) => t === "codex" || t.endsWith("/codex")),
+    const hit = matchProcessInHierarchy(
+      snapshot.process,
+      (tokens, entry) =>
+        tokens.some((t) => t === "codex" || t.endsWith("/codex")) ||
+        matchesActiveBinaryOverride(entry, snapshot, "codex", "CODEX_CLI_PATH"),
     );
     if (!hit) return null;
 

@@ -10,12 +10,102 @@ import {
   statSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, posix } from "node:path";
 import type { RexBlockProcess, RexProcessEntry } from "../rex/client.js";
-import type { ResolvedBinary } from "./types.js";
+import type { BlockInspectionSnapshot, ResolvedBinary } from "./types.js";
 
 const SHELL_NAMES = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "login", "-zsh", "-bash", "-fish"]);
 const MULTIPLEXER_NAMES = new Set(["tmux", "zellij", "screen"]);
+
+const GENERIC_INTERPRETER_NAMES = new Set([
+  "python",
+  "pythonw",
+  "pypy",
+  "node",
+  "nodejs",
+  "bun",
+  "deno",
+  "tsx",
+  "npx",
+  "uv",
+  "uvx",
+  "ruby",
+  "perl",
+  "php",
+  "java",
+  "dotnet",
+  "sh",
+  "bash",
+  "zsh",
+  "fish",
+  "dash",
+  "ash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "env",
+  "pwsh",
+  "powershell",
+  "lua",
+  "luajit",
+  "elixir",
+  "erl",
+  "rscript",
+  "julia",
+  "groovy",
+  "scala",
+  "swift",
+]);
+
+const VERSIONED_INTERPRETER_RE =
+  /^(?:pythonw?|pypy|node(?:js)?|ruby|perl|php|java|lua|luajit|bash|zsh|sh)\d+(?:\.\d+)*[a-z]?$/;
+
+export function isGenericInterpreterName(rawBase: string): boolean {
+  const lower = rawBase.toLowerCase().replace(/\.exe$/, "");
+  return GENERIC_INTERPRETER_NAMES.has(lower) || VERSIONED_INTERPRETER_RE.test(lower);
+}
+
+/**
+ * Match a Rex process entry against an explicitly configured remote or local binary override
+ * (e.g. `REX_AGENTS_REMOTE_BIN_AIDER=/opt/bin/aider-stable` or `AIDER_CLI_PATH`).
+ * Generic interpreter overrides (such as `python3.12`) are intentionally excluded here so
+ * they cannot bypass script identity checks.
+ */
+export function matchesActiveBinaryOverride(
+  entry: RexProcessEntry,
+  snapshot: Pick<BlockInspectionSnapshot, "env" | "isRemoteHost">,
+  adapterId: string,
+  localEnvOverrideVar?: string,
+): boolean {
+  const env = snapshot.env ?? process.env;
+  const rawOverride = snapshot.isRemoteHost
+    ? env[getRemoteBinaryEnvVar(adapterId)]?.trim()
+    : localEnvOverrideVar
+      ? env[localEnvOverrideVar]?.trim()
+      : undefined;
+  if (!rawOverride) return false;
+  const overrideBase = basename(rawOverride);
+  if (isGenericInterpreterName(overrideBase)) return false;
+
+  const isAbsOverride = rawOverride.startsWith("/");
+  const normalizedOverride = isAbsOverride ? posix.normalize(rawOverride) : rawOverride;
+  const entryPaths = [entry.script, entry.invoked_path, entry.path]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => {
+      const trimmed = v.trim();
+      return trimmed.startsWith("/") ? posix.normalize(trimmed) : trimmed;
+    });
+
+  if (isAbsOverride) {
+    if (entryPaths.length > 0) {
+      return entryPaths.some((p) => p === normalizedOverride);
+    }
+    const entryName = basename((entry.argv0 || entry.name || "").replace(/^-/, ""));
+    return entryName === overrideBase;
+  }
+  const entryName = basename((entry.invoked_path || entry.path || entry.argv0 || entry.name || "").replace(/^-/, ""));
+  return entryName === overrideBase;
+}
 
 export function isShellProcessName(name?: string | null): boolean {
   if (!name) return false;

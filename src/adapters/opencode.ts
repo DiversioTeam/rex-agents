@@ -1,6 +1,7 @@
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   isSshForeground,
+  matchesActiveBinaryOverride,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
@@ -70,8 +71,11 @@ export const opencodeAdapter: HarnessAdapter = {
       return null;
     }
 
-    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-      tokens.some((t) => t === "opencode" || t.endsWith("/opencode")),
+    const hit = matchProcessInHierarchy(
+      snapshot.process,
+      (tokens, entry) =>
+        tokens.some((t) => t === "opencode" || t.endsWith("/opencode")) ||
+        matchesActiveBinaryOverride(entry, snapshot, "opencode", "OPENCODE_CLI_PATH"),
     );
     if (!hit) return null;
 

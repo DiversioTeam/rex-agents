@@ -7,6 +7,7 @@ import {
   compareSemverDesc,
   isSshForeground,
   listOpenFilesForProcessTree,
+  matchesActiveBinaryOverride,
   matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
@@ -141,14 +142,16 @@ export const piAdapter: HarnessAdapter = {
       return null;
     }
 
-    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-      tokens.some(
-        (t) =>
-          t === "pi" ||
-          t.endsWith("/pi") ||
-          t.includes("pi-coding-agent") ||
-          /\/pi-\d+\.\d+\.\d+\//.test(t),
-      ),
+    const hit = matchProcessInHierarchy(
+      snapshot.process,
+      (tokens, entry) =>
+        tokens.some(
+          (t) =>
+            t === "pi" ||
+            t.endsWith("/pi") ||
+            t.includes("pi-coding-agent") ||
+            /\/pi-\d+\.\d+\.\d+\//.test(t),
+        ) || matchesActiveBinaryOverride(entry, snapshot, "pi", "PI_CLI_PATH"),
     );
     if (!hit) return null;
 

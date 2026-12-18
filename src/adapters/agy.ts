@@ -5,6 +5,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   isSshForeground,
   listOpenFilesForProcessTree,
+  matchesActiveBinaryOverride,
   matchesPeerRequestTurn,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
@@ -89,8 +90,11 @@ export const agyAdapter: HarnessAdapter = {
       return null;
     }
 
-    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-      tokens.some((t) => t === "agy" || t.endsWith("/agy")),
+    const hit = matchProcessInHierarchy(
+      snapshot.process,
+      (tokens, entry) =>
+        tokens.some((t) => t === "agy" || t.endsWith("/agy")) ||
+        matchesActiveBinaryOverride(entry, snapshot, "agy", "AGY_CLI_PATH"),
     );
     if (!hit) return null;
 

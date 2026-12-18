@@ -3,6 +3,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getDangerousArgsEnvVar,
   getRemoteBinaryEnvVar,
+  isGenericInterpreterName,
   isSshForeground,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
@@ -21,54 +22,6 @@ import type {
   TranscriptReadResult,
   TranscriptRef,
 } from "./types.js";
-
-const GENERIC_INTERPRETER_NAMES = new Set([
-  "python",
-  "pythonw",
-  "pypy",
-  "node",
-  "nodejs",
-  "bun",
-  "deno",
-  "tsx",
-  "npx",
-  "uv",
-  "uvx",
-  "ruby",
-  "perl",
-  "php",
-  "java",
-  "dotnet",
-  "sh",
-  "bash",
-  "zsh",
-  "fish",
-  "dash",
-  "ash",
-  "ksh",
-  "csh",
-  "tcsh",
-  "env",
-  "pwsh",
-  "powershell",
-  "lua",
-  "luajit",
-  "elixir",
-  "erl",
-  "rscript",
-  "julia",
-  "groovy",
-  "scala",
-  "swift",
-]);
-
-const VERSIONED_INTERPRETER_RE =
-  /^(?:pythonw?|pypy|node(?:js)?|ruby|perl|php|java|lua|luajit|bash|zsh|sh)\d+(?:\.\d+)*[a-z]?$/;
-
-function isGenericInterpreterName(rawBase: string): boolean {
-  const lower = rawBase.toLowerCase().replace(/\.exe$/, "");
-  return GENERIC_INTERPRETER_NAMES.has(lower) || VERSIONED_INTERPRETER_RE.test(lower);
-}
 
 const VALUE_TAKING_INTERPRETER_FLAGS = new Set([
   // Python

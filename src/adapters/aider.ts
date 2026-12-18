@@ -1,4 +1,9 @@
-import { matchProcessInHierarchy, resolveDangerousModeFlags, resolveHarnessBinary } from "./helpers.js";
+import {
+  matchesActiveBinaryOverride,
+  matchProcessInHierarchy,
+  resolveDangerousModeFlags,
+  resolveHarnessBinary,
+} from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
   DetectedHarness,
@@ -50,8 +55,11 @@ export const aiderAdapter: HarnessAdapter = {
   },
 
   detectProcess(snapshot: BlockInspectionSnapshot): DetectedHarness | null {
-    const hit = matchProcessInHierarchy(snapshot.process, (tokens) =>
-      tokens.some((t) => t === "aider" || t.endsWith("/aider")),
+    const hit = matchProcessInHierarchy(
+      snapshot.process,
+      (tokens, entry) =>
+        tokens.some((t) => t === "aider" || t.endsWith("/aider")) ||
+        matchesActiveBinaryOverride(entry, snapshot, "aider", "AIDER_CLI_PATH"),
     );
     if (!hit) return null;
     return {

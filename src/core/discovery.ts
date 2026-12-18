@@ -223,11 +223,13 @@ export function discoverAgents(
 
       const registration = isForeignHost ? null : readPaneRegistration(blk.block_id, undefined, env);
 
-      // Skip plain idle login shells. Shells executing a script, reporting OSC 7501 app
-      // status, or matching a live local pane registration must still reach adapter detection.
-      const hasShellScript = Boolean(proc.foreground?.script?.trim());
+      // Skip plain idle login shells. Shells executing a script (foreground or ancestor),
+      // reporting OSC 7501 app status, or matching a live local pane registration must still
+      // reach adapter detection.
+      const allProcessEntries = [proc.foreground, ...(proc.ancestors ?? [])].filter(Boolean);
+      const hasShellScript = allProcessEntries.some((entry) => Boolean(entry?.script?.trim()));
       const hasMatchingRegistration = Boolean(
-        registration && proc.foreground && registration.pid === proc.foreground.pid,
+        registration && allProcessEntries.some((entry) => entry?.pid === registration.pid),
       );
       if (
         proc.foreground &&
