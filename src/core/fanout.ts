@@ -175,6 +175,7 @@ export async function fanoutPeers(
     harness: string;
     blockId?: string;
     windowId?: string;
+    cwd?: string;
     readOnlyEnforced: boolean;
     dangerousModeApplied: boolean;
     dangerousFlagsUsed: readonly string[];
@@ -245,6 +246,7 @@ export async function fanoutPeers(
         harness: sp.harness,
         blockId: sp.blockId,
         windowId: sp.windowId ?? sharedWindowId,
+        cwd: sp.cwd,
         readOnlyEnforced: sp.readOnlyEnforced,
         dangerousModeApplied: sp.dangerousModeApplied,
         dangerousFlagsUsed: sp.dangerousFlagsUsed,
@@ -285,7 +287,7 @@ export async function fanoutPeers(
         const askRes = await askPeer(rex, registry, {
           target: entry.blockId,
           prompt: opts.prompt,
-          cwdFilter: isRemoteServer ? targetCwd : undefined,
+          cwdFilter: isRemoteServer ? entry.cwd || targetCwd : undefined,
           readOnly: permissionProfile === "read-only",
           subagents,
           allowCrossRepo: opts.allowCrossRepo,

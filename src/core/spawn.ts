@@ -119,26 +119,40 @@ export function assertWithinLaunchScope(
   }
 }
 
-function getRemotePortableBinaryName(adapter: HarnessAdapter, env: NodeJS.ProcessEnv): string {
+function getRemoteAbsoluteBinaryPath(
+  adapter: HarnessAdapter,
+  server: string,
+  env: NodeJS.ProcessEnv,
+): string {
   const envKey = `REX_AGENTS_REMOTE_BIN_${adapter.id.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
   const override = env[envKey]?.trim();
-  if (override) return override;
-  return adapter.primaryBinaryName?.trim() || adapter.id;
+  const preferredName = adapter.primaryBinaryName?.trim() || adapter.id;
+  if (override) {
+    if (!override.startsWith("/") || /\s/.test(override)) {
+      throw new Error(
+        `Invalid ${envKey}="${override}": remote launches require an absolute POSIX executable path with no spaces (for example /usr/local/bin/${basename(preferredName)}).`,
+      );
+    }
+    return override;
+  }
+  if (preferredName.startsWith("/") && !/\s/.test(preferredName)) {
+    return preferredName;
+  }
+  throw new Error(
+    `Remote spawn on "${server}" requires an absolute executable path so --shell=none never relies on remote PATH or shell aliases. ` +
+      `Set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
+  );
 }
 
-function buildRemotePortableCommand(
-  adapter: HarnessAdapter,
+function buildRemoteDirectCommand(
+  remoteAbsBin: string,
   plan: InteractiveLaunchPlan,
-  env: NodeJS.ProcessEnv,
 ): string[] {
-  const portableBin = getRemotePortableBinaryName(adapter, env);
-  const envKey = `REX_AGENTS_REMOTE_BIN_${adapter.id.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
-  const hasExplicitRemoteBin = Boolean(env[envKey]?.trim());
   const [execPath, ...rest] = plan.command;
-  if (!execPath) return [portableBin];
+  if (!execPath) return [remoteAbsBin];
   const execBase = basename(execPath).toLowerCase();
   // If local resolution wrapped a JS/Python entrypoint via `node /abs/local/path/cli.js ...`,
-  // invoke the portable executable name on the remote host directly (`--shell=none`).
+  // replace both the local interpreter and local script path with the remote absolute executable.
   if (
     (execBase === "node" || execBase === "bun" || execBase === "python" || execBase === "python3") &&
     rest.length > 0
@@ -150,18 +164,20 @@ function buildRemotePortableCommand(
       firstArg.endsWith(".mjs") ||
       firstArg.endsWith(".py")
     ) {
-      return [portableBin, ...rest.slice(1)];
+      return [remoteAbsBin, ...rest.slice(1)];
     }
   }
-  if (hasExplicitRemoteBin) {
-    return [portableBin, ...rest];
-  }
-  return [basename(execPath), ...rest];
+  return [remoteAbsBin, ...rest];
 }
 
 function isConfirmedBlockMissingError(err: unknown): boolean {
   const raw = safeErrorMessage(err);
-  return /\b(not found|no such block|unknown block|already closed|does not exist)\b/i.test(raw);
+  if (/\b(host|server|socket|connection|network|dns|timeout|timed out)\b/i.test(raw)) {
+    return false;
+  }
+  return /\b(block\b[^\n]*\b(not found|does not exist|already closed)|no such block|unknown block)\b/i.test(
+    raw,
+  );
 }
 
 export async function spawnPeerInRex(
@@ -213,14 +229,16 @@ export async function spawnPeerInRex(
   }
 
   const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
-  const remotePortableBin = getRemotePortableBinaryName(adapter, env);
+  const remoteAbsBin = isRemoteServer
+    ? getRemoteAbsoluteBinaryPath(adapter, rex.server!, env)
+    : undefined;
   const launchAdapter: HarnessAdapter =
     isRemoteServer && !adapter.resolveBinary(env)
       ? Object.assign(Object.create(adapter) as HarnessAdapter, {
           resolveBinary: () => ({
-            executable: remotePortableBin,
+            executable: remoteAbsBin!,
             prefixArgs: [] as string[],
-            source: "path" as const,
+            source: "env_override" as const,
           }),
         })
       : adapter;
@@ -231,7 +249,9 @@ export async function spawnPeerInRex(
     subagentPolicy,
     env,
   });
-  const launchCommand = isRemoteServer ? buildRemotePortableCommand(adapter, plan, env) : plan.command;
+  const launchCommand = isRemoteServer
+    ? buildRemoteDirectCommand(remoteAbsBin!, plan)
+    : plan.command;
 
   const placement = opts.placement ?? {
     kind: "window",
@@ -301,6 +321,7 @@ export async function spawnPeerInRex(
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
   const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
   let spawnedPid: number | undefined;
+  let observedCwd = targetCwd;
 
   while (Date.now() < bootDeadline) {
     await new Promise((r) => setTimeout(r, 450));
@@ -362,6 +383,13 @@ export async function spawnPeerInRex(
       const readyByScreen =
         adapter.capabilities.osc7501Support === "none" && classified.state === "ready";
       if (readyByOsc || readyByScreen) {
+        const procCwd =
+          proc.foreground?.cwd ||
+          proc.ancestors?.find((a) => a.pid === detected.harnessPid)?.cwd ||
+          resumeRecords.find((r) => r.cwd)?.cwd;
+        if (procCwd?.trim()) {
+          observedCwd = procCwd.trim();
+        }
         break;
       }
     } else if (proc.foreground && isShellProcessName(proc.foreground.name)) {
@@ -385,6 +413,7 @@ export async function spawnPeerInRex(
       lease.leaseId,
       {
         status: "active",
+        cwd: observedCwd,
         spawnedPid,
         spawnedStartSig: isRemoteServer ? null : getProcessStartSignature(spawnedPid),
       },
@@ -424,7 +453,7 @@ export async function spawnPeerInRex(
     initialAskOutcome = await askPeer(rex, registry, {
       target: blockId,
       prompt: opts.initialPrompt,
-      cwdFilter: isRemoteServer ? targetCwd : undefined,
+      cwdFilter: isRemoteServer ? observedCwd : undefined,
       readOnly: permissionProfile === "read-only",
       subagents: subagentPolicy,
       allowCrossRepo: opts.allowCrossRepo,
@@ -442,7 +471,7 @@ export async function spawnPeerInRex(
     server: rex.server,
     alias: normalizedAlias,
     harness: adapter.id,
-    cwd: targetCwd,
+    cwd: observedCwd,
     permissionProfile,
     readOnlyEnforced: plan.readOnlyEnforced,
     subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -788,17 +817,24 @@ export async function closeLeasedPanes(
 
     try {
       const proc = rex.getBlockProcess(blockId);
+      const cleanlyExitedWithNoReplacement =
+        proc.last_exit !== null &&
+        proc.last_exit !== undefined &&
+        !proc.foreground &&
+        !proc.child;
+      if (!lease.spawnedPid && !cleanlyExitedWithNoReplacement) {
+        skipped.push({
+          blockId,
+          reason: `Lease ${lease.leaseId} has no recorded spawnedPid to verify the running process; preserving pane`,
+        });
+        continue;
+      }
       if (isRemoteServer) {
         if (lease.spawnedPid) {
           const pidStillPresent =
             proc.foreground?.pid === lease.spawnedPid ||
             proc.child?.pid === lease.spawnedPid ||
             (proc.ancestors ?? []).some((a) => a.pid === lease.spawnedPid);
-          const cleanlyExitedWithNoReplacement =
-            proc.last_exit !== null &&
-            proc.last_exit !== undefined &&
-            !proc.foreground &&
-            !proc.child;
           if (!pidStillPresent && !cleanlyExitedWithNoReplacement) {
             skipped.push({
               blockId,

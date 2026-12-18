@@ -73,10 +73,19 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
     }
     const eqIdx = arg.indexOf("=");
     if (eqIdx !== -1) {
-      values.set(arg.slice(0, eqIdx), arg.slice(eqIdx + 1));
+      const flagName = arg.slice(0, eqIdx);
+      const flagVal = arg.slice(eqIdx + 1);
+      if (VALUE_FLAGS.has(flagName) && !flagVal.trim()) {
+        throw new Error(`Flag ${flagName} requires a non-empty value.`);
+      }
+      values.set(flagName, flagVal);
       continue;
     }
-    if (VALUE_FLAGS.has(arg) && i + 1 < argv.length) {
+    if (VALUE_FLAGS.has(arg)) {
+      const next = argv[i + 1];
+      if (next === undefined || (next.startsWith("-") && next !== "-")) {
+        throw new Error(`Flag ${arg} requires a value.`);
+      }
       values.set(arg, argv[++i]!);
       continue;
     }
@@ -345,7 +354,14 @@ async function main(): Promise<void> {
       throw new Error("Cannot combine --dangerous with --read-only.");
     }
 
-    const hostOpt = flags.values.get("--host") ?? flags.values.get("--server") ?? flags.values.get("-H");
+    if (flags.booleans.has("--host") || flags.booleans.has("--server") || flags.booleans.has("-H")) {
+      throw new Error("Flag --host / --server / -H requires a Rex host label or address.");
+    }
+    const rawHostOpt = flags.values.get("--host") ?? flags.values.get("--server") ?? flags.values.get("-H");
+    if (rawHostOpt !== undefined && !rawHostOpt.trim()) {
+      throw new Error("Flag --host / --server / -H requires a non-empty Rex host label or address.");
+    }
+    const hostOpt = rawHostOpt?.trim();
     if (hostOpt?.toLowerCase() === "all" && cmd !== "list") {
       throw new Error(
         `\`${cmd}\` targets one Rex server at a time; pass a specific --host <label> or omit --host.`,

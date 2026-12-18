@@ -707,18 +707,26 @@ async function pollRequestUntilSettled(
           rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 16_000 }),
         );
         const sentinel = buildReplySentinel(record.requestId);
+        const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
         const endMarker = "--- END PEER QUESTION ---";
-        const afterPromptIdx = rawScreen.lastIndexOf(endMarker);
+        const headerIdx = rawScreen.lastIndexOf(requestHeader);
+        const afterPromptIdx =
+          headerIdx !== -1
+            ? rawScreen.indexOf(endMarker, headerIdx)
+            : rawScreen.lastIndexOf(endMarker);
         const replyRegion =
           afterPromptIdx !== -1 ? rawScreen.slice(afterPromptIdx + endMarker.length) : rawScreen;
         const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
         const hasStandaloneSentinel = sentinelIdx !== -1;
 
+        const screenChanged =
+          opts.preSendScreen !== undefined ? rawScreen !== opts.preSendScreen : headerIdx !== -1;
         const hasVerifiedOscReply =
           !isNonOsc &&
           isQuiescent &&
           sawWorkingTransition &&
-          (afterPromptIdx !== -1 || (opts.preSendScreen !== undefined && rawScreen !== opts.preSendScreen));
+          screenChanged &&
+          (headerIdx !== -1 || opts.preSendScreen !== undefined);
 
         if (hasStandaloneSentinel || hasVerifiedOscReply) {
           const extracted = hasStandaloneSentinel ? replyRegion.slice(0, sentinelIdx) : replyRegion;

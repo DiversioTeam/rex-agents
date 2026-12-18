@@ -134,9 +134,24 @@ export function discoverAgents(
   const env = opts.env ?? process.env;
   const isRemoteServer = Boolean(rex.server);
   const who = rex.whoami();
-  const callerBlockId = isRemoteServer ? null : env.REX_BLOCK?.trim() || who.block_id || null;
-  const callerSessionId = isRemoteServer ? null : who.session_id || null;
-  const callerWindowId = isRemoteServer ? null : who.window_id || null;
+  // Even when addressed via a host label/address, if the server reports this caller's block
+  // or shares the local Rex server's instance_id, preserve caller identity so self-targeting
+  // remains impossible through alternate addresses.
+  let isSameLocalInstance = !isRemoteServer;
+  if (isRemoteServer) {
+    if (who.block_id) {
+      isSameLocalInstance = true;
+    } else if (rex.forServer) {
+      try {
+        isSameLocalInstance = rex.forServer(undefined).whoami().instance_id === who.instance_id;
+      } catch {
+        isSameLocalInstance = false;
+      }
+    }
+  }
+  const callerBlockId = isSameLocalInstance ? env.REX_BLOCK?.trim() || who.block_id || null : null;
+  const callerSessionId = isSameLocalInstance ? who.session_id || null : null;
+  const callerWindowId = isSameLocalInstance ? who.window_id || null : null;
   const callerRepo = resolveRepoScope(opts.cwdFilter || process.cwd());
 
   const allSessions = rex.listSessions();

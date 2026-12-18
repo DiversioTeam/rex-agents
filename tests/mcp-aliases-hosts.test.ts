@@ -406,13 +406,22 @@ test("Pane aliases: validation, private storage, stale-alias safety, self refusa
     assert.equal(rex.openedWindows[0]?.name, "@worker");
     assert.ok(listPaneAliases({ blockId: "block:spawned-worker" }, env).some((a) => a.alias === "worker"));
 
-    // Transient connection error retains lease AND alias so retry succeeds!
+    // Transient connection error AND host lookup failure ("remote host not found") retain lease AND alias!
     rex.onCloseBlock = () => {
       throw new Error("ECONNREFUSED dial unix /tmp/rex.sock");
     };
     const transientRes = await closeLeasedPanes(rex, { blockIds: ["@worker"], env });
     assert.equal(transientRes.closedBlocks.length, 0);
     assert.match(transientRes.skipped[0]?.reason ?? "", /retained/);
+    assert.equal(listActiveLeases({ blockId: "block:spawned-worker" }, env).length, 1);
+    assert.equal(listPaneAliases({ blockId: "block:spawned-worker" }, env).length, 1);
+
+    rex.onCloseBlock = () => {
+      throw new Error("remote host not found");
+    };
+    const hostLookupRes = await closeLeasedPanes(rex, { blockIds: ["@worker"], env });
+    assert.equal(hostLookupRes.closedBlocks.length, 0);
+    assert.match(hostLookupRes.skipped[0]?.reason ?? "", /retained/);
     assert.equal(listActiveLeases({ blockId: "block:spawned-worker" }, env).length, 1);
     assert.equal(listPaneAliases({ blockId: "block:spawned-worker" }, env).length, 1);
 
@@ -490,13 +499,13 @@ if (args.includes("hosts")) {
       sessionId: "session:r1",
       name: "@remote",
       cwd: "/srv/app",
-      command: ["claude", "--permission-mode", "plan"],
+      command: ["/usr/local/bin/claude", "--permission-mode", "plan"],
     });
     cliRemote.openSplit({
       anchorBlockId: "block:r-cli",
       direction: "right",
       cwd: "/srv/app",
-      command: ["claude", "--permission-mode", "plan"],
+      command: ["/usr/local/bin/claude", "--permission-mode", "plan"],
     });
     const loggedCalls = readFileSync(argLog, "utf8")
       .trim()
@@ -505,7 +514,31 @@ if (args.includes("hosts")) {
     const winCall = loggedCalls.find((a) => a.includes("window") && a.includes("new"));
     const splitCall = loggedCalls.find((a) => a.includes("split"));
     assert.ok(winCall?.includes("--shell=none"), "remote openWindow must enforce --shell=none");
+    assert.ok(winCall?.includes("/usr/local/bin/claude"), "remote openWindow must pass absolute binary");
     assert.ok(splitCall?.includes("--shell=none"), "remote openSplit must enforce --shell=none");
+    assert.ok(splitCall?.includes("/usr/local/bin/claude"), "remote openSplit must pass absolute binary");
+
+    // Verify missing --host / --server / -H values fail with a usage error and ZERO Rex calls!
+    const cliEntry = join(process.cwd(), "dist", "src", "cli.js");
+    const callsBeforeBadHost = readFileSync(argLog, "utf8").trim().split("\n").length;
+    for (const badArgs of [
+      ["close", "--host"],
+      ["close", "--server"],
+      ["close", "-H"],
+      ["close", "--host="],
+      ["close", "--host", "--mine"],
+    ]) {
+      assert.throws(
+        () =>
+          execFileSync(process.execPath, [cliEntry, ...badArgs], {
+            env: { ...env, REX_CLI_PATH: fakeRexBin },
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        /requires a/,
+      );
+    }
+    const callsAfterBadHost = readFileSync(argLog, "utf8").trim().split("\n").length;
+    assert.equal(callsAfterBadHost, callsBeforeBadHost, "missing host flag must make zero Rex calls");
 
     // Verify compiled CLI `rex-agents peek @peer --host mac-mini --allow-cross-repo` works WITHOUT `--allow-screen`!
     await setPaneAlias(
@@ -519,7 +552,6 @@ if (args.includes("hosts")) {
       },
       env,
     );
-    const cliEntry = join(process.cwd(), "dist", "src", "cli.js");
     const cliPeekOut = execFileSync(
       process.execPath,
       [cliEntry, "peek", "@peer", "--host", "mac-mini", "--allow-cross-repo", "--json"],
@@ -529,17 +561,34 @@ if (args.includes("hosts")) {
     assert.equal(cliPeekJson.fidelity, "screen_advisory");
     assert.match(cliPeekJson.framedOutput, /CLI remote screen fallback content/);
 
-    // 2. Remote discovery enforces explicit scope (`--allow-cross-repo` or `--cwd <remote-dir>`)!
+    // 2. Remote discovery enforces explicit scope (`--allow-cross-repo` or `--cwd <remote-dir>`)
+    //    AND preserves caller identity when a host label reaches the local Rex instance!
     const localRex = new MockRexServer({ callerBlockId: "block:caller-A" });
     const remoteRex = new MockRexServer({ server: "mac-mini" });
     const cwd = process.cwd();
     attachClaudePane(localRex, { blockId: "block:caller-A", windowId: "window:caller", pid: 1001, cwd });
+
+    const localAliasRex = new MockRexServer({
+      server: "local-alias",
+      instanceId: localRex.who.instance_id,
+      hostId: localRex.who.host_id,
+    });
+    localAliasRex.who.block_id = "block:caller-A";
+    attachClaudePane(localAliasRex, { blockId: "block:caller-A", windowId: "window:remote-1", pid: 1001, cwd });
+    const registry = new AdapterRegistry();
+    const aliasSelfDisc = discoverAgents(localAliasRex, registry, { allowCrossRepo: true, includeSelf: true, env });
+    assert.equal(aliasSelfDisc.callerBlockId, "block:caller-A");
+    assert.throws(
+      () => resolveTargetPeer(aliasSelfDisc, registry, "block:caller-A"),
+      /caller's own pane/,
+    );
+
     attachClaudePane(remoteRex, {
       blockId: "block:remote-claude",
       windowId: "window:remote-1",
       pid: 9001,
       cwd: "/srv/remote/project",
-      screen: "Previous turn only\n❯ ",
+      screen: "--- END PEER QUESTION ---\nPrevious turn only\n❯ ",
     });
     attachClaudePane(remoteRex, {
       blockId: "block:remote-other",
@@ -549,7 +598,6 @@ if (args.includes("hosts")) {
       screen: "Other project output\n❯ ",
     });
 
-    const registry = new AdapterRegistry();
     // Without allowCrossRepo or cwdFilter, remote panes are excluded (no silent cross-repo escalation).
     assert.equal(discoverAgents(remoteRex, registry, { env }).agents.length, 0);
     // With explicit remote cwdFilter, only panes inside that directory are returned.
@@ -580,15 +628,23 @@ if (args.includes("hosts")) {
     assert.equal(multi.hostErrors[0]?.host, "offline-box");
     assert.ok(!multi.hostErrors[0]?.error.includes("sk-ant-api03"));
 
-    // 3. Unchanged remote screen MUST NOT complete after 2.5s — stays "running" instead of returning stale turn!
-    remoteRex.onSubmit = () => {
-      // Peer ignores prompt; screen remains "Previous turn only" and OSC stays "idle".
+    // 3. Unchanged remote screen with an OLD `--- END PEER QUESTION ---` marker MUST NOT complete
+    //    even if OSC transitions working -> done!
+    remoteRex.onSubmit = (blockId) => {
+      remoteRex.statuses.set(blockId, [
+        { owner: { pid: 9001, name: "claude" }, id: "root", state: "working", msg: "thinking" },
+      ]);
+      setTimeout(() => {
+        remoteRex.statuses.set(blockId, [
+          { owner: { pid: 9001, name: "claude" }, id: "root", state: "done", msg: "done" },
+        ]);
+      }, 450);
     };
     const unchangedOutcome = await askPeer(remoteRex, registry, {
       target: "block:remote-claude",
       prompt: "New question",
       cwdFilter: "/srv/remote/project",
-      waitReplyMs: 3200,
+      waitReplyMs: 2200,
       env,
     });
     assert.equal(unchangedOutcome.status, "running");
@@ -671,7 +727,8 @@ if (args.includes("hosts")) {
     assert.equal(aiderRes.fidelity, "screen_advisory");
     assert.match(aiderRes.replyMarkdown ?? "", /Aider remote answer/);
 
-    // 6. Remote-only declarative adapter whose `id` differs from `binaryNames[0]` launches `binaryNames[0]`!
+    // 6. Remote spawn requires an absolute remote executable path (via REX_AGENTS_REMOTE_BIN_<ID>
+    //    or absolute binaryNames[0]) and uses the observed absolute remote cwd when `--cwd` is omitted!
     const declAdapter = createDeclarativeAdapter({
       schemaVersion: 1,
       id: "custom-coder",
@@ -681,6 +738,23 @@ if (args.includes("hosts")) {
       readyPromptRegex: "ready>",
     });
     const declReg = new AdapterRegistry([declAdapter], { loadUserDeclarative: false });
+
+    // Without REX_AGENTS_REMOTE_BIN_CUSTOM_CODER (and with non-absolute binaryNames[0]), remote spawn refuses cleanly!
+    await assert.rejects(
+      () =>
+        spawnPeerInRex(remoteRex, declReg, {
+          harness: "custom-coder",
+          permissionProfile: "read-only",
+          env,
+        }),
+      /REX_AGENTS_REMOTE_BIN_CUSTOM_CODER=\/abs\/path\/to\/custom-coder-cli/,
+    );
+
+    const remoteBinEnv: NodeJS.ProcessEnv = {
+      ...env,
+      REX_AGENTS_REMOTE_BIN_CUSTOM_CODER: "/opt/bin/custom-coder-cli",
+    };
+
     remoteRex.onOpenWindow = () => {
       remoteRex.blocks.push({
         block_id: "block:remote-decl",
@@ -695,17 +769,52 @@ if (args.includes("hosts")) {
       remoteRex.screens.set("block:remote-decl", "ready>");
       return { window_id: "window:rdecl", block_ids: ["block:remote-decl"] };
     };
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\n\nInitial remote prompt answered.\n${buildReplySentinel(reqId)}\nready>`,
+      );
+    };
+    // Deliberately omit `cwd` (defaults to ".") while remote process reports "/srv/decl-repo"!
     const declSpawned = await spawnPeerInRex(remoteRex, declReg, {
       harness: "custom-coder",
       alias: "@custom-peer",
-      cwd: "/srv/decl-repo",
       permissionProfile: "read-only",
-      env,
+      initialPrompt: "Verify observed remote cwd delivery",
+      waitReplyMs: 5000,
+      env: remoteBinEnv,
     });
     assert.equal(declSpawned.server, "mac-mini");
-    assert.deepEqual(remoteRex.openedWindows[0]?.command, ["custom-coder-cli", "--readonly"]);
+    assert.equal(declSpawned.cwd, "/srv/decl-repo");
+    assert.deepEqual(remoteRex.openedWindows[0]?.command, ["/opt/bin/custom-coder-cli", "--readonly"]);
+    assert.equal(declSpawned.initialAskOutcome?.status, "completed");
+    assert.match(declSpawned.initialAskOutcome?.replyMarkdown ?? "", /Initial remote prompt answered/);
 
-    // 7. Remote replacement-process protection: if remote PID 44444 is replaced by PID 99999, preserve the pane!
+    // 7. Remote replacement-process protection AND missing-PID startup lease protection!
+    const startupLease = await createPreSpawnLease(
+      {
+        hostId: remoteRex.who.host_id,
+        serverInstanceId: remoteRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "claude",
+        cwd: "/srv/decl-repo",
+        ownerBlockId: "block:caller-A",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(startupLease.leaseId, { blockId: "block:startup-no-pid" }, env);
+    remoteRex.processes.set("block:startup-no-pid", {
+      foreground: { pid: 77777, name: "vim", cwd: "/srv/decl-repo" },
+    });
+    const noPidClose = await closeLeasedPanes(remoteRex, {
+      blockIds: ["block:startup-no-pid"],
+      env,
+    });
+    assert.equal(noPidClose.closedBlocks.length, 0);
+    assert.match(noPidClose.skipped[0]?.reason ?? "", /no recorded spawnedPid/);
+
     remoteRex.processes.set("block:remote-decl", {
       foreground: { pid: 99999, name: "zsh", cwd: "/srv/decl-repo" },
     });
@@ -749,12 +858,12 @@ if (args.includes("hosts")) {
     );
     assert.equal(remoteRex.closedBlocks.length, 0);
 
-    // Caller A running `onlyMine: true` closes ONLY Caller A's remote lease, leaving Caller B's untouched!
+    // Caller A running `onlyMine: true` closes ONLY Caller A's verifiable remote lease, leaving Caller B's untouched!
     const closeMineA = await closeLeasedPanes(remoteRex, { onlyMine: true, env });
     assert.deepEqual(closeMineA.closedBlocks, ["block:remote-decl"]);
     assert.equal(listActiveLeases({ blockId: "block:remote-owner-B" }, env).length, 1);
 
-    // 9. Remote fanout uses explicit remote targetCwd scope and portable binary.
+    // 9. Remote fanout works with omitted `cwd` (uses observed remote cwd) and absolute remote binary!
     remoteRex.onOpenWindow = () => {
       remoteRex.blocks.push({
         block_id: "block:rf-1",
@@ -776,9 +885,8 @@ if (args.includes("hosts")) {
     const rf = await fanoutPeers(remoteRex, declReg, {
       harnesses: ["custom-coder"],
       prompt: "Remote fanout check",
-      cwd: "/srv/rf-repo",
       timeoutMs: 5000,
-      env,
+      env: remoteBinEnv,
     });
     assert.equal(rf.results[0]?.ok, true);
     assert.match(rf.results[0]?.replyMarkdown ?? "", /Remote fanout reply/);
