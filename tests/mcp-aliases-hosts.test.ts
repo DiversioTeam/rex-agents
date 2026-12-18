@@ -2856,6 +2856,47 @@ console.log("{}");
       [{ blockId: "block:remote-bash-worker", pid: 66040 }],
       "bash -e /opt/peer/agent.sh must infer script path and discover the worker PID",
     );
+    // Bash `-O extglob` and `+O extglob` consume the shopt name as option value; a decoy pane running
+    // `/srv/bash-app/extglob` MUST be excluded while `/opt/peer/agent.sh` (PID 66040) is discovered!
+    remoteRex.blocks.push({
+      block_id: "block:remote-bash-extglob-decoy",
+      window_id: "window:remote-bash-worker",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-bash-extglob-decoy", {
+      foreground: {
+        pid: 66043,
+        name: "bash",
+        path: "/bin/bash",
+        script: "/srv/bash-app/extglob",
+        cwd: "/srv/bash-app",
+      },
+    });
+    remoteRex.statuses.set("block:remote-bash-extglob-decoy", []);
+    remoteRex.screens.set("block:remote-bash-extglob-decoy", "ready>");
+    for (const shoptFlag of ["-O", "+O"] as const) {
+      const bashShoptAdapter = createDeclarativeAdapter({
+        schemaVersion: 1,
+        id: shoptFlag === "-O" ? "bash-minus-o" : "bash-plus-o",
+        displayName: `Bash ${shoptFlag} Agent`,
+        binaryNames: ["/bin/bash"],
+        interactiveArgs: [shoptFlag, "extglob", "/opt/peer/agent.sh"],
+        readyPromptRegex: "ready>",
+      });
+      const bashShoptReg = new AdapterRegistry([bashShoptAdapter], { loadUserDeclarative: false });
+      const shoptDisc = discoverAgents(remoteRex, bashShoptReg, {
+        cwdFilter: "/srv/bash-app",
+        idleOnly: true,
+        env,
+      });
+      assert.deepEqual(
+        shoptDisc.agents.map((a) => ({ blockId: a.blockId, pid: a.harnessPid })),
+        [{ blockId: "block:remote-bash-worker", pid: 66040 }],
+        `bash ${shoptFlag} extglob /opt/peer/agent.sh must discover worker PID 66040 and exclude extglob decoy`,
+      );
+    }
+    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-bash-extglob-decoy");
     // While the shell-backed worker (in `/srv/bash-app`) runs a foreground `sh` child in a DIFFERENT
     // directory (`/srv/other-project`), ordinary discovery MUST still list it with the parent harness's
     // cwd (`/srv/bash-app`), `idleOnly` MUST exclude it until the child exits, AND an ask scoped to
@@ -5249,6 +5290,13 @@ if (args.includes("whoami")) {
           JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
           JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
           JSON.stringify({ jsonrpc: "2.0", id: 2, method: "notifications/example" }),
+          JSON.stringify({ jsonrpc: "2.0", id: {}, method: "ping" }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: false,
+            method: "tools/call",
+            params: { name: "list_adapters", arguments: {} },
+          }),
           "null",
           "[]",
           "{not-valid-json",
@@ -5264,15 +5312,16 @@ if (args.includes("whoami")) {
       child.stdin.end();
     });
 
-    // 7 responses: initialize (id 1), notifications/example with id 2 (-32601), null (-32600), [] (-32600),
-    // bad json (-32700), batch [101, -32600, 102], ping (id 99); id-less notification produces no response!
-    assert.equal(lines.length, 7);
+    // 9 responses: initialize (id 1), notifications/example with id 2 (-32601), id:{} (-32600),
+    // id:false (-32600), null (-32600), [] (-32600), bad json (-32700), batch [101, -32600, 102],
+    // ping (id 99); id-less notification produces no response!
+    assert.equal(lines.length, 9);
     const parsedFrames = lines.map((l) => JSON.parse(l) as unknown);
     const single = parsedFrames.filter((f): f is { id: number | null; result?: unknown; error?: { code: number } } => !Array.isArray(f));
     const batch = parsedFrames.find((f): f is Array<{ id: number | null; result?: unknown; error?: { code: number } }> => Array.isArray(f));
     assert.equal(single.find((r) => r.id === 1)?.id, 1);
     assert.equal(single.find((r) => r.id === 2)?.error?.code, -32601);
-    assert.equal(single.filter((r) => r.error?.code === -32600).length, 2);
+    assert.equal(single.filter((r) => r.id === null && r.error?.code === -32600).length, 4);
     assert.equal(single.filter((r) => r.error?.code === -32700).length, 1);
     assert.equal(batch?.length, 3);
     assert.deepEqual(batch?.[0], { jsonrpc: "2.0", id: 101, result: {} });
@@ -5280,6 +5329,33 @@ if (args.includes("whoami")) {
     assert.equal(batch?.[1]?.error?.code, -32600);
     assert.deepEqual(batch?.[2], { jsonrpc: "2.0", id: 102, result: {} });
     assert.deepEqual(single.find((r) => r.id === 99)?.result, {});
+
+    // Verify directly that invalid `id` types (`false`, `{}`) reject with -32600 (id: null) BEFORE
+    // dispatching any tool handler (zero tool invocations)!
+    let invalidIdGetRexCalls = 0;
+    const guardDispatch = createMcpDispatcher({
+      version: "0.3.0-test",
+      registry,
+      env,
+      getRex: () => {
+        invalidIdGetRexCalls++;
+        return localRex;
+      },
+    });
+    const badIdObjRes = await guardDispatch({ jsonrpc: "2.0", id: {}, method: "ping" });
+    assert.equal(badIdObjRes?.id, null);
+    assert.equal(badIdObjRes?.error?.code, -32600);
+    const badIdBoolRes = await guardDispatch({
+      jsonrpc: "2.0",
+      id: false,
+      method: "tools/call",
+      params: { name: "list_agents", arguments: {} },
+    });
+    assert.equal(badIdBoolRes?.id, null);
+    assert.equal(badIdBoolRes?.error?.code, -32600);
+    assert.equal(invalidIdGetRexCalls, 0, "invalid JSON-RPC id must reject before invoking any tool");
+    const afterBadIdPing = await guardDispatch({ jsonrpc: "2.0", id: 100, method: "ping" });
+    assert.deepEqual(afterBadIdPing, { jsonrpc: "2.0", id: 100, result: {} });
 
     // 8. Real spawned `rex-agents mcp --host mac-mini`: `list_agents(host="all")` and `list_hosts`
     // MUST use the local Rex client (reporting local and mac-mini once each under their real IDs),

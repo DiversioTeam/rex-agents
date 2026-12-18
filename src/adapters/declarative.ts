@@ -43,7 +43,7 @@ const INTERPRETER_GRAMMARS: Record<InterpreterFamily, InterpreterArgGrammar> = {
   },
   shell: {
     stopShort: "cs",
-    valueShort: "o",
+    valueShort: "oO",
     stopLong: new Set(),
     valueLong: new Set(["--rcfile", "--init-file"]),
   },
@@ -145,7 +145,14 @@ function extractConfiguredScript(
         continue;
       }
       if (interpreterFamily === "shell" && trimmed.startsWith("+") && trimmed.length > 1) {
-        if (trimmed === "+o") skipNext = true;
+        const cluster = trimmed.slice(1);
+        for (let i = 0; i < cluster.length; i++) {
+          const ch = cluster[i]!;
+          if (grammar.valueShort.includes(ch)) {
+            if (i === cluster.length - 1) skipNext = true;
+            break;
+          }
+        }
         continue;
       }
       if (trimmed.startsWith("-") && trimmed.length > 1) {

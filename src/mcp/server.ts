@@ -811,8 +811,21 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       };
     }
     const req = rawReq as JsonRpcRequest;
-    const hasId = req.id !== undefined;
-    const id = req.id ?? null;
+    const hasId = Object.prototype.hasOwnProperty.call(req, "id") && req.id !== undefined;
+    const rawId = (req as { id?: unknown }).id;
+    const isValidId =
+      !hasId ||
+      rawId === null ||
+      typeof rawId === "string" ||
+      (typeof rawId === "number" && Number.isFinite(rawId));
+    if (!isValidId) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid JSON-RPC 2.0 request id (must be string, number, or null)" },
+      };
+    }
+    const id: string | number | null = hasId ? (rawId as string | number | null) : null;
 
     if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
       return {
