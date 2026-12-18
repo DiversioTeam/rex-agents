@@ -1066,18 +1066,18 @@ async function pollRequestUntilSettled(
       (st.isResting || st.rootState === "error" || isNonOsc) &&
       st.activeChildTasks.length === 0 &&
       restingStreak >= 2;
+    const isFreshOscError =
+      sawWorkingTransition ||
+      (record.preSendStatus != null &&
+        (record.preSendStatus.rootState !== "error" ||
+          st.rootMessage !== record.preSendStatus.rootMessage ||
+          (Boolean(st.rootUpdatedAt) && st.rootUpdatedAt !== record.preSendStatus.updatedAt)));
 
     // 0. Remote Rex server completion: local reply drop files & JSONL logs aren't on the remote machine,
     // so require verifiable turn evidence (both request-specific end marker and standalone reply sentinel).
     // Check on every poll (even while a later turn is working) so a later turn never hides or scrolls away
     // an already-completed reply for this request. Never complete an unchanged idle pane on a timer.
     if (record.isRemoteServer) {
-      const isFreshOscError =
-        sawWorkingTransition ||
-        (record.preSendStatus != null &&
-          (record.preSendStatus.rootState !== "error" ||
-            st.rootMessage !== record.preSendStatus.rootMessage ||
-            (Boolean(st.rootUpdatedAt) && st.rootUpdatedAt !== record.preSendStatus.updatedAt)));
       const extracted = tryExtractRemoteScreenReply(rex, record);
       if (extracted.kind === "transient_error") {
         // Transient post-delivery capture failure: retry until deadline so the caller keeps
@@ -1282,9 +1282,25 @@ async function pollRequestUntilSettled(
       }
     }
 
-    if (st.rootState === "error" && sawWorkingTransition && isQuiescent) {
+    if (st.rootState === "error" && isFreshOscError && isQuiescent) {
+      let detail = st.rootMessage;
+      if (!detail) {
+        try {
+          const screenTail = stripTerminalControls(
+            rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 1200 }),
+          )
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(-6)
+            .join(" | ");
+          if (screenTail) detail = screenTail;
+        } catch {
+          // Best-effort diagnostic snippet only.
+        }
+      }
       const safeOscErr = sanitizeDiagnostic(
-        `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+        `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${detail || "turn failed"}`,
         opts.redact,
       );
       record = {

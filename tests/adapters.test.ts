@@ -9,6 +9,7 @@ import { aiderAdapter } from "../src/adapters/aider.js";
 import { claudeAdapter } from "../src/adapters/claude.js";
 import { codexAdapter } from "../src/adapters/codex.js";
 import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
+import { matchesPeerRequestTurn } from "../src/adapters/helpers.js";
 import { opencodeAdapter } from "../src/adapters/opencode.js";
 import { piAdapter } from "../src/adapters/pi.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
@@ -828,4 +829,407 @@ test("Pre-change SDK HarnessAdapter without dangerousMode metadata remains compa
       }),
     /does not declare support for --dangerous mode/,
   );
+});
+
+test("Paste-wrapped Claude turns, startup modal classifiers, Codex launch flags, and Codex task_complete errors", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rex-agents-modals-"));
+  try {
+    // 1. Leading <pasted_content> wrapper emitted by Claude Code matches anchored peer request turns,
+    //    while mid-message <pasted_content> quotes still do NOT hijack an earlier request.
+    assert.equal(
+      matchesPeerRequestTurn(
+        '\n\n<pasted_content id="9569">\n[REX-AGENTS PEER REQUEST | request_id=req_pasted_1]\nHello\n</pasted_content>',
+        "req_pasted_1",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesPeerRequestTurn(
+        'Earlier you pasted:\n<pasted_content id="9569">\n[REX-AGENTS PEER REQUEST | request_id=req_pasted_1]\n</pasted_content>',
+        "req_pasted_1",
+      ),
+      false,
+    );
+    assert.equal(
+      matchesPeerRequestTurn(
+        "<USER_REQUEST>\n/plan [REX-AGENTS PEER REQUEST | request_id=req_agy_plan_1]\nHello\n</USER_REQUEST>",
+        "req_agy_plan_1",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesPeerRequestTurn(
+        "<USER_REQUEST>\n[REX-AGENTS PEER REQUEST | request_id=req_agy_1]\nHello\n</USER_REQUEST>",
+        "req_agy_1",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesPeerRequestTurn(
+        "<USER_REQUEST>\nFollow up on:\n[REX-AGENTS PEER REQUEST | request_id=req_agy_1]\n</USER_REQUEST>",
+        "req_agy_1",
+      ),
+      false,
+    );
+
+    const claudeTx = join(tmp, "dd4191c2-494a-47ad-9d11-9b6f8e3aa915.jsonl");
+    writeFileSync(
+      claudeTx,
+      [
+        {
+          type: "user",
+          message: {
+            role: "user",
+            content:
+              '\n\n<pasted_content id="9569">\n[REX-AGENTS PEER REQUEST | request_id=b7e02caaf56330d1a12e8dfffcb14fa4]\nQuestion?\n</pasted_content>',
+          },
+        },
+        {
+          type: "assistant",
+          message: {
+            role: "assistant",
+            stop_reason: "end_turn",
+            content: [{ type: "text", text: "Answer settled cleanly after pasted turn." }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const claudeRead = claudeAdapter.readTranscript(
+      { adapterId: "claude", status: "ready", confidence: "exact", evidence: "test", path: claudeTx },
+      { requestId: "b7e02caaf56330d1a12e8dfffcb14fa4" },
+    );
+    assert.equal(claudeRead.matchedRequestTurnSeen, true);
+    assert.equal(claudeRead.matchedReplyFinalized, true);
+    assert.equal(claudeRead.matchedReplyMarkdown, "Answer settled cleanly after pasted turn.");
+
+    // 2. Codex launch disables startup update checks; classifyScreen catches update modal and numbered menus.
+    const fakeCodexBin = join(tmp, "codex");
+    writeFileSync(fakeCodexBin, "#!/bin/sh\nexit 0\n", "utf8");
+    chmodSync(fakeCodexBin, 0o755);
+    const codexEnv = { ...process.env, CODEX_CLI_PATH: fakeCodexBin };
+    const codexInt = codexAdapter.buildInteractiveLaunch({
+      cwd: tmp,
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: codexEnv,
+    });
+    const cIdx = codexInt.command.indexOf("-c");
+    assert.ok(cIdx > 0 && codexInt.command[cIdx + 1] === "check_for_update_on_startup=false");
+    const codexHead = codexAdapter.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "hi",
+      permissionProfile: "read-only",
+      subagentPolicy: "allow",
+      env: codexEnv,
+    });
+    const hcIdx = codexHead.args.indexOf("-c");
+    assert.ok(hcIdx >= 0 && codexHead.args[hcIdx + 1] === "check_for_update_on_startup=false");
+
+    const codexUpdateModal = [
+      "Update available · 0.178.0 -> 0.179.0",
+      "› 1. Update now (runs `brew upgrade --cask codex`)",
+      "  2. Skip",
+      "  3. Skip until next version",
+      "enter continue · esc skip",
+    ].join("\n");
+    const codexClass = codexAdapter.classifyScreen(codexUpdateModal);
+    assert.equal(codexClass.state, "dialog_blocked");
+    assert.equal(codexClass.reason, "update_modal");
+    assert.equal(codexAdapter.classifyScreen("› 1. Choose an option").state, "unknown");
+    // Normal conversation text mentioning "Update available" above an idle prompt must remain ready!
+    const codexIdleWithUpdateText = [
+      "I noticed an Update available banner in brew output earlier.",
+      "› Ask Codex to do anything",
+    ].join("\n");
+    assert.equal(codexAdapter.classifyScreen(codexIdleWithUpdateText).state, "ready");
+
+    // 3. Codex rollout task_complete.error surfaces matchedReplyError instead of stalling.
+    const codexTx = join(tmp, "rollout-2026-12-18T15-58-53-01a28af3-59aa-72d0-a4d9-ee8b05e4f114.jsonl");
+    writeFileSync(
+      codexTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_codex_quota]\nHi" }],
+          },
+        },
+        {
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            last_agent_message: null,
+            error: { message: "You’ve hit your usage limit. Try again at 11:37 PM." },
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const codexRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexTx },
+      { requestId: "req_codex_quota" },
+    );
+    assert.equal(codexRead.matchedRequestTurnSeen, true);
+    assert.equal(codexRead.matchedReplyFinalized, false);
+    assert.match(codexRead.matchedReplyError ?? "", /hit your usage limit/);
+
+    // 3b. Transient mid-turn event_msg error stays pending until turn finishes:
+    //     - while still in flight: matchedReplyError is undefined
+    //     - if task_complete succeeds with a reply: clears cleanly
+    //     - if task_complete ends with last_agent_message: null: promotes pending error
+    const codexTransientInFlightTx = join(tmp, "rollout-transient-inflight.jsonl");
+    writeFileSync(
+      codexTransientInFlightTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_retry]\nHi" }],
+          },
+        },
+        {
+          type: "event_msg",
+          payload: { type: "error", message: "Transient stream reconnect" },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const inFlightRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexTransientInFlightTx },
+      { requestId: "req_retry" },
+    );
+    assert.equal(inFlightRead.matchedRequestTurnSeen, true);
+    assert.equal(inFlightRead.matchedReplyFinalized, false);
+    assert.equal(inFlightRead.matchedReplyError, undefined, "in-flight transient error must not abort turn early");
+
+    const codexTransientRecoveredTx = join(tmp, "rollout-transient-recovered.jsonl");
+    writeFileSync(
+      codexTransientRecoveredTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_retry]\nHi" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "error", message: "Transient stream reconnect" } },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            phase: "final_answer",
+            content: [{ type: "output_text", text: "Recovered cleanly." }],
+          },
+        },
+        { type: "event_msg", payload: { type: "task_complete", last_agent_message: "Recovered cleanly." } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const recoveredRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexTransientRecoveredTx },
+      { requestId: "req_retry" },
+    );
+    assert.equal(recoveredRead.matchedReplyFinalized, true);
+    assert.equal(recoveredRead.matchedReplyMarkdown, "Recovered cleanly.");
+    assert.equal(recoveredRead.matchedReplyError, undefined);
+
+    const codexTransientFailedTx = join(tmp, "rollout-transient-failed.jsonl");
+    writeFileSync(
+      codexTransientFailedTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_retry]\nHi" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "error", message: "Fatal backend disconnect" } },
+        { type: "event_msg", payload: { type: "task_complete", last_agent_message: null } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const failedAfterErrRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexTransientFailedTx },
+      { requestId: "req_retry" },
+    );
+    assert.equal(failedAfterErrRead.matchedReplyFinalized, false);
+    assert.match(failedAfterErrRead.matchedReplyError ?? "", /Fatal backend disconnect/);
+
+    // 3c. Bare turn_aborted without reason/message still surfaces a non-empty matchedReplyError.
+    const codexBareAbortTx = join(tmp, "rollout-bare-abort.jsonl");
+    writeFileSync(
+      codexBareAbortTx,
+      [
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "[REX-AGENTS PEER REQUEST | request_id=req_abort]\nHi" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "turn_aborted" } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const bareAbortRead = codexAdapter.readTranscript(
+      { adapterId: "codex", status: "ready", confidence: "exact", evidence: "test", path: codexBareAbortTx },
+      { requestId: "req_abort" },
+    );
+    assert.equal(bareAbortRead.matchedReplyFinalized, false);
+    assert.equal(bareAbortRead.matchedReplyError, "turn aborted");
+
+    // 4. Antigravity workspace trust prompt is classified as dialog_blocked (NOT ready!).
+    const agyTrustModal = [
+      "Accessing workspace:",
+      "/tmp/demo-repo",
+      "Do you trust the contents of this project?",
+      "> Yes, I trust this folder",
+      "  No, exit",
+      "  ↑/↓ Navigate · enter Confirm",
+    ].join("\n");
+    const agyClass = agyAdapter.classifyScreen(agyTrustModal);
+    assert.equal(agyClass.state, "dialog_blocked");
+    assert.equal(agyClass.reason, "workspace_trust_dialog");
+    assert.equal(agyAdapter.classifyScreen("> Yes, allow this").state, "unknown");
+
+    // 5. Claude onboarding/menu dialogs are classified as dialog_blocked (NOT ready!).
+    const claudeThemeModal = [
+      "Choose the text style that looks best with your terminal",
+      "❯ ✔ Auto (match terminal)",
+      "  Dark mode",
+    ].join("\n");
+    assert.equal(claudeAdapter.classifyScreen(claudeThemeModal).state, "dialog_blocked");
+    assert.equal(claudeAdapter.classifyScreen("❯ 1. Option one").state, "unknown");
+
+    // 6. macOS pnpm `#!/bin/sh` wrapper shim for Pi reports foreground `bash`/`/bin/sh` with
+    //    owner-matched Rex OSC 7501 (`app: "pi"`) or resume record (`program: "pi"`).
+    const piShimDetected = piAdapter.detectProcess({
+      blockId: "block:pi-shim",
+      title: "",
+      process: {
+        foreground: {
+          pid: 21311,
+          name: "bash",
+          path: "/bin/bash",
+          argv0: "/bin/sh",
+          cwd: tmp,
+        },
+        ancestors: [],
+      },
+      statusRecords: [
+        {
+          state: "idle",
+          app: "pi",
+          effective_app: "pi",
+          owner: { pid: 21311, name: "bash" },
+        },
+      ],
+      resumeRecords: [
+        {
+          owner: { pid: 21311, name: "bash" },
+          program: "pi",
+          rule: "pi-new",
+          command: ["pi", "--continue"],
+        },
+      ],
+    });
+    assert.equal(piShimDetected?.adapterId, "pi");
+    assert.equal(piShimDetected?.harnessPid, 21311);
+
+    // Nested tmux pane forwarding Pi OSC must still be rejected by hasNestedMultiplexer!
+    const piInsideTmux = piAdapter.detectProcess({
+      blockId: "block:pi-tmux",
+      title: "",
+      process: {
+        foreground: { pid: 500, name: "tmux", path: "/opt/homebrew/bin/tmux", argv0: "tmux", cwd: tmp },
+        ancestors: [],
+      },
+      statusRecords: [{ state: "idle", app: "pi", effective_app: "pi", owner: { pid: 500, name: "tmux" } }],
+      resumeRecords: [],
+    });
+    assert.equal(piInsideTmux, null, "nested tmux forwarding Pi OSC must not be detected as directly sendable");
+
+    // macOS pnpm-wrapped Pi running a foreground subprocess (git) still matches via ancestors!
+    const piShimSubproc = piAdapter.detectProcess({
+      blockId: "block:pi-subproc",
+      title: "",
+      process: {
+        foreground: { pid: 22000, name: "git", path: "/usr/bin/git", argv0: "git", cwd: tmp },
+        ancestors: [{ pid: 21311, name: "bash", path: "/bin/bash", argv0: "/bin/sh", cwd: tmp }],
+      },
+      statusRecords: [{ state: "working", app: "pi", effective_app: "pi", owner: { pid: 21311, name: "bash" } }],
+      resumeRecords: [{ owner: { pid: 21311, name: "bash" }, program: "pi", rule: "pi-new", command: ["pi"] }],
+    });
+    assert.equal(piShimSubproc?.adapterId, "pi");
+    assert.equal(piShimSubproc?.harnessPid, 21311);
+    assert.equal(piShimSubproc?.isForegroundItself, false);
+    assert.equal(piShimSubproc?.foregroundChildName, "git");
+
+    // Unrelated rule names starting with "pi" (e.g. "pico") must not match Pi.
+    const picoRule = piAdapter.detectProcess({
+      blockId: "block:pico",
+      title: "",
+      process: {
+        foreground: { pid: 23000, name: "bash", path: "/bin/bash", argv0: "/bin/sh", cwd: tmp },
+        ancestors: [],
+      },
+      statusRecords: [],
+      resumeRecords: [{ owner: { pid: 23000, name: "bash" }, program: "pico", rule: "pico-editor", command: ["pico"] }],
+    });
+    assert.equal(picoRule, null);
+
+    // Non-string errorMessage in Pi transcript must not throw in readTranscript.
+    const piBadErrTx = join(tmp, "pi-bad-err.jsonl");
+    writeFileSync(
+      piBadErrTx,
+      [
+        {
+          id: "u1",
+          parentId: null,
+          type: "message",
+          message: { role: "user", content: "[REX-AGENTS PEER REQUEST | request_id=req_pi_err]\nHi" },
+        },
+        {
+          id: "a1",
+          parentId: "u1",
+          type: "message",
+          message: { role: "assistant", stopReason: "error", errorMessage: { code: 429 }, content: [] },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const piErrRead = piAdapter.readTranscript(
+      { adapterId: "pi", status: "ready", confidence: "exact", evidence: "test", path: piBadErrTx },
+      { requestId: "req_pi_err" },
+    );
+    assert.equal(piErrRead.matchedReplyFinalized, false);
+    assert.match(piErrRead.matchedReplyError ?? "", /stopReason="error"/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

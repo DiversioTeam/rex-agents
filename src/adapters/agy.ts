@@ -323,13 +323,22 @@ export const agyAdapter: HarnessAdapter = {
 
   classifyScreen(screenText: string): ScreenClassification {
     const tail = screenText.split(/\r?\n/).slice(-20).join("\n");
+    if (
+      /Do you trust the contents of this project|Yes, I trust this folder|↑\/↓ Navigate\s*·\s*enter Confirm/i.test(
+        tail,
+      )
+    ) {
+      return { state: "dialog_blocked", hasUnsentDraft: false, reason: "workspace_trust_dialog" };
+    }
     if (/Allow this action\?|Approve command\?|Waiting for approval/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false, reason: "permission_prompt" };
     }
     if (/esc to cancel/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false };
     }
-    const promptLine = tail.split(/\r?\n/).find((ln) => /^\s*>\s*/.test(ln));
+    const promptLine = tail
+      .split(/\r?\n/)
+      .find((ln) => /^\s*>\s*/.test(ln) && !/^\s*>\s*(?:\d+\.\s+|Yes,|No,|Allow\b|Deny\b|Confirm\b)/i.test(ln));
     if (promptLine !== undefined) {
       const after = promptLine.replace(/^\s*>\s*/, "").trim();
       const isPlaceholder = /^Auto mode:|^Ask anything|^Type a message/i.test(after);

@@ -146,11 +146,26 @@ function getRemoteAbsoluteBinaryPath(
   );
 }
 
-export async function spawnPeerInRex(
+export interface OpenedPeerPane {
+  lease: PaneLease;
+  blockId: string;
+  windowId?: string;
+  adapter: HarnessAdapter;
+  plan: InteractiveLaunchPlan;
+  targetCwd: string;
+  isEffectivelyRemote: boolean;
+  permissionProfile: PermissionProfile;
+  subagentPolicy: SubagentPolicy;
+  normalizedAlias?: string;
+  hostId: string;
+  serverInstanceId: string;
+}
+
+export async function openPeerPaneInRex(
   rex: RexClient,
   registry: AdapterRegistry,
   opts: SpawnOptions,
-): Promise<SpawnResult> {
+): Promise<OpenedPeerPane> {
   const env = opts.env ?? process.env;
   const isRemoteServer = Boolean(rex.server);
   const normalizedAlias = opts.alias ? normalizeAliasName(opts.alias) : undefined;
@@ -295,12 +310,63 @@ export async function spawnPeerInRex(
       env,
     )) ?? lease;
 
+  return {
+    lease,
+    blockId,
+    windowId: created.window_id,
+    adapter,
+    plan,
+    targetCwd,
+    isEffectivelyRemote,
+    permissionProfile,
+    subagentPolicy,
+    normalizedAlias,
+    hostId: who.host_id,
+    serverInstanceId: who.instance_id,
+  };
+}
+
+export async function waitForOpenedPeerPane(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opened: OpenedPeerPane,
+  opts: SpawnOptions,
+): Promise<SpawnResult> {
+  const env = opts.env ?? process.env;
+  const {
+    blockId,
+    windowId,
+    adapter,
+    plan,
+    targetCwd,
+    isEffectivelyRemote,
+    permissionProfile,
+    subagentPolicy,
+    normalizedAlias,
+    hostId,
+    serverInstanceId,
+  } = opened;
+  let lease = opened.lease;
+
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
   const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
   let spawnedPid: number | undefined;
   let reachedReady = false;
   let observedCwd = targetCwd;
+  // Require startup blocked/dialog indicators to persist across consecutive polls so transient
+  // OAuth/session-load flashes (e.g. Antigravity CLI briefly reporting `auth: Sign in required`
+  // for ~300-500ms while loading saved credentials) never abort healthy boots.
+  let oscBlockedStreak = 0;
+  let screenDialogStreak = 0;
+  let droppedToShellStreak = 0;
+  const OSC_BLOCKED_CONFIRM_TICKS = 3;
+  const SCREEN_DIALOG_CONFIRM_TICKS = 2;
+  const DROPPED_TO_SHELL_CONFIRM_TICKS = 4;
 
+  const dialogHint =
+    permissionProfile === "read-only" && adapter.buildHeadlessExec && !isEffectivelyRemote
+      ? ` For unattended read-only runs without interactive startup dialogs, re-run with --headless (e.g. \`rex-agents ask new:${adapter.id} --headless --read-only\` or \`rex-agents fanout --headless ...\`).`
+      : "";
   while (Date.now() < bootDeadline) {
     await new Promise((r) => setTimeout(r, 450));
     const proc = rex.getBlockProcess(blockId);
@@ -327,39 +393,50 @@ export async function spawnPeerInRex(
     });
 
     if (detected) {
+      droppedToShellStreak = 0;
       spawnedPid = detected.harnessPid;
       const st = evaluateProgramStatusTree(statusRecords, detected.harnessPid);
       if (st.isBlocked) {
-        await updateLease(
-          lease.leaseId,
-          {
-            status: "needs_human",
-            spawnedPid,
-            spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
-          },
-          env,
-        );
-        throw new Error(
-          `Spawned ${adapter.displayName} pane (${blockId}) stopped on a startup prompt (${st.blockedKind}: ${st.blockedMessage}). Leaving pane open for user inspection.`,
-        );
+        oscBlockedStreak++;
+        if (oscBlockedStreak >= OSC_BLOCKED_CONFIRM_TICKS) {
+          await updateLease(
+            lease.leaseId,
+            {
+              status: "needs_human",
+              spawnedPid,
+              spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
+            },
+            env,
+          );
+          throw new Error(
+            `Spawned ${adapter.displayName} pane (${blockId}) stopped on a startup prompt (${st.blockedKind}: ${st.blockedMessage}). Leaving pane open for user inspection.${dialogHint}`,
+          );
+        }
+        continue;
       }
+      oscBlockedStreak = 0;
 
       const screen = rex.captureBlock(blockId, { trim: true, maxChars: 4000 });
       const classified = adapter.classifyScreen(screen);
       if (classified.state === "dialog_blocked") {
-        await updateLease(
-          lease.leaseId,
-          {
-            status: "needs_human",
-            spawnedPid,
-            spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
-          },
-          env,
-        );
-        throw new Error(
-          `Spawned ${adapter.displayName} pane (${blockId}) requires human confirmation (${classified.reason ?? "dialog"}). Leaving pane open.`,
-        );
+        screenDialogStreak++;
+        if (screenDialogStreak >= SCREEN_DIALOG_CONFIRM_TICKS) {
+          await updateLease(
+            lease.leaseId,
+            {
+              status: "needs_human",
+              spawnedPid,
+              spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
+            },
+            env,
+          );
+          throw new Error(
+            `Spawned ${adapter.displayName} pane (${blockId}) requires human confirmation (${classified.reason ?? "dialog"}). Leaving pane open.${dialogHint}`,
+          );
+        }
+        continue;
       }
+      screenDialogStreak = 0;
 
       const readyByOsc = adapter.capabilities.osc7501Support !== "none" && st.isResting;
       const readyByScreen =
@@ -380,11 +457,38 @@ export async function spawnPeerInRex(
         break;
       }
     } else if (proc.foreground && isShellProcessName(proc.foreground.name)) {
-      const screen = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 4000 }));
-      await updateLease(lease.leaseId, { status: "needs_human" }, env);
-      throw new Error(
-        `Spawned ${adapter.displayName} pane (${blockId}) dropped back to shell before starting:\n${screen}`,
-      );
+      oscBlockedStreak = 0;
+      screenDialogStreak = 0;
+      // Wrapper shims (e.g. pnpm/npm `#!/bin/sh` launchers for `pi`) run briefly as non-login
+      // shells (`script` set or `argv0` like `"/bin/sh"` rather than login `"-zsh"`/`"-bash"`)
+      // before `exec`ing or emitting OSC records. Only fail once a bare interactive shell persists.
+      const isWrapperScript =
+        Boolean(proc.foreground.script?.trim()) ||
+        (Boolean(proc.foreground.argv0?.trim()) && !proc.foreground.argv0!.trim().startsWith("-"));
+      if (isWrapperScript) {
+        droppedToShellStreak = 0;
+      } else {
+        droppedToShellStreak++;
+        if (droppedToShellStreak >= DROPPED_TO_SHELL_CONFIRM_TICKS) {
+          const screen = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 4000 }));
+          await updateLease(
+            lease.leaseId,
+            {
+              status: "needs_human",
+              spawnedPid: proc.foreground.pid,
+              spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(proc.foreground.pid),
+            },
+            env,
+          );
+          throw new Error(
+            `Spawned ${adapter.displayName} pane (${blockId}) dropped back to shell before starting:\n${screen}`,
+          );
+        }
+      }
+    } else {
+      oscBlockedStreak = 0;
+      screenDialogStreak = 0;
+      droppedToShellStreak = 0;
     }
   }
 
@@ -422,7 +526,7 @@ export async function spawnPeerInRex(
   if (!isEffectivelyRemote && plan.sessionUuid) {
     registerPaneSession(
       {
-        hostId: who.host_id,
+        hostId,
         blockId,
         pid: spawnedPid,
         harness: adapter.id,
@@ -438,8 +542,8 @@ export async function spawnPeerInRex(
       {
         alias: normalizedAlias,
         blockId,
-        serverInstanceId: who.instance_id,
-        hostId: who.host_id,
+        serverInstanceId,
+        hostId,
         server: rex.server,
         harness: adapter.id,
       },
@@ -472,7 +576,7 @@ export async function spawnPeerInRex(
   return {
     lease,
     blockId,
-    windowId: created.window_id,
+    windowId,
     server: rex.server,
     alias: normalizedAlias,
     harness: adapter.id,
@@ -484,6 +588,15 @@ export async function spawnPeerInRex(
     dangerousFlagsUsed: plan.dangerousFlagsUsed ?? [],
     initialAskOutcome,
   };
+}
+
+export async function spawnPeerInRex(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opts: SpawnOptions,
+): Promise<SpawnResult> {
+  const opened = await openPeerPaneInRex(rex, registry, opts);
+  return waitForOpenedPeerPane(rex, registry, opened, opts);
 }
 
 export interface HeadlessRunResult {

@@ -22,7 +22,7 @@ Use `rex-agents` whenever the user wants you to inspect, read from, talk to, spi
 | *"Ask @reviewer (or the HRIS Claude tab) what dataset split it used."* | `rex-agents ask @reviewer "<question>" --read-only` (or `rex-agents list --json` -> `rex-agents ask block:<uuid> ...`) |
 | *"Spin up a persistent Claude reviewer pane named @reviewer and close it later."* | `rex-agents spawn claude --as @reviewer --read-only` -> `rex-agents ask @reviewer "..."` -> `rex-agents close @reviewer` |
 | *"Have a fresh Codex review my unstaged diff and close it when done."* | `rex-agents ask new:codex "<prompt>" --read-only` (`--headless` for no UI pane; `--keep` to leave open) |
-| *"Open Claude, Codex, and Agy in parallel to critique this RFC and clean up."* | `rex-agents fanout --harnesses claude,codex,agy --read-only "<prompt>"` |
+| *"Open Claude, Codex, and Agy in parallel to critique this RFC and clean up."* | `rex-agents fanout --headless --harnesses claude,codex,agy --read-only "<prompt>"` (omit `--headless` when the user wants live visible Rex panes) |
 | *"Spin up 3–5 parallel workers to edit/test different modules without pausing on every prompt."* | Inspect `rex-agents adapters --json` and **ask the user once** for confirmation naming exact flags -> then run `rex-agents spawn <h> --dangerous` or `rex-agents fanout --harnesses ... --dangerous` |
 | *"Expose rex-agents as an MCP server for my AI client."* | `rex-agents mcp --print-config` (registers `rex-agents mcp` over stdio with zero daemon) |
 | *"Use a subagent to interview a persistent Claude split across 2 turns, having it use its own subagents."* | Delegate to your native subagent -> `rex-agents spawn claude --split right --as @auditor --read-only` -> `rex-agents ask @auditor "..." --subagents encourage` -> follow-up `ask` -> `rex-agents close @auditor` |
@@ -58,7 +58,12 @@ rex-agents ask new:claude "Audit src/api.ts for race conditions." --headless --r
 rex-agents wait <request_id> --for 180
 rex-agents result <request_id>
 
-# 5. Multi-harness parallel fan-out (unfocused tiled tab by default, auto-closed on completion)
+# 5. Multi-harness parallel fan-out
+# Prefer `--headless` for unattended/background one-shot `--read-only` critiques (skips interactive TUI
+# workspace-trust/update modals and starts all harnesses immediately):
+rex-agents fanout --headless --harnesses claude,codex,agy --read-only \
+  "Review our proposed schema migration for backwards-compatibility hazards."
+# Omit `--headless` when the user wants to watch live tiled Rex tabs (auto-closed on completion unless `--keep`):
 rex-agents fanout --harnesses claude,codex,agy --read-only \
   "Review our proposed schema migration for backwards-compatibility hazards."
 
@@ -72,18 +77,24 @@ rex-agents close --mine
 rex-agents mcp --print-config
 ```
 
-## Permission Modes & Autonomous (`--dangerous`) Launches
+## Unattended Fan-Out & Verification Contract (Follow Every Time)
 
-1. **Reviews, audits, and research → always `--read-only`.** Never request `--dangerous` for read-only work.
-2. **Parallel write/test workers → guide and ask the user once before using `--dangerous`.**
-   - When spawning multiple write-capable agents (for example 2–5 parallel workers that need to edit files or run tests), default interactive permission prompts will pause every pane and defeat unattended parallelism.
-   - Before passing `--dangerous`, run `rex-agents adapters --json` to inspect the exact interactive/headless flags for each target harness and **ask the user once** whether it is okay to launch them in autonomous/dangerous mode (naming the harnesses and exact flags). If the user already explicitly requested dangerous/autonomous/unattended mode in the current request, still inspect `rex-agents adapters --json` and verify the effective flags before launching.
+Never fire-and-forget peer agents and leave the user waiting on stuck panes:
+
+1. **One-shot read-only critiques / reviews / second opinions → ALWAYS pass `--headless` by default** (`rex-agents fanout --headless --harnesses claude,codex,agy --read-only "<prompt>"`). Headless skips interactive TUI workspace-trust and update modals, launches all harnesses immediately, and completes unattended. Use pane mode (omitting `--headless`) only when the user explicitly wants live visible Rex tabs or multi-turn interactive follow-up (`--keep`).
+2. **Parallel write / edit / test workers → PROACTIVELY ask about `--dangerous` BEFORE launching:**
+   - Default-mode interactive panes pause on every tool approval prompt and stall completely if the user steps away.
+   - Before spawning 2+ write-capable workers (or any unattended write/test worker), run `rex-agents adapters --json` and **ask the user once** whether it is okay to pass `--dangerous`, naming the exact harnesses and flags. If the user already explicitly asked for autonomous/unattended/dangerous execution, still inspect `rex-agents adapters --json` to verify the effective flags before launching.
    - Never pass `--dangerous` silently on your own initiative, and never combine `--dangerous` with `--read-only`.
-   - If an upstream harness renames its autonomous-mode CLI flag in the future, users can override it immediately via `REX_AGENTS_DANGEROUS_ARGS_<HARNESS>` or `~/.config/rex-agents/config.json` (see [references/adapters.md](./references/adapters.md)).
+   - If an upstream harness renames its autonomous flag in the future, override via `REX_AGENTS_DANGEROUS_ARGS_<HARNESS>` or `~/.config/rex-agents/config.json` (see [references/adapters.md](./references/adapters.md)).
+3. **Mandatory 15-second startup check on background runs:**
+   - If you run `fanout` or `ask` in the background (or via a subagent), **check its `stderr` progress lines or `rex-agents list --json` within ~15 seconds** to confirm every peer booted cleanly (not `spawn_failed`, `blocked`, `needs_human`, or quota `error`). Never assume a 0-byte redirected output file means peers are working.
+   - If a `--read-only` pane hits a startup modal (`workspace_trust_dialog`, `update_modal`, `interactive_confirmation_dialog`), immediately re-run that peer with `--headless` or report the exact blocker right away.
+   - Report actual per-peer status (completed / working / failed + exact reason) before telling the user you are waiting.
 
 ## Subagent Orchestration (Caller & Callee)
 
-1. **Caller-side delegation:** `list` and `peek` finish in `<2s` — run directly. For multi-minute `ask`, multi-turn peer debates, or `fanout`, delegate to one of your own native subagents (or async background task) when you want to keep your main context clean. Read [references/subagents.md](./references/subagents.md) for per-harness rules (in Antigravity CLI use `TypeName: "self"`, never `TypeName: "research"`).
+1. **Caller-side delegation:** `list` and `peek` finish in `<2s` — run directly. For multi-minute `ask`, multi-turn peer debates, or `fanout`, delegate to one of your own native subagents (or async background task) while enforcing the 15-second startup verification check above. Read [references/subagents.md](./references/subagents.md) for per-harness rules (in Antigravity CLI use `TypeName: "self"`, never `TypeName: "research"`).
 2. **Callee-side subagents (`--subagents allow|encourage|forbid`):** Use `--subagents encourage` for broad multi-module audits, or `--subagents forbid` for fast answers strictly from existing session memory.
 
 For adapter capabilities, dangerous-mode flags, overrides, and diagnostics (`rex-agents doctor`), see [references/adapters.md](./references/adapters.md).

@@ -909,6 +909,9 @@ async function main(): Promise<void> {
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
         timeoutMs: parseSecondsToMs(flags.values.get("--wait"), 240_000),
         redact: !flags.booleans.has("--raw-unredacted"),
+        onProgress: (line) => {
+          process.stderr.write(`[rex-agents fanout] ${line}\n`);
+        },
       });
 
       if (jsonOut) {
