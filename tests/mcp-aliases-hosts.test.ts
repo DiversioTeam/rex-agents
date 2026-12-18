@@ -3030,8 +3030,11 @@ console.log("{}");
       (b) => b.block_id !== "block:remote-aider-override" && b.block_id !== "block:remote-aider-wrong-path",
     );
 
-    // Case 6j-7 (Declarative non-interpreter absolute remote override must reject same-basename decoys):
-    // With `REX_AGENTS_REMOTE_BIN_WORKER_2D_AGENT=/opt/bin/worker-stable`, `/usr/bin/worker-stable` MUST be excluded!
+    // Case 6j-7 (Declarative non-interpreter absolute paths & overrides must reject same-basename decoys
+    // while keeping name-only fallback):
+    // Check BOTH manifest `binaryNames: ["worker-cli"]` with override `/opt/bin/worker-stable` AND
+    // manifest `binaryNames: ["/opt/bin/worker-stable"]` (with or without override) against:
+    // exact path, conflicting `/usr/bin/worker-stable`, and a name-only record!
     const workerDeclAdapter = createDeclarativeAdapter({
       schemaVersion: 1,
       id: "worker-agent",
@@ -3039,10 +3042,19 @@ console.log("{}");
       binaryNames: ["worker-cli"],
       readyPromptRegex: "ready>",
     });
+    const workerAbsDeclAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "worker-abs-agent",
+      displayName: "Worker Abs Agent",
+      binaryNames: ["/opt/bin/worker-stable"],
+      readyPromptRegex: "ready>",
+    });
     const workerDeclReg = new AdapterRegistry([workerDeclAdapter], { loadUserDeclarative: false });
+    const workerAbsDeclReg = new AdapterRegistry([workerAbsDeclAdapter], { loadUserDeclarative: false });
     const workerOverrideEnv: NodeJS.ProcessEnv = {
       ...env,
       [getRemoteBinaryEnvVar("worker-agent")]: "/opt/bin/worker-stable",
+      [getRemoteBinaryEnvVar("worker-abs-agent")]: "/opt/bin/worker-stable",
     };
     remoteRex.blocks.push(
       {
@@ -3053,6 +3065,12 @@ console.log("{}");
       },
       {
         block_id: "block:remote-worker-decoy",
+        window_id: "window:remote-worker-override",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+      {
+        block_id: "block:remote-worker-name-only",
         window_id: "window:remote-worker-override",
         creator_name: "com.superlogical.terminal",
         host_id: remoteRex.who.host_id,
@@ -3068,6 +3086,11 @@ console.log("{}");
     });
     remoteRex.statuses.set("block:remote-worker-decoy", []);
     remoteRex.screens.set("block:remote-worker-decoy", "ready>");
+    remoteRex.processes.set("block:remote-worker-name-only", {
+      foreground: { pid: 66062, name: "worker-stable", cwd: "/srv/worker-app" },
+    });
+    remoteRex.statuses.set("block:remote-worker-name-only", []);
+    remoteRex.screens.set("block:remote-worker-name-only", "ready>");
     const workerDisc = discoverAgents(remoteRex, workerDeclReg, {
       cwdFilter: "/srv/worker-app",
       idleOnly: true,
@@ -3075,11 +3098,24 @@ console.log("{}");
     });
     assert.deepEqual(
       workerDisc.agents.map((a) => a.blockId),
-      ["block:remote-worker-exact"],
-      "declarative absolute override must match exact normalized path and exclude same-basename decoys",
+      ["block:remote-worker-exact", "block:remote-worker-name-only"],
+      "declarative absolute override must match exact path and name-only fallback while excluding conflicting path",
+    );
+    const workerAbsDisc = discoverAgents(remoteRex, workerAbsDeclReg, {
+      cwdFilter: "/srv/worker-app",
+      idleOnly: true,
+      env: workerOverrideEnv,
+    });
+    assert.deepEqual(
+      workerAbsDisc.agents.map((a) => a.blockId),
+      ["block:remote-worker-exact", "block:remote-worker-name-only"],
+      "declarative manifest with absolute binaryNames must exclude conflicting /usr/bin/worker-stable",
     );
     remoteRex.blocks = remoteRex.blocks.filter(
-      (b) => b.block_id !== "block:remote-worker-exact" && b.block_id !== "block:remote-worker-decoy",
+      (b) =>
+        b.block_id !== "block:remote-worker-exact" &&
+        b.block_id !== "block:remote-worker-decoy" &&
+        b.block_id !== "block:remote-worker-name-only",
     );
 
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
@@ -3179,6 +3215,54 @@ console.log("{}");
     assert.equal(regSubmits, 0, "replacement process must receive zero submissions");
     assert.match(regAskReplaced.error ?? "", /is no longer running py-reg-agent PID/);
     localRex.blocks = localRex.blocks.filter((b) => b.block_id !== "block:local-py-reg");
+
+    // Case 6k-2 (Transient `getBlockResumeRecords()` connection reset during post-delivery polling):
+    // A transient read failure during transcript refresh MUST NOT reject a synchronous ask or waiter;
+    // the caller keeps the original requestId and recovers cleanly with 1 submission!
+    attachClaudePane(localRex, {
+      blockId: "block:local-resume-flake",
+      windowId: "window:peer",
+      pid: process.pid,
+      cwd,
+      screen: "❯ ",
+    });
+    let resumeFlakeSubmits = 0;
+    let resumeFlakeReqId = "";
+    let resumeReadsPostDelivery = 0;
+    const prevSubmitForFlake = localRex.onSubmit;
+    const origGetResumeForFlake = localRex.getBlockResumeRecords.bind(localRex);
+    localRex.onSubmit = (blockId, text) => {
+      if (blockId === "block:local-resume-flake") {
+        resumeFlakeSubmits++;
+        resumeFlakeReqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      }
+    };
+    localRex.getBlockResumeRecords = (blockId: string) => {
+      if (blockId === "block:local-resume-flake" && resumeFlakeSubmits > 0) {
+        resumeReadsPostDelivery++;
+        if (resumeReadsPostDelivery === 1) {
+          throw new Error("connection reset by peer");
+        }
+        // On the next tick after recovery, deliver the reply file!
+        const dropPath = join(stateDir, "replies", `${resumeFlakeReqId}.md`);
+        writeFileSync(dropPath, `Recovered after resume-record reset.\n${buildReplySentinel(resumeFlakeReqId)}\n`, "utf8");
+      }
+      return origGetResumeForFlake(blockId);
+    };
+    const resumeFlakeOutcome = await askPeer(localRex, registry, {
+      target: "block:local-resume-flake",
+      prompt: "Survive transient getBlockResumeRecords error",
+      waitReplyMs: 5000,
+      env,
+    });
+    localRex.getBlockResumeRecords = origGetResumeForFlake;
+    localRex.onSubmit = prevSubmitForFlake;
+    assert.equal(resumeFlakeSubmits, 1);
+    assert.equal(resumeFlakeOutcome.requestId, resumeFlakeReqId);
+    assert.equal(resumeFlakeOutcome.status, "completed");
+    assert.match(resumeFlakeOutcome.replyMarkdown ?? "", /Recovered after resume-record reset/);
+    assert.ok(resumeReadsPostDelivery >= 1, "post-delivery transcript refresh must have hit the transient error");
+    localRex.blocks = localRex.blocks.filter((b) => b.block_id !== "block:local-resume-flake");
 
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(
@@ -4835,6 +4919,7 @@ if (args.includes("whoami")) {
         [
           JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
           JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "notifications/example" }),
           "null",
           "[]",
           "{not-valid-json",
@@ -4850,12 +4935,14 @@ if (args.includes("whoami")) {
       child.stdin.end();
     });
 
-    // 6 responses: initialize, null (-32600), [] (-32600), bad json (-32700), batch [101, -32600, 102], ping (id 99)!
-    assert.equal(lines.length, 6);
+    // 7 responses: initialize (id 1), notifications/example with id 2 (-32601), null (-32600), [] (-32600),
+    // bad json (-32700), batch [101, -32600, 102], ping (id 99); id-less notification produces no response!
+    assert.equal(lines.length, 7);
     const parsedFrames = lines.map((l) => JSON.parse(l) as unknown);
     const single = parsedFrames.filter((f): f is { id: number | null; result?: unknown; error?: { code: number } } => !Array.isArray(f));
     const batch = parsedFrames.find((f): f is Array<{ id: number | null; result?: unknown; error?: { code: number } }> => Array.isArray(f));
     assert.equal(single.find((r) => r.id === 1)?.id, 1);
+    assert.equal(single.find((r) => r.id === 2)?.error?.code, -32601);
     assert.equal(single.filter((r) => r.error?.code === -32600).length, 2);
     assert.equal(single.filter((r) => r.error?.code === -32700).length, 1);
     assert.equal(batch?.length, 3);

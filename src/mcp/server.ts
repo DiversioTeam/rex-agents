@@ -823,7 +823,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     // Notifications have no `id` and must never receive a response.
-    if (!hasId || req.method.startsWith("notifications/")) {
+    if (!hasId) {
       return null;
     }
 

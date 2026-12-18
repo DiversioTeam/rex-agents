@@ -129,7 +129,8 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
   const readyRe = manifest.readyPromptRegex ? new RegExp(manifest.readyPromptRegex, "m") : null;
   const blockedRe = manifest.dialogBlockedRegex ? new RegExp(manifest.dialogBlockedRegex, "im") : null;
   const oscApps = new Set(manifest.osc7501AppNames ?? []);
-  const dedicatedBinSet = new Set<string>();
+  const bareDedicatedBinSet = new Set<string>();
+  const absDedicatedBins: Array<{ exactPath: string; base: string }> = [];
   const interpreterBins: Array<{ exactPath?: string; base: string }> = [];
   for (const b of manifest.binaryNames) {
     const trimmed = b.trim();
@@ -140,11 +141,14 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         exactPath: trimmed.startsWith("/") ? posix.normalize(trimmed) : undefined,
         base,
       });
+    } else if (trimmed.startsWith("/")) {
+      absDedicatedBins.push({
+        exactPath: posix.normalize(trimmed),
+        base,
+      });
     } else {
       const lower = trimmed.toLowerCase();
-      dedicatedBinSet.add(lower);
-      const lowerBase = base.toLowerCase();
-      if (lowerBase) dedicatedBinSet.add(lowerBase);
+      bareDedicatedBinSet.add(lower);
     }
   }
   const configuredScript = extractConfiguredScript(manifest);
@@ -228,11 +232,29 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         if (matchesActiveBinaryOverride(entry, snapshot, manifest.id, manifest.envOverrideVar)) {
           return true;
         }
+        if (absDedicatedBins.length > 0) {
+          const entryPaths = [entry.script, entry.invoked_path, entry.path]
+            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+            .map((v) => {
+              const trimmed = v.trim();
+              return trimmed.startsWith("/") ? posix.normalize(trimmed) : trimmed;
+            });
+          if (entryPaths.length > 0) {
+            if (absDedicatedBins.some((ab) => entryPaths.includes(ab.exactPath))) {
+              return true;
+            }
+          } else {
+            const entryName = basename((entry.argv0 || entry.name || "").replace(/^-/, ""));
+            if (absDedicatedBins.some((ab) => entryName === ab.base)) {
+              return true;
+            }
+          }
+        }
         const lowerTokens = tokens.map((t) => t.toLowerCase());
         if (
-          dedicatedBinSet.size > 0 &&
+          bareDedicatedBinSet.size > 0 &&
           lowerTokens.some(
-            (t) => dedicatedBinSet.has(t) || [...dedicatedBinSet].some((b) => t.endsWith(`/${b}`)),
+            (t) => bareDedicatedBinSet.has(t) || [...bareDedicatedBinSet].some((b) => t.endsWith(`/${b}`)),
           )
         ) {
           return true;

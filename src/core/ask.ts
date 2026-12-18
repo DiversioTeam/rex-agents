@@ -1072,48 +1072,62 @@ async function pollRequestUntilSettled(
     // Re-resolve transcript if it started in `pending_first_turn` (e.g. fresh pane before Turn 1!).
     let txPath = record.transcriptPath;
     let txConfidence = record.transcriptConfidence;
-    if (!txPath || !existsSync(txPath)) {
-      const resumeRecords = rex.getBlockResumeRecords(record.targetBlockId);
-      const registration = record.isRemoteServer
-        ? null
-        : readPaneRegistration(record.targetBlockId, undefined, opts.env);
-      const detected = adapter.detectProcess({
-        blockId: record.targetBlockId,
-        title: "",
-        process: proc,
-        statusRecords,
-        resumeRecords,
-        registration,
-        env: opts.env,
-        isRemoteHost: record.isRemoteServer,
-      });
-      if (detected) {
-        const refreshed = adapter.resolveTranscript(
-          {
-            blockId: record.targetBlockId,
-            title: "",
-            process: proc,
-            statusRecords,
-            resumeRecords,
-            registration,
-          },
-          detected,
-          {
-            env: opts.env,
-            captureScreen: () => {
-              try {
-                return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });
-              } catch {
-                return "";
-              }
+    if (adapter.capabilities.structuredTranscript !== "none" && (!txPath || !existsSync(txPath))) {
+      let resumeRecords: ReturnType<RexClient["getBlockResumeRecords"]> | null = null;
+      try {
+        resumeRecords = rex.getBlockResumeRecords(record.targetBlockId);
+      } catch (err) {
+        if (isConfirmedBlockMissingError(err)) {
+          // Confirmed pane closure will be handled cleanly at the top of the next poll tick
+          // (including final local drop-file/transcript recovery).
+          continue;
+        }
+        // Transient Rex read error (e.g. connection reset): never throw post-delivery and lose
+        // the caller's requestId; skip transcript refresh for this tick and retry cleanly.
+        resumeRecords = null;
+      }
+      if (resumeRecords !== null) {
+        const registration = record.isRemoteServer
+          ? null
+          : readPaneRegistration(record.targetBlockId, undefined, opts.env);
+        const detected = adapter.detectProcess({
+          blockId: record.targetBlockId,
+          title: "",
+          process: proc,
+          statusRecords,
+          resumeRecords,
+          registration,
+          env: opts.env,
+          isRemoteHost: record.isRemoteServer,
+        });
+        if (detected) {
+          const refreshed = adapter.resolveTranscript(
+            {
+              blockId: record.targetBlockId,
+              title: "",
+              process: proc,
+              statusRecords,
+              resumeRecords,
+              registration,
             },
-          },
-        );
-        if (refreshed.path && existsSync(refreshed.path)) {
-          txPath = refreshed.path;
-          txConfidence = refreshed.confidence;
-          record = { ...record, transcriptPath: txPath, transcriptConfidence: txConfidence };
-          record = await saveRequestRecordAtomic(record, opts.env);
+            detected,
+            {
+              env: opts.env,
+              captureScreen: () => {
+                try {
+                  return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });
+                } catch {
+                  return "";
+                }
+              },
+            },
+          );
+          if (refreshed.path && existsSync(refreshed.path)) {
+            txPath = refreshed.path;
+            txConfidence = refreshed.confidence;
+            record = { ...record, transcriptPath: txPath, transcriptConfidence: txConfidence };
+            record = await saveRequestRecordAtomic(record, opts.env);
+          }
         }
       }
     }
