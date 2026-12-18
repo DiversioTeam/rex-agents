@@ -115,7 +115,7 @@ function getInterpreterFamily(rawBase: string): InterpreterFamily {
   if (/^ruby\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "ruby";
   if (/^perl\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "perl";
   if (/^php\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "php";
-  if (/^luajit?\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "lua";
+  if (/^lua(?:jit)?\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "lua";
   if (/^java\d*(?:\.\d+)*[a-z]?$/.test(lower)) return "java";
   if (lower === "uv" || lower === "uvx") return "uv";
   return "other";
@@ -239,9 +239,6 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       bareDedicatedBinSet.add(lower);
     }
   }
-  const interpreterFamily: InterpreterFamily =
-    interpreterBins.length > 0 ? getInterpreterFamily(interpreterBins[0]!.base) : "other";
-  const configuredScript = extractConfiguredScript(manifest, interpreterFamily);
   const remoteBinEnvVar = getRemoteBinaryEnvVar(manifest.id);
   const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
   const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
@@ -357,15 +354,19 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         ).trim();
         const entryPathNorm = entryPathRaw ? posix.normalize(entryPathRaw) : "";
         const entryBase = basename(entryPathRaw || entry.name || "");
-        const interpreterMatches = effectiveInterpreterBins.some((ib) =>
+        const matchedInterpreter = effectiveInterpreterBins.find((ib) =>
           ib.exactPath
             ? entryPathNorm
               ? entryPathNorm === ib.exactPath
               : entryBase === ib.base
             : entryBase === ib.base,
         );
-        if (!interpreterMatches) return false;
+        if (!matchedInterpreter) return false;
 
+        const configuredScript = extractConfiguredScript(
+          manifest,
+          getInterpreterFamily(matchedInterpreter.base),
+        );
         const entryScript = entry.script?.trim();
         if (configuredScript && entryScript) {
           const paneCwd =

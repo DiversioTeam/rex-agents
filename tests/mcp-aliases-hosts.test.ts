@@ -3320,6 +3320,133 @@ console.log("{}");
     );
     remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-py-osc-tree");
 
+    // Case 6j-11 (Remote interpreter override selects the matched interpreter's option grammar, AND
+    // standard Lua executables `lua`, `lua5.4`, `luajit` all use the Lua option grammar):
+    const wrapperOverrideAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "wrapper-py-agent",
+      displayName: "Wrapper Py Agent",
+      binaryNames: ["example-wrapper"],
+      interactiveArgs: ["-W", "ignore", "/srv/peer/worker.py"],
+      readyPromptRegex: "ready>",
+    });
+    const wrapperOverrideReg = new AdapterRegistry([wrapperOverrideAdapter], { loadUserDeclarative: false });
+    const wrapperPyEnv: NodeJS.ProcessEnv = {
+      ...env,
+      [getRemoteBinaryEnvVar("wrapper-py-agent")]: "/usr/bin/python3",
+    };
+    remoteRex.blocks.push(
+      {
+        block_id: "block:remote-wrapper-py-hit",
+        window_id: "window:remote-wrapper-py",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+      {
+        block_id: "block:remote-wrapper-py-other",
+        window_id: "window:remote-wrapper-py",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+    );
+    remoteRex.processes.set("block:remote-wrapper-py-hit", {
+      foreground: {
+        pid: 66080,
+        name: "python3",
+        path: "/usr/bin/python3",
+        script: "/srv/peer/worker.py",
+        cwd: "/srv/peer",
+      },
+    });
+    remoteRex.statuses.set("block:remote-wrapper-py-hit", []);
+    remoteRex.screens.set("block:remote-wrapper-py-hit", "ready>");
+    remoteRex.processes.set("block:remote-wrapper-py-other", {
+      foreground: {
+        pid: 66081,
+        name: "python3",
+        path: "/usr/bin/python3",
+        script: "/srv/peer/other.py",
+        cwd: "/srv/peer",
+      },
+    });
+    remoteRex.statuses.set("block:remote-wrapper-py-other", []);
+    remoteRex.screens.set("block:remote-wrapper-py-other", "ready>");
+    const wrapperPyDisc = discoverAgents(remoteRex, wrapperOverrideReg, {
+      cwdFilter: "/srv/peer",
+      idleOnly: true,
+      env: wrapperPyEnv,
+    });
+    assert.deepEqual(
+      wrapperPyDisc.agents.map((a) => ({ blockId: a.blockId, pid: a.harnessPid })),
+      [{ blockId: "block:remote-wrapper-py-hit", pid: 66080 }],
+      "remote python3 override must use Python option grammar to skip -W ignore and select worker.py",
+    );
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-wrapper-py-hit" && b.block_id !== "block:remote-wrapper-py-other",
+    );
+
+    // Lua (`lua`, `lua5.4`, `luajit`) with `-l math /srv/peer/worker.lua` must all skip `-l math` and discover worker.lua!
+    for (const [idx, luaBin] of (["lua", "lua5.4", "luajit"] as const).entries()) {
+      const luaAdapter = createDeclarativeAdapter({
+        schemaVersion: 1,
+        id: `lua-agent-${idx}`,
+        displayName: `Lua Agent ${luaBin}`,
+        binaryNames: [luaBin],
+        interactiveArgs: ["-l", "math", "/srv/peer/worker.lua"],
+        readyPromptRegex: "ready>",
+      });
+      const luaReg = new AdapterRegistry([luaAdapter], { loadUserDeclarative: false });
+      const hitId = `block:remote-lua-hit-${idx}`;
+      const otherId = `block:remote-lua-other-${idx}`;
+      remoteRex.blocks.push(
+        {
+          block_id: hitId,
+          window_id: "window:remote-lua",
+          creator_name: "com.superlogical.terminal",
+          host_id: remoteRex.who.host_id,
+        },
+        {
+          block_id: otherId,
+          window_id: "window:remote-lua",
+          creator_name: "com.superlogical.terminal",
+          host_id: remoteRex.who.host_id,
+        },
+      );
+      remoteRex.processes.set(hitId, {
+        foreground: {
+          pid: 66090 + idx * 2,
+          name: luaBin,
+          path: `/usr/bin/${luaBin}`,
+          script: "/srv/peer/worker.lua",
+          cwd: "/srv/peer",
+        },
+      });
+      remoteRex.statuses.set(hitId, []);
+      remoteRex.screens.set(hitId, "ready>");
+      remoteRex.processes.set(otherId, {
+        foreground: {
+          pid: 66091 + idx * 2,
+          name: luaBin,
+          path: `/usr/bin/${luaBin}`,
+          script: "/srv/peer/other.lua",
+          cwd: "/srv/peer",
+        },
+      });
+      remoteRex.statuses.set(otherId, []);
+      remoteRex.screens.set(otherId, "ready>");
+      const luaDisc = discoverAgents(remoteRex, luaReg, {
+        cwdFilter: "/srv/peer",
+        idleOnly: true,
+        env,
+      });
+      assert.deepEqual(
+        luaDisc.agents.map((a) => a.blockId),
+        [hitId],
+        `${luaBin} with -l math must infer /srv/peer/worker.lua and exclude unrelated Lua scripts`,
+      );
+      remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== hitId && b.block_id !== otherId);
+    }
+
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
     // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the
     // live registered PID, and MUST refuse delivery (0 sends) if the pane is replaced by a different PID!
