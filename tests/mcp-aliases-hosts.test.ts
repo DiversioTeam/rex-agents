@@ -1318,6 +1318,79 @@ console.log("{}");
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
 
+    // 3k. Confirmed remote process exit (`last_exit: 1`, no foreground, empty OSC records) in a
+    // retained pane: (1) recovers a complete reply if markers are visible, (2) records `failed` if
+    // markers are absent, and (3) stays resumable across a transient capture error!
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\n\nExact reply before exit.\n${buildReplySentinel(reqId)}\n`,
+      );
+    };
+    const exitWithReplyReq = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Answer then exit",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    remoteRex.processes.set("block:remote-claude", { last_exit: 1 });
+    remoteRex.statuses.set("block:remote-claude", []);
+    // First simulate transient capture failure on exited pane -> MUST stay resumable (`running`)!
+    remoteRex.captureBlock = () => {
+      throw new Error("socket ECONNRESET during final capture");
+    };
+    const exitTransientWait = await waitForPeerRequest(remoteRex, registry, exitWithReplyReq.requestId, {
+      waitMs: 900,
+      env,
+    });
+    assert.equal(exitTransientWait.status, "running");
+    remoteRex.captureBlock = origCapture;
+    // Now restore capture -> MUST recover complete reply!
+    const exitRecoveredWait = await waitForPeerRequest(remoteRex, registry, exitWithReplyReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(exitRecoveredWait.status, "completed");
+    assert.equal(exitRecoveredWait.replyMarkdown, "Exact reply before exit.");
+    assert.equal(getPeerRequestResult(exitWithReplyReq.requestId, { env }).status, "completed");
+
+    // Restore running pane, deliver another noWait, then exit with NO reply markers -> MUST fail!
+    remoteRex.processes.set("block:remote-claude", {
+      foreground: { pid: 9001, name: "claude", cwd: "/srv/remote/project" },
+    });
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
+    remoteRex.onSubmit = (blockId, text) => {
+      remoteRex.screens.set(blockId, `${text}\nFatal crash without reply\n`);
+    };
+    const exitNoReplyReq = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Crash before answering",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    remoteRex.processes.set("block:remote-claude", { last_exit: 1 });
+    remoteRex.statuses.set("block:remote-claude", []);
+    const exitFailedWait = await waitForPeerRequest(remoteRex, registry, exitNoReplyReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(exitFailedWait.status, "failed");
+    assert.match(exitFailedWait.error ?? "", /exited with status 1/);
+    assert.equal(getPeerRequestResult(exitNoReplyReq.requestId, { env }).status, "failed");
+
+    // Restore running remote pane for subsequent checks.
+    remoteRex.processes.set("block:remote-claude", {
+      foreground: { pid: 9001, name: "claude", cwd: "/srv/remote/project" },
+    });
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
+
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
     let capturedEnvelope = "";
@@ -2086,6 +2159,136 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       preservedAliases.find((a) => a.alias === "reviewer")?.blockId,
       "block:peer-mcp",
       "invalid manage_alias target must leave existing @reviewer binding intact",
+    );
+
+    // 5a-3. MCP rejects undeclared arguments (`additionalProperties: false`) BEFORE dispatch!
+    // With two caller-owned leases, `{ target: "pane-a", only_mine: true }` MUST reject with zero closes!
+    const ownedLeaseA = await createPreSpawnLease(
+      {
+        hostId: localRex.who.host_id,
+        serverInstanceId: localRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ownerBlockId: "block:caller-1",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      ownedLeaseA.leaseId,
+      { status: "active", blockId: "block:owned-a", spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) },
+      env,
+    );
+    const ownedLeaseB = await createPreSpawnLease(
+      {
+        hostId: localRex.who.host_id,
+        serverInstanceId: localRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ownerBlockId: "block:caller-1",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      ownedLeaseB.leaseId,
+      { status: "active", blockId: "block:owned-b", spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) },
+      env,
+    );
+    const badExtraArg = await strictBoolDispatch({
+      jsonrpc: "2.0",
+      id: 716,
+      method: "tools/call",
+      params: {
+        name: "close_agents",
+        arguments: { target: "block:owned-a", only_mine: true },
+      },
+    });
+    assert.equal((badExtraArg?.result as { isError: boolean }).isError, true);
+    assert.match(
+      (badExtraArg?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      /Unknown argument\(s\) for close_agents: target/,
+    );
+    assert.equal(getRexCallsOnBadBool, 0);
+    assert.equal(localRex.closedBlocks.length, 0);
+    assert.equal(listActiveLeases({ blockId: "block:owned-a" }, env).length, 1);
+    assert.equal(listActiveLeases({ blockId: "block:owned-b" }, env).length, 1);
+
+    // 5a-4. MCP `peek_agent` preserves whitespace in `search` regex (`"^ "` matches only indented turns)!
+    const wsAdapter: HarnessAdapter = {
+      id: "claude",
+      displayName: "Claude Code",
+      aliases: [],
+      testedVersions: "test",
+      capabilities: {
+        interactiveTui: true,
+        headlessExec: false,
+        structuredTranscript: "jsonl",
+        osc7501Support: "native",
+        sameCwdDisambiguation: "none",
+        enforcesReadOnlyFlags: true,
+        enforcesSubagentFlags: false,
+        subagents: {
+          supported: false,
+          callerDelegationHint: "",
+          calleeEncourageHint: "",
+          calleeForbidHint: "",
+        },
+      },
+      resolveBinary: () => ({ executable: "/usr/local/bin/claude", prefixArgs: [], source: "path" }),
+      detectProcess: (snap) =>
+        snap.process.foreground?.name === "claude"
+          ? { adapterId: "claude", harnessPid: snap.process.foreground.pid, isForegroundItself: true }
+          : null,
+      resolveTranscript: () => ({
+        adapterId: "claude",
+        status: "ready",
+        confidence: "exact",
+        path: "/tmp/fake-ws-transcript.jsonl",
+        evidence: "test",
+      }),
+      readTranscript: () => ({
+        turns: [
+          { index: 0, role: "assistant", text: "  indented line", timestamp: "2026-01-01T00:00:01Z" },
+          { index: 1, role: "assistant", text: "plain line", timestamp: "2026-01-01T00:00:02Z" },
+        ],
+        isIdle: true,
+        hasPendingSubagents: false,
+        cursor: {},
+      }),
+      classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+      buildInteractiveLaunch: () => ({
+        command: ["/usr/local/bin/claude"],
+        readOnlyEnforced: true,
+        subagentPolicyEnforced: false,
+      }),
+    };
+    const wsDispatch = createMcpDispatcher({
+      registry: new AdapterRegistry([wsAdapter], { loadUserDeclarative: false }),
+      getRex: () => localRex,
+      version: "0.3.0-test",
+      env,
+    });
+    const wsPeek = await wsDispatch({
+      jsonrpc: "2.0",
+      id: 717,
+      method: "tools/call",
+      params: {
+        name: "peek_agent",
+        arguments: { target: "block:peer-mcp", search: "^ " },
+      },
+    });
+    assert.equal((wsPeek?.result as { isError: boolean }).isError, false);
+    const wsTurns = (
+      JSON.parse((wsPeek?.result as { content: Array<{ text: string }> }).content[0]!.text) as {
+        turns: Array<{ text: string }>;
+      }
+    ).turns;
+    assert.deepEqual(
+      wsTurns.map((t) => t.text),
+      ["  indented line"],
     );
 
     // 5b. Ephemeral MCP `ask_agent(target="new:...")` reports `kept: true` + `cleanupWarning` when close skips!

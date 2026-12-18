@@ -257,6 +257,28 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
+function validateToolArguments(toolName: string, rawArgs: unknown): Record<string, unknown> {
+  const toolDef = MCP_TOOLS.find((t) => t.name === toolName);
+  if (!toolDef) {
+    throw new Error(`Unknown MCP tool "${toolName}"`);
+  }
+  if (rawArgs !== undefined && (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+    throw new Error(`${toolName} arguments must be a JSON object.`);
+  }
+  const args = (rawArgs as Record<string, unknown> | undefined) ?? {};
+  if (toolDef.inputSchema.additionalProperties === false) {
+    const props = (toolDef.inputSchema.properties as Record<string, unknown> | undefined) ?? {};
+    const unknownKeys = Object.keys(args).filter((k) => !Object.prototype.hasOwnProperty.call(props, k));
+    if (unknownKeys.length > 0) {
+      const allowed = Object.keys(props);
+      throw new Error(
+        `Unknown argument(s) for ${toolName}: ${unknownKeys.join(", ")}. Allowed arguments: ${allowed.length > 0 ? allowed.join(", ") : "(none)"}.`,
+      );
+    }
+  }
+  return args;
+}
+
 function parseOptionalString(val: unknown, fieldName: string, toolName: string): string | undefined {
   if (val === undefined) return undefined;
   if (typeof val !== "string" || !val.trim()) {
@@ -440,7 +462,11 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const target = parseRequiredString(args.target, "target", "peek_agent");
       const host = parseOptionalHostArg(args.host, "peek_agent");
       const maxTurns = parseOptionalIntRange(args.turns, "turns", "peek_agent", 1, 50, 6);
-      const searchRegex = parseOptionalString(args.search, "search", "peek_agent");
+      const rawSearch = args.search;
+      if (rawSearch !== undefined && (typeof rawSearch !== "string" || rawSearch.length === 0)) {
+        throw new Error("peek_agent search must be a non-empty string when provided.");
+      }
+      const searchRegex = rawSearch;
       const cwdFilter = parseOptionalString(args.cwd, "cwd", "peek_agent");
       const allowScreenFallback = asBool(args.allow_screen, "allow_screen", "peek_agent");
       const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "peek_agent");
@@ -820,10 +846,6 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
 
     if (req.method === "tools/call") {
       const toolName = typeof req.params?.name === "string" ? req.params.name : "";
-      const toolArgs =
-        req.params?.arguments && typeof req.params.arguments === "object" && !Array.isArray(req.params.arguments)
-          ? (req.params.arguments as Record<string, unknown>)
-          : {};
       if (!toolName) {
         return {
           jsonrpc: "2.0",
@@ -832,6 +854,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         };
       }
       try {
+        const toolArgs = validateToolArguments(toolName, req.params?.arguments);
         const data = await callTool(toolName, toolArgs);
         const safeText = redactSecrets(JSON.stringify(data, null, 2));
         return {

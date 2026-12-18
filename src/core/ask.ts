@@ -734,6 +734,96 @@ async function pollRequestUntilSettled(
     }
 
     const st = evaluateProgramStatusTree(statusRecords, proc.foreground?.pid);
+
+    // If the worker process has exited and Rex kept the pane open (`last_exit` populated with no
+    // foreground or active child processes), do one final check for a completed reply before
+    // recording the exit as a failure (leaving the request resumable on transient capture errors).
+    if (
+      proc.last_exit !== null &&
+      proc.last_exit !== undefined &&
+      !proc.foreground &&
+      st.activeChildTasks.length === 0
+    ) {
+      if (record.isRemoteServer) {
+        const extracted = tryExtractRemoteScreenReply(rex, record);
+        if (extracted.kind === "transient_error") {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        if (extracted.kind === "completed") {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: "screen_advisory",
+            replyMarkdown: extracted.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (extracted.kind === "truncated") {
+          const safeTruncErr = sanitizeDiagnostic(
+            `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+            opts.redact,
+          );
+          record = {
+            ...record,
+            status: "failed",
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          if (record.status === "completed" && record.replyMarkdown !== undefined) {
+            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+          }
+          return {
+            requestId: record.requestId,
+            status: "failed",
+            targetBlockId: record.targetBlockId,
+            targetHarness: record.targetHarness,
+            targetCwd: record.targetCwd,
+            readOnlyMode: opts.readOnlyMode,
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+        }
+      } else {
+        const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, true);
+        if (droppedReply !== null) {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: "file_drop",
+            replyMarkdown: droppedReply,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      }
+
+      const safeExitErr = sanitizeDiagnostic(
+        `Target ${record.targetBlockId} (${record.targetHarness}) exited with status ${proc.last_exit} before completing the reply.`,
+        opts.redact,
+      );
+      record = {
+        ...record,
+        status: "failed",
+        error: safeExitErr,
+      };
+      record = await saveRequestRecordAtomic(record, opts.env);
+      if (record.status === "completed" && record.replyMarkdown !== undefined) {
+        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+      }
+      return {
+        requestId: record.requestId,
+        status: "failed",
+        targetBlockId: record.targetBlockId,
+        targetHarness: record.targetHarness,
+        targetCwd: record.targetCwd,
+        readOnlyMode: opts.readOnlyMode,
+        error: safeExitErr,
+      };
+    }
+
     if (st.rootState === "working") {
       sawWorkingTransition = true;
       restingStreak = 0;
