@@ -1076,6 +1076,36 @@ console.log("{}");
     assert.equal(rWait2.replyMarkdown, "Winning remote answer");
     assert.equal(getPeerRequestResult(remoteRaceAsk.requestId, { env }).replyMarkdown, "Winning remote answer");
 
+    // 3e. Transient post-delivery `captureBlock` failure MUST retry cleanly with exactly ONE submission!
+    let transientSubmits = 0;
+    let postSubmitCaptures = 0;
+    let transientReqId = "";
+    remoteRex.onSubmit = (_bid, text) => {
+      transientSubmits++;
+      transientReqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+    };
+    remoteRex.captureBlock = (bid, cOpts) => {
+      if (bid === "block:remote-claude" && transientReqId) {
+        postSubmitCaptures++;
+        if (postSubmitCaptures === 1) {
+          throw new Error("ECONNRESET capture socket dropped");
+        }
+        return `${buildQuestionEndMarker(transientReqId)}\nRecovered after capture glitch\n${buildReplySentinel(transientReqId)}\n❯ `;
+      }
+      return origCapture(bid, cOpts);
+    };
+    const recoveredAsk = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Recover from capture reset",
+      cwdFilter: "/srv/remote/project",
+      waitReplyMs: 5000,
+      env,
+    });
+    remoteRex.captureBlock = origCapture;
+    assert.equal(transientSubmits, 1, "capture recovery must not resubmit prompt");
+    assert.equal(recoveredAsk.status, "completed");
+    assert.equal(recoveredAsk.replyMarkdown, "Recovered after capture glitch");
+
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
     let capturedEnvelope = "";
@@ -2077,6 +2107,43 @@ if (args.includes("whoami")) {
     const twoProcAfter = getPeerRequestResult(twoProcId, { env });
     assert.equal(twoProcAfter.status, "completed");
     assert.equal(twoProcAfter.replyMarkdown, "Two-process reply preserved");
+
+    // 5h2. On wait timeout, if another waiter saved `blocked` or `failed`, `waitForPeerRequest`
+    //      MUST return that winning terminal status + diagnostic (agreeing with `getPeerRequestResult`)!
+    for (const termStatus of ["blocked", "failed"] as const) {
+      const termAsk = await askPeer(localRex, registry, {
+        target: "block:peer-mcp",
+        prompt: `Concurrent ${termStatus} test`,
+        noWait: true,
+        env,
+      });
+      const baseRec = readRequestRecord(termAsk.requestId, env)!;
+      const tmr = setTimeout(() => {
+        saveRequestRecord(
+          {
+            ...baseRec,
+            status: termStatus,
+            blockedKind: termStatus === "blocked" ? "permission" : null,
+            error: `Concurrent ${termStatus} reason`,
+          },
+          env,
+        );
+      }, 150);
+      let waitedTerm;
+      try {
+        waitedTerm = await waitForPeerRequest(localRex, registry, termAsk.requestId, {
+          waitMs: 500,
+          env,
+        });
+      } finally {
+        clearTimeout(tmr);
+      }
+      const fetchedTerm = getPeerRequestResult(termAsk.requestId, { env });
+      assert.equal(waitedTerm.status, termStatus);
+      assert.equal(fetchedTerm.status, termStatus);
+      assert.equal(waitedTerm.error, `Concurrent ${termStatus} reason`);
+      assert.equal(waitedTerm.resumeCommand, undefined);
+    }
 
     // 5i. MCP `spawn_agent` with `split: "right"` preserves the local split anchor when a host label
     //     resolves to the local Rex instance, while a genuinely remote host still refuses local split!

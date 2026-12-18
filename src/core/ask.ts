@@ -551,6 +551,31 @@ export async function waitForPeerRequest(
   });
 }
 
+function formatStoredOutcome(
+  record: PeerRequestRecord,
+  readOnlyMode: AskOutcome["readOnlyMode"],
+  redact?: boolean,
+): AskOutcome {
+  if (record.status === "completed" && record.replyMarkdown !== undefined) {
+    return formatCompletedOutcome(record, readOnlyMode, redact);
+  }
+  return {
+    requestId: record.requestId,
+    status: record.status,
+    targetBlockId: record.targetBlockId,
+    targetHarness: record.targetHarness,
+    targetCwd: record.targetCwd,
+    readOnlyMode,
+    fidelity: record.fidelity,
+    blockedKind: record.blockedKind,
+    error: sanitizeDiagnostic(record.error, redact),
+    resumeCommand:
+      record.status === "delivered" || record.status === "running" || record.status === "timed_out"
+        ? `rex-agents wait ${record.requestId} --for 180`
+        : undefined,
+  };
+}
+
 export function getPeerRequestResult(
   requestId: string,
   opts?: { redact?: boolean; env?: NodeJS.ProcessEnv },
@@ -560,23 +585,7 @@ export function getPeerRequestResult(
     throw new Error(`Unknown request_id "${requestId}"`);
   }
   const savedReadOnlyMode = record.readOnlyMode ?? "advisory";
-  if (record.status === "completed" && record.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(record, savedReadOnlyMode, opts?.redact);
-  }
-  return {
-    requestId: record.requestId,
-    status: record.status,
-    targetBlockId: record.targetBlockId,
-    targetHarness: record.targetHarness,
-    targetCwd: record.targetCwd,
-    readOnlyMode: savedReadOnlyMode,
-    blockedKind: record.blockedKind,
-    error: sanitizeDiagnostic(record.error, opts?.redact),
-    resumeCommand:
-      record.status === "delivered" || record.status === "running" || record.status === "timed_out"
-        ? `rex-agents wait ${record.requestId} --for 180`
-        : undefined,
-  };
+  return formatStoredOutcome(record, savedReadOnlyMode, opts?.redact);
 }
 
 function formatCompletedOutcome(
@@ -745,9 +754,17 @@ async function pollRequestUntilSettled(
         };
       }
       if ((isQuiescent || isNonOsc) && st.activeChildTasks.length === 0) {
-        const rawScreen = stripTerminalControls(
-          rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 }),
-        );
+        let rawScreen: string;
+        try {
+          rawScreen = stripTerminalControls(
+            rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 }),
+          );
+        } catch {
+          // Transient post-delivery capture failure: retry until deadline so the caller keeps
+          // its resumable request_id handle instead of losing it and re-submitting work.
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
         const sentinel = buildReplySentinel(record.requestId);
         const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
         const endMarker = buildQuestionEndMarker(record.requestId);
@@ -853,7 +870,13 @@ async function pollRequestUntilSettled(
           detected,
           {
             env: opts.env,
-            captureScreen: () => rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 }),
+            captureScreen: () => {
+              try {
+                return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });
+              } catch {
+                return "";
+              }
+            },
           },
         );
         if (refreshed.path && existsSync(refreshed.path)) {
@@ -946,18 +969,7 @@ async function pollRequestUntilSettled(
   }
 
   // Bounded wait window expired while peer is still working — atomically preserve any
-  // terminal result recorded concurrently by another waiter or process!
+  // terminal result (`completed`, `blocked`, or `failed`) recorded concurrently by another waiter!
   const winning = await saveRequestRecordAtomic({ ...record, status: "running" }, opts.env);
-  if (winning.status === "completed" && winning.replyMarkdown !== undefined) {
-    return formatCompletedOutcome(winning, opts.readOnlyMode, opts.redact);
-  }
-  return {
-    requestId: winning.requestId,
-    status: "running",
-    targetBlockId: winning.targetBlockId,
-    targetHarness: winning.targetHarness,
-    targetCwd: winning.targetCwd,
-    readOnlyMode: opts.readOnlyMode,
-    resumeCommand: `rex-agents wait ${winning.requestId} --for 180`,
-  };
+  return formatStoredOutcome(winning, opts.readOnlyMode, opts.redact);
 }
