@@ -9,7 +9,7 @@ import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./
 import { fanoutPeers } from "./core/fanout.js";
 import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
-import { closeLeasedPanes, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
+import { closeLeasedPanes, formatSanitizedError, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
 import { buildMcpClientConfigSnippet, runMcpStdioServer } from "./mcp/server.js";
 import { CliRexClient, isRexClientSameAsLocal, RexSandboxError } from "./rex/client.js";
 import {
@@ -718,15 +718,24 @@ async function main(): Promise<void> {
         let kept = keep || outcome.status !== "completed";
         let cleanupWarning: string | undefined;
         if (!keep && outcome.status === "completed") {
-          const closed = await closeLeasedPanes(getRex(), { blockIds: [sp.blockId], skipIfBusy: true });
-          const isGone =
-            closed.closedBlocks.includes(sp.blockId) ||
-            closed.alreadyClosedBlocks.includes(sp.blockId);
-          if (!isGone) {
+          try {
+            const closed = await closeLeasedPanes(getRex(), {
+              blockIds: [sp.blockId],
+              skipIfBusy: true,
+              registry,
+            });
+            const isGone =
+              closed.closedBlocks.includes(sp.blockId) ||
+              closed.alreadyClosedBlocks.includes(sp.blockId);
+            if (!isGone) {
+              kept = true;
+              cleanupWarning =
+                closed.skipped.find((s) => s.blockId === sp.blockId)?.reason ??
+                "Pane remained open after cleanup attempt.";
+            }
+          } catch (err: unknown) {
             kept = true;
-            cleanupWarning =
-              closed.skipped.find((s) => s.blockId === sp.blockId)?.reason ??
-              "Pane remained open after cleanup attempt.";
+            cleanupWarning = `Cleanup failed (pane retained): ${formatSanitizedError(err, redact)}`;
           }
         }
         if (jsonOut) {

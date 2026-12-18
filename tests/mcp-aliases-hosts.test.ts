@@ -1319,6 +1319,39 @@ console.log("{}");
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
 
+    // 3j-2. Two-turn `working` precedence: while later turn B stays `working` throughout, `wait(A)`
+    // MUST still recover A's marked answer from the screen instead of returning `running`!
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\n\nTurn A answer while B working.\n${buildReplySentinel(reqId)}\n[Turn B actively working]\n`,
+      );
+    };
+    const turnAWhileBWorkingReq = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Turn A before B starts working",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "working", msg: "Turn B running" },
+      { id: "child-b", owner: { pid: 9001, name: "claude" }, state: "working", title: "Turn B subtask" },
+    ]);
+    const turnAWhileBWorkingWait = await waitForPeerRequest(
+      remoteRex,
+      registry,
+      turnAWhileBWorkingReq.requestId,
+      { waitMs: 4000, env },
+    );
+    assert.equal(turnAWhileBWorkingWait.status, "completed");
+    assert.equal(turnAWhileBWorkingWait.replyMarkdown, "Turn A answer while B working.");
+    assert.equal(getPeerRequestResult(turnAWhileBWorkingReq.requestId, { env }).status, "completed");
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
+
     // 3k. Confirmed remote process exit (`last_exit: 1`, no foreground, empty OSC records) in a
     // retained pane: (1) recovers a complete reply if markers are visible, (2) records `failed` if
     // markers are absent, and (3) stays resumable across a transient capture error!
@@ -2779,6 +2812,93 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     assert.equal(busyCleanupPayload.kept, true);
     assert.match(busyCleanupPayload.cleanupWarning ?? "", /currently busy/);
     assert.equal(closeCallsDuringBusyCleanup, 0, "auto-cleanup must make zero close calls on busy panes");
+
+    // 5b-3. Non-OSC pane (Aider) showing a screen approval prompt MUST be preserved by `skipIfBusy: true`!
+    const aiderApprovalLease = await createPreSpawnLease(
+      {
+        hostId: localRex.who.host_id,
+        serverInstanceId: localRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "aider",
+        cwd,
+        ownerBlockId: "block:caller-1",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      aiderApprovalLease.leaseId,
+      {
+        status: "active",
+        blockId: "block:aider-approval",
+        spawnedPid: process.pid,
+        spawnedStartSig: getProcessStartSignature(process.pid),
+      },
+      env,
+    );
+    localRex.processes.set("block:aider-approval", {
+      foreground: { pid: process.pid, name: "aider", cwd },
+    });
+    localRex.statuses.set("block:aider-approval", []);
+    localRex.screens.set("block:aider-approval", "Apply these edits? (Y)es/(N)o");
+    const closedBeforeAider = localRex.closedBlocks.length;
+    const aiderBusyClose = await closeLeasedPanes(localRex, {
+      blockIds: ["block:aider-approval"],
+      skipIfBusy: true,
+      env,
+    });
+    assert.equal(aiderBusyClose.closedBlocks.length, 0);
+    assert.equal(localRex.closedBlocks.length, closedBeforeAider);
+    assert.match(aiderBusyClose.skipped[0]?.reason ?? "", /dialog_blocked/);
+    assert.equal(listActiveLeases({ blockId: "block:aider-approval" }, env).length, 1);
+
+    // 5b-4. Cleanup `whoami()` connection failure after a completed ephemeral MCP ask MUST still
+    // return `isError: false`, the completed answer, `requestId`, `kept: true`, and `cleanupWarning`!
+    const origWhoami = localRex.whoami.bind(localRex);
+    let failWhoamiOnCleanup = false;
+    localRex.whoami = () => {
+      if (failWhoamiOnCleanup) {
+        throw new Error("dial unix /tmp/rex.sock: connection refused during cleanup");
+      }
+      return origWhoami();
+    };
+    localRex.onOpenWindow = () => {
+      attachClaudePane(localRex, {
+        blockId: "block:ephem-whoami-fail",
+        windowId: "window:ephem-whoami-fail",
+        pid: process.pid,
+        cwd,
+        state: "idle",
+        screen: "❯ ",
+      });
+      return { window_id: "window:ephem-whoami-fail", block_ids: ["block:ephem-whoami-fail"] };
+    };
+    localRex.onSubmit = (_blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      const dropPath = join(stateDir, "replies", `${reqId}.md`);
+      writeFileSync(
+        dropPath,
+        `Answer preserved despite cleanup whoami failure\n${buildReplySentinel(reqId)}\n`,
+        "utf8",
+      );
+      failWhoamiOnCleanup = true;
+    };
+    const whoamiFailAsk = await ephemDispatch({
+      jsonrpc: "2.0",
+      id: 721,
+      method: "tools/call",
+      params: { name: "ask_agent", arguments: { target: "new:claude", prompt: "Succeed before cleanup disconnect" } },
+    });
+    localRex.whoami = origWhoami;
+    assert.equal((whoamiFailAsk?.result as { isError: boolean }).isError, false);
+    const whoamiFailPayload = JSON.parse(
+      (whoamiFailAsk?.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { status: string; requestId?: string; replyMarkdown?: string; kept: boolean; cleanupWarning?: string };
+    assert.equal(whoamiFailPayload.status, "completed");
+    assert.ok(whoamiFailPayload.requestId);
+    assert.equal(whoamiFailPayload.replyMarkdown, "Answer preserved despite cleanup whoami failure");
+    assert.equal(whoamiFailPayload.kept, true);
+    assert.match(whoamiFailPayload.cleanupWarning ?? "", /Cleanup failed/);
 
     // 5c. Confirmed-absent pane (`no such block`) during ephemeral cleanup reports `kept: false` with no warning!
     localRex.onOpenWindow = () => {

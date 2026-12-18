@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { inspect } from "node:util";
-import type { AdapterRegistry } from "../adapters/registry.js";
+import { AdapterRegistry } from "../adapters/registry.js";
 import { getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
@@ -764,6 +764,7 @@ export async function closeLeasedPanes(
     onlyMine?: boolean;
     includeNeedsHuman?: boolean;
     skipIfBusy?: boolean;
+    registry?: AdapterRegistry;
     env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<{
@@ -895,6 +896,21 @@ export async function closeLeasedPanes(
             reason: `Pane is currently busy (${st.rootState}${st.activeChildTasks.length > 0 ? `, ${st.activeChildTasks.length} active child task(s)` : ""}); preserving pane`,
           });
           continue;
+        }
+        const effectiveRegistry =
+          opts.registry ?? new AdapterRegistry(undefined, { loadUserDeclarative: false });
+        const adapter = effectiveRegistry.get(lease.harness);
+        if (adapter) {
+          const screen = rex.captureBlock(blockId, { trim: true, maxChars: 6000 });
+          const modes = rex.getBlockModes(blockId);
+          const classified = adapter.classifyScreen(screen, modes);
+          if (classified.state === "working" || classified.state === "dialog_blocked") {
+            skipped.push({
+              blockId,
+              reason: `Pane is currently busy (${classified.state}${classified.reason ? `: ${classified.reason}` : ""}); preserving pane`,
+            });
+            continue;
+          }
         }
       }
       rex.closeBlock(blockId);

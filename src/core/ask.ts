@@ -986,8 +986,9 @@ async function pollRequestUntilSettled(
       restingStreak >= 2;
 
     // 0. Remote Rex server completion: local reply drop files & JSONL logs aren't on the remote machine,
-    // so require verifiable turn evidence (standalone reply sentinel after the prompt, or a verified
-    // working -> resting OSC transition with changed screen). Never complete an unchanged idle pane on a timer.
+    // so require verifiable turn evidence (both request-specific end marker and standalone reply sentinel).
+    // Check on every poll (even while a later turn is working) so a later turn never hides or scrolls away
+    // an already-completed reply for this request. Never complete an unchanged idle pane on a timer.
     if (record.isRemoteServer) {
       const isFreshOscError =
         sawWorkingTransition ||
@@ -995,79 +996,77 @@ async function pollRequestUntilSettled(
           (record.preSendStatus.rootState !== "error" ||
             st.rootMessage !== record.preSendStatus.rootMessage ||
             (Boolean(st.rootUpdatedAt) && st.rootUpdatedAt !== record.preSendStatus.updatedAt)));
-      if ((isQuiescent || isNonOsc) && st.activeChildTasks.length === 0) {
-        const extracted = tryExtractRemoteScreenReply(rex, record);
-        if (extracted.kind === "transient_error") {
-          // Transient post-delivery capture failure: retry until deadline so the caller keeps
-          // its resumable request_id handle instead of losing it and re-submitting work.
-          await new Promise((r) => setTimeout(r, 450));
-          continue;
-        }
+      const extracted = tryExtractRemoteScreenReply(rex, record);
+      if (extracted.kind === "transient_error") {
+        // Transient post-delivery capture failure: retry until deadline so the caller keeps
+        // its resumable request_id handle instead of losing it and re-submitting work.
+        await new Promise((r) => setTimeout(r, 450));
+        continue;
+      }
 
-        // Remote completion strictly requires BOTH the current request's post-prompt start boundary
-        // AND its standalone reply sentinel. Checking request-specific markers BEFORE attributing a
-        // pane-wide OSC error ensures a later turn's error never hides an earlier turn's complete reply.
-        if (extracted.kind === "truncated") {
-          const safeTruncErr = sanitizeDiagnostic(
-            `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
-            opts.redact,
-          );
-          record = {
-            ...record,
-            status: "failed",
-            fidelity: "screen_advisory",
-            error: safeTruncErr,
-          };
-          record = await saveRequestRecordAtomic(record, opts.env);
-          if (record.status === "completed" && record.replyMarkdown !== undefined) {
-            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-          }
-          return {
-            requestId: record.requestId,
-            status: "failed",
-            targetBlockId: record.targetBlockId,
-            targetHarness: record.targetHarness,
-            targetCwd: record.targetCwd,
-            readOnlyMode: opts.readOnlyMode,
-            fidelity: "screen_advisory",
-            error: safeTruncErr,
-          };
-        }
-        if (extracted.kind === "completed") {
-          record = {
-            ...record,
-            status: "completed",
-            fidelity: "screen_advisory",
-            replyMarkdown: extracted.replyMarkdown,
-          };
-          record = await saveRequestRecordAtomic(record, opts.env);
+      // Remote completion strictly requires BOTH the current request's post-prompt start boundary
+      // AND its standalone reply sentinel. Checking request-specific markers BEFORE attributing a
+      // pane-wide OSC error ensures a later turn's error never hides an earlier turn's complete reply.
+      if (extracted.kind === "truncated") {
+        const safeTruncErr = sanitizeDiagnostic(
+          `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+          opts.redact,
+        );
+        record = {
+          ...record,
+          status: "failed",
+          fidelity: "screen_advisory",
+          error: safeTruncErr,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        if (record.status === "completed" && record.replyMarkdown !== undefined) {
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
         }
+        return {
+          requestId: record.requestId,
+          status: "failed",
+          targetBlockId: record.targetBlockId,
+          targetHarness: record.targetHarness,
+          targetCwd: record.targetCwd,
+          readOnlyMode: opts.readOnlyMode,
+          fidelity: "screen_advisory",
+          error: safeTruncErr,
+        };
+      }
+      if (extracted.kind === "completed") {
+        record = {
+          ...record,
+          status: "completed",
+          fidelity: "screen_advisory",
+          replyMarkdown: extracted.replyMarkdown,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+      }
 
-        if (st.rootState === "error" && isFreshOscError && isQuiescent) {
-          const safeOscErr = sanitizeDiagnostic(
-            `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
-            opts.redact,
-          );
-          record = {
-            ...record,
-            status: "failed",
-            error: safeOscErr,
-          };
-          record = await saveRequestRecordAtomic(record, opts.env);
-          if (record.status === "completed" && record.replyMarkdown !== undefined) {
-            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-          }
-          return {
-            requestId: record.requestId,
-            status: "failed",
-            targetBlockId: record.targetBlockId,
-            targetHarness: record.targetHarness,
-            targetCwd: record.targetCwd,
-            readOnlyMode: opts.readOnlyMode,
-            error: safeOscErr,
-          };
+      if (st.rootState === "error" && isFreshOscError && isQuiescent && st.activeChildTasks.length === 0) {
+        const safeOscErr = sanitizeDiagnostic(
+          `Target ${record.targetBlockId} (${record.targetHarness}) reported OSC 7501 error: ${st.rootMessage || "turn failed"}`,
+          opts.redact,
+        );
+        record = {
+          ...record,
+          status: "failed",
+          error: safeOscErr,
+        };
+        record = await saveRequestRecordAtomic(record, opts.env);
+        if (record.status === "completed" && record.replyMarkdown !== undefined) {
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
         }
+        return {
+          requestId: record.requestId,
+          status: "failed",
+          targetBlockId: record.targetBlockId,
+          targetHarness: record.targetHarness,
+          targetCwd: record.targetCwd,
+          readOnlyMode: opts.readOnlyMode,
+          error: safeOscErr,
+        };
       }
       await new Promise((r) => setTimeout(r, 450));
       continue;

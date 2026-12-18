@@ -53,6 +53,7 @@ export interface FanoutResult {
   windowId?: string;
   keptPanes: string[];
   closedPanes: string[];
+  cleanupWarning?: string;
   advisory?: string;
   results: FanoutPeerOutcome[];
 }
@@ -344,6 +345,7 @@ export async function fanoutPeers(
 
   const closedPanes: string[] = [];
   const keptPanes: string[] = [];
+  let cleanupWarning: string | undefined;
 
   if (opts.keepPanes) {
     for (const r of results) {
@@ -359,17 +361,23 @@ export async function fanoutPeers(
     keptPanes.push(...failedBlocks);
 
     if (cleanCompletedBlocks.length > 0) {
-      const closed = await closeLeasedPanes(rex, {
-        blockIds: cleanCompletedBlocks,
-        skipIfBusy: true,
-        env,
-      });
-      closedPanes.push(...closed.closedBlocks, ...closed.alreadyClosedBlocks);
-      const alreadyClosedSet = new Set(closed.alreadyClosedBlocks);
-      for (const sk of closed.skipped) {
-        if (!alreadyClosedSet.has(sk.blockId)) {
-          keptPanes.push(sk.blockId);
+      try {
+        const closed = await closeLeasedPanes(rex, {
+          blockIds: cleanCompletedBlocks,
+          skipIfBusy: true,
+          registry,
+          env,
+        });
+        closedPanes.push(...closed.closedBlocks, ...closed.alreadyClosedBlocks);
+        const alreadyClosedSet = new Set(closed.alreadyClosedBlocks);
+        for (const sk of closed.skipped) {
+          if (!alreadyClosedSet.has(sk.blockId)) {
+            keptPanes.push(sk.blockId);
+          }
         }
+      } catch (err: unknown) {
+        keptPanes.push(...cleanCompletedBlocks);
+        cleanupWarning = `Cleanup failed (panes retained): ${formatWorkerError(err, opts.redact !== false)}`;
       }
     }
   }
@@ -386,6 +394,7 @@ export async function fanoutPeers(
     windowId: sharedWindowId,
     keptPanes,
     closedPanes,
+    ...(cleanupWarning ? { cleanupWarning } : {}),
     advisory,
     results,
   };
