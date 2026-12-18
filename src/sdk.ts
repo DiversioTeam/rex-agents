@@ -3,13 +3,18 @@ import { createDeclarativeAdapter } from "./adapters/declarative.js";
 import {
   compareSemverDesc,
   extractProcessTokens,
+  getDangerousArgsEnvVar,
+  getUserConfigPath,
   isExecutableFile,
   listOpenFilesForProcessTree,
   matchProcessInHierarchy,
+  parseArgOverrideString,
+  resolveDangerousModeFlags,
   resolveHarnessBinary,
 } from "./adapters/helpers.js";
 import type {
   BlockInspectionSnapshot,
+  DangerousModeCapability,
   DeclarativeAdapterManifest,
   DetectedHarness,
   HarnessAdapter,
@@ -79,14 +84,19 @@ export {
   compareSemverDesc,
   createDeclarativeAdapter,
   extractProcessTokens,
+  getDangerousArgsEnvVar,
+  getUserConfigPath,
   isExecutableFile,
   listOpenFilesForProcessTree,
   matchProcessInHierarchy,
+  parseArgOverrideString,
+  resolveDangerousModeFlags,
   resolveHarnessBinary,
 };
 
 export type {
   BlockInspectionSnapshot,
+  DangerousModeCapability,
   DeclarativeAdapterManifest,
   DetectedHarness,
   HarnessAdapter,

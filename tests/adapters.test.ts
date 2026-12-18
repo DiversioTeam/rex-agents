@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { agyAdapter } from "../src/adapters/agy.js";
 import { aiderAdapter } from "../src/adapters/aider.js";
@@ -10,7 +11,8 @@ import { codexAdapter } from "../src/adapters/codex.js";
 import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
 import { opencodeAdapter } from "../src/adapters/opencode.js";
 import { piAdapter } from "../src/adapters/pi.js";
-import { compareSemverDesc, verifyAdapterConformance } from "../src/sdk.js";
+import { compareSemverDesc, parseArgOverrideString, resolveDangerousModeFlags, verifyAdapterConformance } from "../src/sdk.js";
+import { detectPrivilegePosture } from "../src/security/policy.js";
 
 const zshSnapshot = {
   blockId: "block:zsh",
@@ -286,4 +288,182 @@ test("OpenCode, Aider, and Declarative JSON adapters pass conformance", () => {
     nonMatchingProcessSnapshot: zshSnapshot,
     readyScreenSample: "goose> \n",
   });
+});
+
+test("Dangerous mode emits explicit per-harness flags only when opted in and supports env/config overrides", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "rex-agents-dangerous-"));
+  try {
+    const fakeBinDir = join(tmp, "bin");
+    mkdirSync(fakeBinDir, { recursive: true });
+    for (const name of ["claude", "codex", "agy", "pi", "opencode", "aider", "goose"]) {
+      const p = join(fakeBinDir, name);
+      writeFileSync(p, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    }
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: fakeBinDir,
+      XDG_CONFIG_HOME: join(tmp, "xdg-empty"),
+      CLAUDE_CLI_PATH: join(fakeBinDir, "claude"),
+      CODEX_CLI_PATH: join(fakeBinDir, "codex"),
+      AGY_CLI_PATH: join(fakeBinDir, "agy"),
+      PI_CLI_PATH: join(fakeBinDir, "pi"),
+      OPENCODE_CLI_PATH: join(fakeBinDir, "opencode"),
+      AIDER_CLI_PATH: join(fakeBinDir, "aider"),
+    };
+
+    const expectations: Array<{
+      adapter: typeof claudeAdapter;
+      expectedInteractive: string[];
+      expectedHeadless: string[];
+    }> = [
+      { adapter: claudeAdapter, expectedInteractive: ["--dangerously-skip-permissions"], expectedHeadless: ["--dangerously-skip-permissions"] },
+      { adapter: codexAdapter, expectedInteractive: ["--dangerously-bypass-approvals-and-sandbox"], expectedHeadless: ["--dangerously-bypass-approvals-and-sandbox"] },
+      { adapter: agyAdapter, expectedInteractive: ["--dangerously-skip-permissions"], expectedHeadless: ["--dangerously-skip-permissions"] },
+      { adapter: piAdapter, expectedInteractive: ["--approve"], expectedHeadless: ["--approve"] },
+      { adapter: opencodeAdapter, expectedInteractive: [], expectedHeadless: [] },
+      { adapter: aiderAdapter, expectedInteractive: ["--yes-always"], expectedHeadless: ["--yes-always"] },
+    ];
+
+    for (const { adapter, expectedInteractive, expectedHeadless } of expectations) {
+      const defPlan = adapter.buildInteractiveLaunch({
+        cwd: tmp,
+        permissionProfile: "default",
+        subagentPolicy: "allow",
+        env: baseEnv,
+      });
+      assert.equal(defPlan.dangerousModeApplied, false, `${adapter.id} default must not enable dangerous mode`);
+      assert.deepEqual(defPlan.dangerousFlagsUsed, []);
+
+      const roPlan = adapter.buildInteractiveLaunch({
+        cwd: tmp,
+        permissionProfile: "read-only",
+        subagentPolicy: "allow",
+        env: baseEnv,
+      });
+      assert.equal(roPlan.dangerousModeApplied, false, `${adapter.id} read-only must not enable dangerous mode`);
+
+      const dangerPlan = adapter.buildInteractiveLaunch({
+        cwd: tmp,
+        permissionProfile: "dangerous",
+        subagentPolicy: "allow",
+        env: baseEnv,
+      });
+      assert.deepEqual(dangerPlan.dangerousFlagsUsed, expectedInteractive);
+      assert.equal(dangerPlan.dangerousModeApplied, expectedInteractive.length > 0);
+      for (const flag of expectedInteractive) {
+        assert.ok(dangerPlan.command.includes(flag), `${adapter.id} interactive must include ${flag}`);
+      }
+
+      if (adapter.buildHeadlessExec) {
+        const hDanger = adapter.buildHeadlessExec({
+          cwd: tmp,
+          prompt: "hello",
+          permissionProfile: "dangerous",
+          subagentPolicy: "allow",
+          env: baseEnv,
+        });
+        assert.deepEqual(hDanger.dangerousFlagsUsed, expectedHeadless);
+        assert.equal(hDanger.dangerousModeApplied, expectedHeadless.length > 0);
+        for (const flag of expectedHeadless) {
+          assert.ok(hDanger.args.includes(flag), `${adapter.id} headless must include ${flag}`);
+        }
+        if (adapter.id === "aider") {
+          assert.equal(hDanger.args.includes("ask"), false, "aider dangerous headless must not force ask mode");
+        }
+      }
+    }
+
+    // Declarative JSON adapter supports dangerousArgs & dangerousHeadlessArgs
+    const goose = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "goose",
+      displayName: "Goose CLI",
+      binaryNames: ["goose"],
+      dangerousArgs: ["--auto-approve"],
+      dangerousHeadlessArgs: ["--auto-approve", "--no-confirm"],
+      headless: { args: ["run"], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const gInt = goose.buildInteractiveLaunch({
+      cwd: tmp,
+      permissionProfile: "dangerous",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.deepEqual(gInt.dangerousFlagsUsed, ["--auto-approve"]);
+    const gHead = goose.buildHeadlessExec!({
+      cwd: tmp,
+      prompt: "test",
+      permissionProfile: "dangerous",
+      subagentPolicy: "allow",
+      env: baseEnv,
+    });
+    assert.deepEqual(gHead.dangerousFlagsUsed, ["--auto-approve", "--no-confirm"]);
+
+    // Override precedence: env var > mode-0600 config.json > default; world-writable config ignored
+    const xdgDir = join(tmp, "xdg");
+    mkdirSync(join(xdgDir, "rex-agents"), { recursive: true, mode: 0o700 });
+    const cfgPath = join(xdgDir, "rex-agents", "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({ dangerousArgs: { claude: ["--permission-mode", "bypassPermissions"], opencode: ["--auto-allow"] } }),
+      { mode: 0o600 },
+    );
+    const fromCfg = resolveDangerousModeFlags({
+      adapterId: "claude",
+      defaultFlags: ["--dangerously-skip-permissions"],
+      env: { XDG_CONFIG_HOME: xdgDir },
+    });
+    assert.equal(fromCfg.source, "user_config");
+    assert.deepEqual(fromCfg.flags, ["--permission-mode", "bypassPermissions"]);
+
+    const fromEnv = resolveDangerousModeFlags({
+      adapterId: "claude",
+      defaultFlags: ["--dangerously-skip-permissions"],
+      env: {
+        XDG_CONFIG_HOME: xdgDir,
+        REX_AGENTS_DANGEROUS_ARGS_CLAUDE: '["--custom-flag","--no-prompt"]',
+      },
+    });
+    assert.equal(fromEnv.source, "env_override");
+    assert.deepEqual(fromEnv.flags, ["--custom-flag", "--no-prompt"]);
+    assert.deepEqual(parseArgOverrideString('--mode "full auto" --yes'), ["--mode", "full auto", "--yes"]);
+
+    // World-writable config.json is ignored for security
+    chmodSync(cfgPath, 0o666);
+    const ignoredUnsafe = resolveDangerousModeFlags({
+      adapterId: "claude",
+      defaultFlags: ["--dangerously-skip-permissions"],
+      env: { XDG_CONFIG_HOME: xdgDir },
+    });
+    assert.equal(ignoredUnsafe.source, "default");
+    assert.deepEqual(ignoredUnsafe.flags, ["--dangerously-skip-permissions"]);
+
+    // Privilege detector recognizes --yes-always and --sandbox=danger-full-access
+    assert.equal(detectPrivilegePosture(["aider", "--yes-always"]), "bypass");
+    assert.equal(detectPrivilegePosture(["codex", "--sandbox=danger-full-access"]), "bypass");
+
+    // CLI surfaces effective dangerousMode in `adapters --json` and rejects conflicting flags
+    const cliPath = resolve("dist/src/cli.js");
+    const adaptersRun = spawnSync(process.execPath, [cliPath, "adapters", "--json"], {
+      env: { ...baseEnv, REX_AGENTS_DANGEROUS_ARGS_OPENCODE: "--auto-yes" },
+      encoding: "utf8",
+    });
+    assert.equal(adaptersRun.status, 0, adaptersRun.stderr);
+    const parsedAdapters = JSON.parse(adaptersRun.stdout) as {
+      adapters: Array<{ id: string; capabilities: { dangerousMode: { interactiveFlags: string[]; source: string } } }>;
+    };
+    const oc = parsedAdapters.adapters.find((a) => a.id === "opencode");
+    assert.ok(oc);
+    assert.deepEqual(oc.capabilities.dangerousMode.interactiveFlags, ["--auto-yes"]);
+    assert.equal(oc.capabilities.dangerousMode.source, "env_override");
+
+    const conflictRun = spawnSync(
+      process.execPath,
+      [cliPath, "fanout", "--harnesses", "claude", "--read-only", "--dangerous", "hi"],
+      { env: baseEnv, encoding: "utf8" },
+    );
+    assert.notEqual(conflictRun.status, 0);
+    assert.match(conflictRun.stderr, /Cannot combine --dangerous with --read-only/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

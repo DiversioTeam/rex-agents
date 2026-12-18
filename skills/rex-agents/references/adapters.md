@@ -1,15 +1,36 @@
 # Built-In Harness Adapters & Capabilities (`rex-agents`)
 
-Run `rex-agents adapters` or `rex-agents doctor` at any time to inspect which harnesses are installed on the current machine.
+Run `rex-agents adapters` (or `rex-agents adapters --json`) or `rex-agents doctor` at any time to inspect installed harnesses, exact capabilities, and effective `--dangerous` mode flags on the current machine.
 
-| Adapter ID | Display Name | OSC 7501 Status | Structured Transcript | Headless Mode | Enforced `--read-only` on Spawn/Headless | Subagents |
-| --- | --- | --- | --- | --- | --- | --- |
-| `claude` | Claude Code | Native | JSONL (`~/.claude/projects/*/<uuid>.jsonl`) | `claude -p --output-format json` | Yes (`--permission-mode plan --disallowedTools Edit,Write,NotebookEdit`) | Yes (`Agent`) |
-| `codex` | Codex | Native | JSONL (`~/.codex/sessions/.../rollout-*.jsonl`, root-thread filtered) | `codex exec --json -` | Yes (`-s read-only` / `--sandbox read-only`) | Yes |
-| `agy` | Antigravity CLI | Native | Dual JSONL (`transcript.jsonl` + `transcript_full.jsonl` dereferencing) | `agy --output-format json -p` | Yes (`--mode plan`) | Yes (`invoke_subagent`) |
-| `pi` | Pi (`@earendil-works/pi-coding-agent`) | Native (`1.7+`) | Tree JSONL (`parentId` active-leaf walk) + optional Pi registry extension | `pi -p --no-session` | Yes (`--tools read,grep,find,ls --exclude-tools edit,write,bash`) | Yes (`pi-subagents`) |
-| `opencode` | OpenCode | Native | Uses reply-file drop contract | `opencode run --format json` | Advisory | Yes |
-| `aider` | Aider | None (screen classifier) | Shared markdown (uses reply-file drop contract) | `aider --no-auto-commits --chat-mode ask --message` | Advisory (`--chat-mode ask --no-auto-commits`) | No |
+| Adapter ID | Display Name | OSC 7501 Status | Structured Transcript | Headless Mode | Enforced `--read-only` | Autonomous `--dangerous` (Opt-In) | Subagents |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `claude` | Claude Code | Native | JSONL (`~/.claude/projects/*/<uuid>.jsonl`) | `claude -p --output-format json` | Yes (`--permission-mode plan --disallowedTools Edit,Write,NotebookEdit`) | `--dangerously-skip-permissions` | Yes (`Agent`) |
+| `codex` | Codex | Native | JSONL (`~/.codex/sessions/.../rollout-*.jsonl`, root-thread filtered) | `codex exec --json -` | Yes (`-s read-only` / `--sandbox read-only`) | `--dangerously-bypass-approvals-and-sandbox` | Yes |
+| `agy` | Antigravity CLI | Native | Dual JSONL (`transcript.jsonl` + `transcript_full.jsonl` dereferencing) | `agy --output-format json -p` | Yes (`--mode plan`) | `--dangerously-skip-permissions` | Yes (`invoke_subagent`) |
+| `pi` | Pi (`@earendil-works/pi-coding-agent`) | Native (`1.7+`) | Tree JSONL (`parentId` active-leaf walk) + optional Pi registry extension | `pi -p --no-session` | Yes (`--tools read,grep,find,ls --exclude-tools edit,write,bash`) | `--approve` (built-in tools already run without per-call prompts) | Yes (`pi-subagents`) |
+| `opencode` | OpenCode | Native | Uses reply-file drop contract | `opencode run --format json` | Advisory | Config / `REX_AGENTS_DANGEROUS_ARGS_OPENCODE` | Yes |
+| `aider` | Aider | None (screen classifier) | Shared markdown (uses reply-file drop contract) | `aider --no-auto-commits --message` | Advisory (`--chat-mode ask --no-auto-commits`) | `--yes-always` | No |
+
+## Overriding `--dangerous` Flags (Future-Proofing)
+
+Upstream CLIs occasionally rename autonomous-mode flags. You can override any harness's `--dangerous` flags immediately without upgrading `rex-agents` using either:
+
+1. **Environment variable (`REX_AGENTS_DANGEROUS_ARGS_<ID>`):**
+   ```bash
+   export REX_AGENTS_DANGEROUS_ARGS_CLAUDE="--permission-mode bypassPermissions"
+   export REX_AGENTS_DANGEROUS_ARGS_CODEX='["--sandbox","danger-full-access","-a","never"]'
+   ```
+2. **User config file (`~/.config/rex-agents/config.json`, mode `0600` — group/world-writable files are ignored):**
+   ```json
+   {
+     "dangerousArgs": {
+       "claude": ["--permission-mode", "bypassPermissions"],
+       "opencode": ["--your-future-flag"]
+     }
+   }
+   ```
+
+Run `rex-agents adapters --json` to confirm the resolved `dangerousMode.interactiveFlags`, `headlessFlags`, and `source` (`default` | `user_config` | `env_override`).
 
 ## Custom Declarative Adapters (Zero Code Required)
 
@@ -23,6 +44,9 @@ Any engineer can register an additional CLI harness locally without editing `@di
   "binaryNames": ["goose"],
   "envOverrideVar": "GOOSE_CLI_PATH",
   "interactiveArgs": ["session"],
+  "readOnlyArgs": [],
+  "dangerousArgs": ["--auto-approve"],
+  "dangerousModeSummary": "Auto-approves tool executions via `--auto-approve`.",
   "headless": {
     "args": ["run", "--text"],
     "promptMode": "last_arg",

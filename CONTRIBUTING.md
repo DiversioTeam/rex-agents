@@ -25,6 +25,8 @@ Create `~/.config/rex-agents/adapters/<id>.json` with `0600` permissions (`chmod
   "osc7501AppNames": ["goose"],
   "interactiveArgs": ["session"],
   "readOnlyArgs": [],
+  "dangerousArgs": ["--auto-approve"],
+  "dangerousModeSummary": "Auto-approves tool calls via `--auto-approve`.",
   "headless": {
     "args": ["run", "--text"],
     "promptMode": "last_arg",
@@ -99,7 +101,7 @@ Pick the closest existing adapter in `src/adapters/`:
    - Set `enforcesReadOnlyFlags: true` **only** if `buildInteractiveLaunch` and `buildHeadlessExec` pass real CLI flags that disable file mutations and arbitrary shell writes. Never rely on prompt prose alone while claiming `"enforced"`.
    - Set `sameCwdDisambiguation: "exact"` **only** when two panes in the exact same directory are guaranteed to resolve to distinct transcripts (via PID open file descriptors, self-registered UUID, or OSC 7577 UUID).
 3. **Never pass prompts or secrets via interactive `argv`:** Interactive `buildInteractiveLaunch` returns the command that boots the TUI to an idle prompt; `rex-agents` delivers the prompt afterward via stdin (`rex send --submit`) so prompt contents never leak into `ps` or saved Rex resume records.
-4. **Never propagate bypass flags:** Do not add `--dangerously-skip-permissions`, `--yolo`, or equivalent bypass flags in `buildInteractiveLaunch` or `buildHeadlessExec`.
+4. **Gate dangerous/bypass flags behind explicit `permissionProfile === "dangerous"`:** Never emit bypass flags (`--dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yes-always`, etc.) in `"default"` or `"read-only"` profiles, and never inherit a parent pane's bypass flags automatically. Declare `capabilities.dangerousMode` honestly and resolve flags through `resolveDangerousModeFlags(...)` so users can override them via `REX_AGENTS_DANGEROUS_ARGS_<ID>` or `~/.config/rex-agents/config.json` if upstream CLIs change flag names.
 5. **Synthetic test fixtures only:** Never commit real user session logs, company names, paths, or tokens in `tests/`.
 
 ### Step 4: Register & Run the Conformance Suite
@@ -110,10 +112,10 @@ Pick the closest existing adapter in `src/adapters/`:
 4. Run all checks locally:
 
 ```bash
-npm install
-npm run check
-npm test
-npm pack --dry-run
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm run check
+node scripts/check-tarball.mjs
+bash scripts/check-constraints.sh
 ```
 
 All tests must pass cleanly on Node 20+ before opening a pull request.

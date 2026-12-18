@@ -27,7 +27,10 @@ export interface FanoutPeerOutcome {
   status: string;
   blockId?: string;
   durationMs: number;
+  permissionProfile: PermissionProfile;
   readOnlyEnforced: boolean;
+  dangerousModeApplied: boolean;
+  dangerousFlagsUsed: readonly string[];
   replyMarkdown: string;
   framedReply: string;
   error?: string;
@@ -36,9 +39,11 @@ export interface FanoutPeerOutcome {
 export interface FanoutResult {
   fanoutId: string;
   mode: "pane" | "headless";
+  permissionProfile: PermissionProfile;
   windowId?: string;
   keptPanes: string[];
   closedPanes: string[];
+  advisory?: string;
   results: FanoutPeerOutcome[];
 }
 
@@ -96,7 +101,10 @@ export async function fanoutPeers(
           ok: res.ok,
           status: res.ok ? "completed" : "failed",
           durationMs: res.durationMs,
+          permissionProfile: res.permissionProfile,
           readOnlyEnforced: res.readOnlyEnforced,
+          dangerousModeApplied: res.dangerousModeApplied,
+          dangerousFlagsUsed: res.dangerousFlagsUsed,
           replyMarkdown: res.replyMarkdown,
           framedReply: res.framedReply,
           error: res.error,
@@ -107,6 +115,7 @@ export async function fanoutPeers(
     return {
       fanoutId,
       mode: "headless",
+      permissionProfile,
       keptPanes: [],
       closedPanes: [],
       results: runs,
@@ -119,6 +128,8 @@ export async function fanoutPeers(
     blockId?: string;
     windowId?: string;
     readOnlyEnforced: boolean;
+    dangerousModeApplied: boolean;
+    dangerousFlagsUsed: readonly string[];
     bootError?: string;
   }> = [];
 
@@ -187,11 +198,15 @@ export async function fanoutPeers(
         blockId: sp.blockId,
         windowId: sp.windowId ?? sharedWindowId,
         readOnlyEnforced: sp.readOnlyEnforced,
+        dangerousModeApplied: sp.dangerousModeApplied,
+        dangerousFlagsUsed: sp.dangerousFlagsUsed,
       });
     } catch (err: unknown) {
       spawned.push({
         harness: h,
         readOnlyEnforced: false,
+        dangerousModeApplied: false,
+        dangerousFlagsUsed: [],
         bootError: (err as Error).message,
       });
     }
@@ -208,7 +223,10 @@ export async function fanoutPeers(
           ok: false,
           status: "spawn_failed",
           durationMs: Date.now() - t0,
+          permissionProfile,
           readOnlyEnforced: entry.readOnlyEnforced,
+          dangerousModeApplied: entry.dangerousModeApplied,
+          dangerousFlagsUsed: entry.dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
           error: entry.bootError || "Failed to spawn pane",
@@ -233,7 +251,10 @@ export async function fanoutPeers(
           status: askRes.status,
           blockId: entry.blockId,
           durationMs: Date.now() - t0,
+          permissionProfile,
           readOnlyEnforced: entry.readOnlyEnforced,
+          dangerousModeApplied: entry.dangerousModeApplied,
+          dangerousFlagsUsed: entry.dangerousFlagsUsed,
           replyMarkdown: askRes.replyMarkdown ?? "",
           framedReply: askRes.framedReply ?? "",
           error: askRes.error,
@@ -246,7 +267,10 @@ export async function fanoutPeers(
           status: "failed",
           blockId: entry.blockId,
           durationMs: Date.now() - t0,
+          permissionProfile,
           readOnlyEnforced: entry.readOnlyEnforced,
+          dangerousModeApplied: entry.dangerousModeApplied,
+          dangerousFlagsUsed: entry.dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
           error: (err as Error).message,
@@ -278,12 +302,19 @@ export async function fanoutPeers(
     }
   }
 
+  const advisory =
+    permissionProfile === "default" && opts.harnesses.length >= 2
+      ? "Interactive write-capable fanout without --dangerous may pause on per-tool permission prompts. With explicit user consent, pass --dangerous (run `rex-agents adapters` to inspect per-harness flags)."
+      : undefined;
+
   return {
     fanoutId,
     mode: "pane",
+    permissionProfile,
     windowId: sharedWindowId,
     keptPanes,
     closedPanes,
+    advisory,
     results,
   };
 }

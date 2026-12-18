@@ -3,7 +3,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
-import { isShellProcessName, isSshForeground, matchProcessInHierarchy, resolveHarnessBinary } from "./helpers.js";
+import {
+  isShellProcessName,
+  isSshForeground,
+  matchProcessInHierarchy,
+  resolveDangerousModeFlags,
+  resolveHarnessBinary,
+} from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
   DetectedHarness,
@@ -105,6 +111,14 @@ export const claudeAdapter: HarnessAdapter = {
     sameCwdDisambiguation: "exact",
     enforcesReadOnlyFlags: true,
     enforcesSubagentFlags: true,
+    dangerousMode: {
+      supported: true,
+      enforced: true,
+      interactiveFlags: ["--dangerously-skip-permissions"],
+      headlessFlags: ["--dangerously-skip-permissions"],
+      summary: "Bypasses all interactive tool and permission prompts (`--dangerously-skip-permissions`).",
+      envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_CLAUDE",
+    },
     subagents: {
       supported: true,
       callerDelegationHint:
@@ -354,12 +368,23 @@ export const claudeAdapter: HarnessAdapter = {
 
     let readOnlyEnforced = false;
     let subagentPolicyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     const disallowed: string[] = [];
 
     if (opts.permissionProfile === "read-only") {
       args.push("--permission-mode", "plan");
       disallowed.push("Edit", "Write", "NotebookEdit");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "claude",
+        defaultFlags: this.capabilities.dangerousMode.interactiveFlags,
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     if (opts.subagentPolicy === "forbid") {
       disallowed.push("Agent", "Task");
@@ -374,6 +399,8 @@ export const claudeAdapter: HarnessAdapter = {
       sessionUuid,
       readOnlyEnforced,
       subagentPolicyEnforced,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
     };
   },
 
@@ -387,12 +414,23 @@ export const claudeAdapter: HarnessAdapter = {
 
     let readOnlyEnforced = false;
     let subagentPolicyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     const disallowed: string[] = [];
 
     if (opts.permissionProfile === "read-only") {
       args.push("--permission-mode", "plan");
       disallowed.push("Edit", "Write", "NotebookEdit");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "claude",
+        defaultFlags: this.capabilities.dangerousMode.headlessFlags,
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     if (opts.subagentPolicy === "forbid") {
       disallowed.push("Agent", "Task");
@@ -409,6 +447,8 @@ export const claudeAdapter: HarnessAdapter = {
       cwd: opts.cwd,
       readOnlyEnforced,
       subagentPolicyEnforced,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
       parseOutput(stdout, stderr, exitCode) {
         const trimmed = stdout.trim();
         try {

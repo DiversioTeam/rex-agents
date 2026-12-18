@@ -3,7 +3,16 @@ import type { RexBlockModes, RexBlockProcess, RexResumeRecord } from "../rex/cli
 import type { PaneSessionRegistration } from "../rex/state.js";
 
 export type SubagentPolicy = "allow" | "encourage" | "forbid";
-export type PermissionProfile = "read-only" | "default";
+export type PermissionProfile = "read-only" | "default" | "dangerous";
+
+export interface DangerousModeCapability {
+  supported: boolean;
+  enforced: boolean;
+  interactiveFlags: readonly string[];
+  headlessFlags: readonly string[];
+  summary: string;
+  envOverrideVar: string;
+}
 
 export interface HarnessCapabilities {
   interactiveTui: boolean;
@@ -13,6 +22,7 @@ export interface HarnessCapabilities {
   sameCwdDisambiguation: "exact" | "heuristic" | "none";
   enforcesReadOnlyFlags: boolean;
   enforcesSubagentFlags: boolean;
+  dangerousMode: DangerousModeCapability;
   subagents: {
     supported: boolean;
     callerDelegationHint: string;
@@ -94,6 +104,8 @@ export interface InteractiveLaunchPlan {
   sessionUuid?: string;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
+  dangerousModeApplied: boolean;
+  dangerousFlagsUsed: readonly string[];
 }
 
 export interface HeadlessExecOptions {
@@ -113,6 +125,8 @@ export interface HeadlessExecPlan {
   cwd: string;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
+  dangerousModeApplied: boolean;
+  dangerousFlagsUsed: readonly string[];
   parseOutput(stdout: string, stderr: string, exitCode: number): {
     ok: boolean;
     replyMarkdown: string;
@@ -162,6 +176,9 @@ export interface DeclarativeAdapterManifest {
   osc7501AppNames?: string[];
   interactiveArgs?: string[];
   readOnlyArgs?: string[];
+  dangerousArgs?: string[];
+  dangerousHeadlessArgs?: string[];
+  dangerousModeSummary?: string;
   headless?: {
     args: string[];
     promptMode: "last_arg" | "stdin";

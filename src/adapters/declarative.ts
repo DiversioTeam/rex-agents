@@ -1,5 +1,11 @@
 import { evaluateProgramStatusTree } from "../rex/osc.js";
-import { isSshForeground, matchProcessInHierarchy, resolveHarnessBinary } from "./helpers.js";
+import {
+  getDangerousArgsEnvVar,
+  isSshForeground,
+  matchProcessInHierarchy,
+  resolveDangerousModeFlags,
+  resolveHarnessBinary,
+} from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
   DeclarativeAdapterManifest,
@@ -30,6 +36,9 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
   const blockedRe = manifest.dialogBlockedRegex ? new RegExp(manifest.dialogBlockedRegex, "im") : null;
   const oscApps = new Set(manifest.osc7501AppNames ?? []);
   const binSet = new Set(manifest.binaryNames.map((b) => b.toLowerCase()));
+  const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
+  const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
+  const dangerousEnvVar = getDangerousArgsEnvVar(manifest.id);
 
   const adapter: HarnessAdapter = {
     id: manifest.id,
@@ -44,6 +53,18 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       sameCwdDisambiguation: "none",
       enforcesReadOnlyFlags: Boolean(manifest.readOnlyArgs && manifest.readOnlyArgs.length > 0),
       enforcesSubagentFlags: false,
+      dangerousMode: {
+        supported: true,
+        enforced: defaultDangerousInteractive.length > 0 || defaultDangerousHeadless.length > 0,
+        interactiveFlags: defaultDangerousInteractive,
+        headlessFlags: defaultDangerousHeadless,
+        summary:
+          manifest.dangerousModeSummary ??
+          (defaultDangerousInteractive.length > 0
+            ? `Passes manifest dangerousArgs (${defaultDangerousInteractive.join(" ")}); overridable via ${dangerousEnvVar}.`
+            : `No default dangerousArgs in manifest; configure dangerousArgs in JSON or ${dangerousEnvVar}.`),
+        envOverrideVar: dangerousEnvVar,
+      },
       subagents: {
         supported: Boolean(manifest.supportsSubagents),
         callerDelegationHint: "Delegate slow `rex-agents` queries to a worker/subagent when supported.",
@@ -117,14 +138,27 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
       const args = [...bin.prefixArgs, ...(manifest.interactiveArgs ?? [])];
       let readOnlyEnforced = false;
+      let dangerousModeApplied = false;
+      let dangerousFlagsUsed: string[] = [];
       if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
         args.push(...manifest.readOnlyArgs);
         readOnlyEnforced = true;
+      } else if (opts.permissionProfile === "dangerous") {
+        const resolved = resolveDangerousModeFlags({
+          adapterId: manifest.id,
+          defaultFlags: defaultDangerousInteractive,
+          env: opts.env,
+        });
+        args.push(...resolved.flags);
+        dangerousFlagsUsed = resolved.flags;
+        dangerousModeApplied = resolved.flags.length > 0;
       }
       return {
         command: [bin.executable, ...args],
         readOnlyEnforced,
         subagentPolicyEnforced: false,
+        dangerousModeApplied,
+        dangerousFlagsUsed,
       };
     },
   };
@@ -136,9 +170,20 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
       const args = [...bin.prefixArgs, ...hSpec.args];
       let readOnlyEnforced = false;
+      let dangerousModeApplied = false;
+      let dangerousFlagsUsed: string[] = [];
       if (opts.permissionProfile === "read-only" && manifest.readOnlyArgs?.length) {
         args.push(...manifest.readOnlyArgs);
         readOnlyEnforced = true;
+      } else if (opts.permissionProfile === "dangerous") {
+        const resolved = resolveDangerousModeFlags({
+          adapterId: manifest.id,
+          defaultFlags: defaultDangerousHeadless,
+          env: opts.env,
+        });
+        args.push(...resolved.flags);
+        dangerousFlagsUsed = resolved.flags;
+        dangerousModeApplied = resolved.flags.length > 0;
       }
       if (hSpec.promptMode === "last_arg") {
         args.push(opts.prompt);
@@ -150,6 +195,8 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         cwd: opts.cwd,
         readOnlyEnforced,
         subagentPolicyEnforced: false,
+        dangerousModeApplied,
+        dangerousFlagsUsed,
         parseOutput(stdout, stderr, exitCode) {
           const trimmed = stdout.trim();
           if (hSpec.outputFormat === "json_field" && hSpec.jsonField) {

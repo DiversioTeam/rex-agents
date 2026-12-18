@@ -42,8 +42,11 @@ export interface SpawnResult {
   windowId?: string;
   harness: string;
   cwd: string;
+  permissionProfile: PermissionProfile;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
+  dangerousModeApplied: boolean;
+  dangerousFlagsUsed: readonly string[];
   initialAskOutcome?: AskOutcome;
 }
 
@@ -323,8 +326,11 @@ export async function spawnPeerInRex(
     windowId: created.window_id,
     harness: adapter.id,
     cwd: targetCwd,
+    permissionProfile,
     readOnlyEnforced: plan.readOnlyEnforced,
     subagentPolicyEnforced: plan.subagentPolicyEnforced,
+    dangerousModeApplied: plan.dangerousModeApplied,
+    dangerousFlagsUsed: plan.dangerousFlagsUsed,
     initialAskOutcome,
   };
 }
@@ -333,8 +339,11 @@ export interface HeadlessRunResult {
   harness: string;
   ok: boolean;
   durationMs: number;
+  permissionProfile: PermissionProfile;
   readOnlyEnforced: boolean;
   subagentPolicyEnforced: boolean;
+  dangerousModeApplied: boolean;
+  dangerousFlagsUsed: readonly string[];
   sessionId?: string;
   replyMarkdown: string;
   framedReply: string;
@@ -372,11 +381,12 @@ export async function runHeadlessPeer(
   }
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
+  const effectiveProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
   const plan = adapter.buildHeadlessExec({
     cwd: targetCwd,
     prompt: opts.prompt,
     model: opts.model,
-    permissionProfile: opts.permissionProfile ?? "read-only",
+    permissionProfile: effectiveProfile,
     subagentPolicy: opts.subagentPolicy ?? "allow",
     env,
   });
@@ -437,8 +447,11 @@ export async function runHeadlessPeer(
         harness: adapter.id,
         ok: false,
         durationMs: Date.now() - t0,
+        permissionProfile: effectiveProfile,
         readOnlyEnforced: plan.readOnlyEnforced,
         subagentPolicyEnforced: plan.subagentPolicyEnforced,
+        dangerousModeApplied: plan.dangerousModeApplied,
+        dangerousFlagsUsed: plan.dangerousFlagsUsed,
         replyMarkdown: "",
         framedReply: "",
         error: err.message,
@@ -453,8 +466,11 @@ export async function runHeadlessPeer(
           harness: adapter.id,
           ok: false,
           durationMs,
+          permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,
+          dangerousModeApplied: plan.dangerousModeApplied,
+          dangerousFlagsUsed: plan.dangerousFlagsUsed,
           replyMarkdown: "",
           framedReply: "",
           error: `Timed out after ${Math.round(timeoutMs / 1000)}s`,
@@ -471,8 +487,11 @@ export async function runHeadlessPeer(
         harness: adapter.id,
         ok: parsed.ok,
         durationMs,
+        permissionProfile: effectiveProfile,
         readOnlyEnforced: plan.readOnlyEnforced,
         subagentPolicyEnforced: plan.subagentPolicyEnforced,
+        dangerousModeApplied: plan.dangerousModeApplied,
+        dangerousFlagsUsed: plan.dangerousFlagsUsed,
         sessionId: parsed.sessionId,
         replyMarkdown: safeBody,
         framedReply: frameUntrustedPeerOutput({

@@ -8,6 +8,7 @@ import {
   isSshForeground,
   listOpenFilesForProcessTree,
   matchProcessInHierarchy,
+  resolveDangerousModeFlags,
   resolveHarnessBinary,
 } from "./helpers.js";
 import type {
@@ -106,6 +107,14 @@ export const piAdapter: HarnessAdapter = {
     sameCwdDisambiguation: "exact",
     enforcesReadOnlyFlags: true,
     enforcesSubagentFlags: true,
+    dangerousMode: {
+      supported: true,
+      enforced: true,
+      interactiveFlags: ["--approve"],
+      headlessFlags: ["--approve"],
+      summary: "Trusts project-local files for the run (`--approve`); Pi's built-in tools already execute without per-call prompts.",
+      envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_PI",
+    },
     subagents: {
       supported: true,
       callerDelegationHint:
@@ -379,12 +388,23 @@ export const piAdapter: HarnessAdapter = {
 
     let readOnlyEnforced = false;
     let subagentPolicyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     const excluded: string[] = [];
 
     if (opts.permissionProfile === "read-only") {
       args.push("--tools", "read,grep,find,ls");
       excluded.push("edit", "write", "bash");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "pi",
+        defaultFlags: this.capabilities.dangerousMode.interactiveFlags,
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     if (opts.subagentPolicy === "forbid") {
       excluded.push("subagent");
@@ -399,6 +419,8 @@ export const piAdapter: HarnessAdapter = {
       sessionUuid,
       readOnlyEnforced,
       subagentPolicyEnforced,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
     };
   },
 
@@ -410,12 +432,23 @@ export const piAdapter: HarnessAdapter = {
 
     let readOnlyEnforced = false;
     let subagentPolicyEnforced = false;
+    let dangerousModeApplied = false;
+    let dangerousFlagsUsed: string[] = [];
     const excluded: string[] = [];
 
     if (opts.permissionProfile === "read-only") {
       args.push("--tools", "read,grep,find,ls");
       excluded.push("edit", "write", "bash");
       readOnlyEnforced = true;
+    } else if (opts.permissionProfile === "dangerous") {
+      const resolved = resolveDangerousModeFlags({
+        adapterId: "pi",
+        defaultFlags: this.capabilities.dangerousMode.headlessFlags,
+        env: opts.env,
+      });
+      args.push(...resolved.flags);
+      dangerousFlagsUsed = resolved.flags;
+      dangerousModeApplied = resolved.flags.length > 0;
     }
     if (opts.subagentPolicy === "forbid") {
       excluded.push("subagent");
@@ -432,6 +465,8 @@ export const piAdapter: HarnessAdapter = {
       cwd: opts.cwd,
       readOnlyEnforced,
       subagentPolicyEnforced,
+      dangerousModeApplied,
+      dangerousFlagsUsed,
       parseOutput(stdout, stderr, exitCode) {
         const reply = stdout.trim();
         return {
