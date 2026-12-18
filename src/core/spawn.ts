@@ -457,10 +457,17 @@ export async function waitForOpenedPeerPane(
         break;
       }
     } else if (proc.foreground && isShellProcessName(proc.foreground.name)) {
-      // Wrapper shims (e.g. pnpm/npm `#!/bin/sh` launchers for `pi`) run briefly as `sh /path/to/bin`
-      // before `exec`ing the real harness process. Only fail once a bare shell persists across polls.
-      const isWrapperScript = Boolean(proc.foreground.script?.trim());
-      if (!isWrapperScript) {
+      oscBlockedStreak = 0;
+      screenDialogStreak = 0;
+      // Wrapper shims (e.g. pnpm/npm `#!/bin/sh` launchers for `pi`) run briefly as non-login
+      // shells (`script` set or `argv0` like `"/bin/sh"` rather than login `"-zsh"`/`"-bash"`)
+      // before `exec`ing or emitting OSC records. Only fail once a bare interactive shell persists.
+      const isWrapperScript =
+        Boolean(proc.foreground.script?.trim()) ||
+        (Boolean(proc.foreground.argv0?.trim()) && !proc.foreground.argv0!.trim().startsWith("-"));
+      if (isWrapperScript) {
+        droppedToShellStreak = 0;
+      } else {
         droppedToShellStreak++;
         if (droppedToShellStreak >= DROPPED_TO_SHELL_CONFIRM_TICKS) {
           const screen = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 4000 }));
@@ -479,6 +486,8 @@ export async function waitForOpenedPeerPane(
         }
       }
     } else {
+      oscBlockedStreak = 0;
+      screenDialogStreak = 0;
       droppedToShellStreak = 0;
     }
   }

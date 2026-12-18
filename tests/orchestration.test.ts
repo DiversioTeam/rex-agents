@@ -825,7 +825,7 @@ test("Pane fanout boots & asks peers concurrently while failing fast on dialog-b
     };
 
     // Setup per-block state:
-    // - block:fast boots cleanly and completes immediately on submit.
+    // - block:fast boots cleanly after 2 transient OSC auth-flash ticks and completes immediately on submit.
     // - block:blocked shows a workspace trust dialog on boot and must fail fast (leaving pane in keptPanes).
     // - block:oscerr boots cleanly, then immediately transitions OSC 7501 to `error` (without an observed `working` tick!)
     //   and must fail fast with a redacted screen diagnostic tail.
@@ -834,6 +834,27 @@ test("Pane fanout boots & asks peers concurrently while failing fast on dialog-b
       foreground: { pid: process.pid, name: "fast-cli", argv0: "fast-cli", cwd: canonicalRepo },
       ancestors: [],
     });
+    let fastStatusReads = 0;
+    const origGetStatus = rex.getBlockProgramStatus.bind(rex);
+    rex.getBlockProgramStatus = (blockId: string) => {
+      if (blockId === "block:fast") {
+        fastStatusReads++;
+        if (fastStatusReads <= 2) {
+          return [
+            {
+              id: "r",
+              state: "blocked",
+              blocked_kind: "auth",
+              blocked_message: "Sign in required",
+              app: "fast-cli",
+              updated_at: "2026-12-18T09:59:59Z",
+              owner: { pid: process.pid },
+            },
+          ];
+        }
+      }
+      return origGetStatus(blockId);
+    };
     rex.statuses.set("block:fast", [
       { id: "r", state: "idle", app: "fast-cli", updated_at: "2026-12-18T10:00:00Z", owner: { pid: process.pid } },
     ]);

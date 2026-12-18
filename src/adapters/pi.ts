@@ -155,21 +155,22 @@ export const piAdapter: HarnessAdapter = {
     );
 
     // On macOS, pnpm/npm `#!/bin/sh` wrapper shims for `pi` can appear in Rex's process table
-    // with `foreground: { name: "bash", argv0: "/bin/sh" }` even while Pi is actively running,
-    // while Rex's owner-bound OSC 7501 status and resume records confirm `program: "pi"`.
-    if (!hit && snapshot.process.foreground?.pid) {
-      const fg = snapshot.process.foreground;
-      const st = evaluateProgramStatusTree(snapshot.statusRecords, fg.pid);
-      const ownerResume = snapshot.resumeRecords.find(
-        (r) => r.owner?.pid === fg.pid && (r.program === "pi" || r.rule?.startsWith("pi")),
-      );
-      const ownerOscMatch = st.effectiveApp === "pi" && st.rootOwnerPid === fg.pid;
-      if (ownerOscMatch || ownerResume) {
-        hit = {
-          pid: fg.pid,
-          isForegroundItself: true,
-        };
-      }
+    // with `{ name: "bash", argv0: "/bin/sh" }` while Pi is running, while Rex's owner-bound
+    // OSC 7501 status and resume records confirm `program: "pi"`. Route through
+    // `matchProcessInHierarchy` so nested multiplexers (`tmux`/`zellij`/`screen`) stay rejected
+    // and ancestor matching still works while Pi runs a foreground tool subprocess.
+    if (!hit) {
+      hit = matchProcessInHierarchy(snapshot.process, (_tokens, entry) => {
+        if (!entry.pid) return false;
+        const st = evaluateProgramStatusTree(snapshot.statusRecords, entry.pid);
+        const ownerOscMatch = st.effectiveApp === "pi" && st.rootOwnerPid === entry.pid;
+        const ownerResume = snapshot.resumeRecords.some(
+          (r) =>
+            r.owner?.pid === entry.pid &&
+            (r.program === "pi" || r.rule === "pi" || r.rule?.startsWith("pi-")),
+        );
+        return ownerOscMatch || ownerResume;
+      });
     }
     if (!hit) return null;
 
@@ -380,7 +381,8 @@ export const piAdapter: HarnessAdapter = {
             } else {
               latestFinalReply = undefined;
               requestFinalized = false;
-              const detail = entry.message.errorMessage?.trim();
+              const detail =
+                typeof entry.message.errorMessage === "string" ? entry.message.errorMessage.trim() : "";
               requestFailureReason = detail
                 ? `Pi ended turn without completing (stopReason="${stopReason}"): ${detail}`
                 : `Pi ended turn without completing (stopReason="${stopReason}")`;
@@ -389,7 +391,8 @@ export const piAdapter: HarnessAdapter = {
         } else if (collectingForRequest && !isSuccessfulFinish) {
           latestFinalReply = undefined;
           requestFinalized = false;
-          const detail = entry.message.errorMessage?.trim();
+          const detail =
+            typeof entry.message.errorMessage === "string" ? entry.message.errorMessage.trim() : "";
           requestFailureReason =
             stopReason === "toolUse"
               ? undefined

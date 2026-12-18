@@ -1158,6 +1158,77 @@ test("Paste-wrapped Claude turns, startup modal classifiers, Codex launch flags,
     });
     assert.equal(piShimDetected?.adapterId, "pi");
     assert.equal(piShimDetected?.harnessPid, 21311);
+
+    // Nested tmux pane forwarding Pi OSC must still be rejected by hasNestedMultiplexer!
+    const piInsideTmux = piAdapter.detectProcess({
+      blockId: "block:pi-tmux",
+      title: "",
+      process: {
+        foreground: { pid: 500, name: "tmux", path: "/opt/homebrew/bin/tmux", argv0: "tmux", cwd: tmp },
+        ancestors: [],
+      },
+      statusRecords: [{ state: "idle", app: "pi", effective_app: "pi", owner: { pid: 500, name: "tmux" } }],
+      resumeRecords: [],
+    });
+    assert.equal(piInsideTmux, null, "nested tmux forwarding Pi OSC must not be detected as directly sendable");
+
+    // macOS pnpm-wrapped Pi running a foreground subprocess (git) still matches via ancestors!
+    const piShimSubproc = piAdapter.detectProcess({
+      blockId: "block:pi-subproc",
+      title: "",
+      process: {
+        foreground: { pid: 22000, name: "git", path: "/usr/bin/git", argv0: "git", cwd: tmp },
+        ancestors: [{ pid: 21311, name: "bash", path: "/bin/bash", argv0: "/bin/sh", cwd: tmp }],
+      },
+      statusRecords: [{ state: "working", app: "pi", effective_app: "pi", owner: { pid: 21311, name: "bash" } }],
+      resumeRecords: [{ owner: { pid: 21311, name: "bash" }, program: "pi", rule: "pi-new", command: ["pi"] }],
+    });
+    assert.equal(piShimSubproc?.adapterId, "pi");
+    assert.equal(piShimSubproc?.harnessPid, 21311);
+    assert.equal(piShimSubproc?.isForegroundItself, false);
+    assert.equal(piShimSubproc?.foregroundChildName, "git");
+
+    // Unrelated rule names starting with "pi" (e.g. "pico") must not match Pi.
+    const picoRule = piAdapter.detectProcess({
+      blockId: "block:pico",
+      title: "",
+      process: {
+        foreground: { pid: 23000, name: "bash", path: "/bin/bash", argv0: "/bin/sh", cwd: tmp },
+        ancestors: [],
+      },
+      statusRecords: [],
+      resumeRecords: [{ owner: { pid: 23000, name: "bash" }, program: "pico", rule: "pico-editor", command: ["pico"] }],
+    });
+    assert.equal(picoRule, null);
+
+    // Non-string errorMessage in Pi transcript must not throw in readTranscript.
+    const piBadErrTx = join(tmp, "pi-bad-err.jsonl");
+    writeFileSync(
+      piBadErrTx,
+      [
+        {
+          id: "u1",
+          parentId: null,
+          type: "message",
+          message: { role: "user", content: "[REX-AGENTS PEER REQUEST | request_id=req_pi_err]\nHi" },
+        },
+        {
+          id: "a1",
+          parentId: "u1",
+          type: "message",
+          message: { role: "assistant", stopReason: "error", errorMessage: { code: 429 }, content: [] },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8",
+    );
+    const piErrRead = piAdapter.readTranscript(
+      { adapterId: "pi", status: "ready", confidence: "exact", evidence: "test", path: piBadErrTx },
+      { requestId: "req_pi_err" },
+    );
+    assert.equal(piErrRead.matchedReplyFinalized, false);
+    assert.match(piErrRead.matchedReplyError ?? "", /stopReason="error"/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
