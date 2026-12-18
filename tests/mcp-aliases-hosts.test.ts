@@ -705,13 +705,50 @@ if (args.includes("hosts")) {
     );
     // Same-instance labeled client MUST also enforce `assertWithinLaunchScope` on spawn & fanout
     // BEFORE opening any pane (zero openWindow calls)!
+    const localStubAdapter: HarnessAdapter = {
+      id: "claude",
+      displayName: "Claude Code",
+      aliases: [],
+      testedVersions: "test",
+      capabilities: {
+        interactiveTui: true,
+        headlessExec: false,
+        structuredTranscript: "none",
+        osc7501Support: "native",
+        sameCwdDisambiguation: "none",
+        enforcesReadOnlyFlags: true,
+        enforcesSubagentFlags: false,
+        subagents: {
+          supported: false,
+          callerDelegationHint: "",
+          calleeEncourageHint: "",
+          calleeForbidHint: "",
+        },
+      },
+      resolveBinary: () => ({ executable: "/usr/local/bin/claude", prefixArgs: [], source: "path" }),
+      detectProcess: () => null,
+      resolveTranscript: () => ({
+        adapterId: "claude",
+        status: "unavailable",
+        confidence: "none",
+        evidence: "none",
+      }),
+      readTranscript: () => ({ turns: [], isIdle: true, hasPendingSubagents: false, cursor: {} }),
+      classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+      buildInteractiveLaunch: () => ({
+        command: ["/usr/local/bin/claude", "--permission-mode", "plan"],
+        readOnlyEnforced: true,
+        subagentPolicyEnforced: false,
+      }),
+    };
+    const localStubReg = new AdapterRegistry([localStubAdapter], { loadUserDeclarative: false });
     const localAliasEnv: NodeJS.ProcessEnv = {
       ...env,
       REX_AGENTS_REMOTE_BIN_CLAUDE: "/usr/local/bin/claude",
     };
     await assert.rejects(
       () =>
-        spawnPeerInRex(localAliasRex, registry, {
+        spawnPeerInRex(localAliasRex, localStubReg, {
           harness: "claude",
           cwd: otherLocalDir,
           allowCrossRepo: false,
@@ -721,7 +758,7 @@ if (args.includes("hosts")) {
     );
     await assert.rejects(
       () =>
-        fanoutPeers(localAliasRex, registry, {
+        fanoutPeers(localAliasRex, localStubReg, {
           harnesses: ["claude"],
           prompt: "Should refuse across repos",
           cwd: otherLocalDir,
