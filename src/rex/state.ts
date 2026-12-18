@@ -482,9 +482,19 @@ export function getReplyFilePath(requestId: string, env?: NodeJS.ProcessEnv): st
   return join(dir, `${safeFileKey(requestId)}.md`);
 }
 
+const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", "failed", "blocked"]);
+
 export function saveRequestRecord(rec: PeerRequestRecord, env?: NodeJS.ProcessEnv): void {
   const dir = ensurePrivateDir(join(getStateRoot(env), "requests"));
   const filePath = join(dir, `${safeFileKey(rec.requestId)}.json`);
+  // Never let a stale non-terminal status update (e.g. an overlapping wait timing out to
+  // "running") clobber an already-persisted terminal result.
+  if (!TERMINAL_REQUEST_STATUSES.has(rec.status)) {
+    const existing = readJsonIfExists<PeerRequestRecord>(filePath);
+    if (existing && TERMINAL_REQUEST_STATUSES.has(existing.status)) {
+      return;
+    }
+  }
   writePrivateJson(filePath, { ...rec, updatedAt: new Date().toISOString() });
 }
 

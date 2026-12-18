@@ -61,18 +61,31 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function findStandaloneSentinelIndex(text: string, sentinel: string): number {
-  const re = new RegExp(`^\\s*${escapeRegExp(sentinel)}\\s*$`, "gm");
-  let lastIdx = -1;
+function findStandaloneLineMatch(
+  text: string,
+  literal: string,
+  fromIndex = 0,
+): { index: number; endIndex: number } | null {
+  const slice = fromIndex > 0 ? text.slice(fromIndex) : text;
+  const re = new RegExp(`^\\s*${escapeRegExp(literal)}\\s*$`, "gm");
+  let lastMatch: { index: number; endIndex: number } | null = null;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    lastIdx = m.index;
+  while ((m = re.exec(slice)) !== null) {
+    lastMatch = { index: fromIndex + m.index, endIndex: fromIndex + m.index + m[0].length };
   }
-  return lastIdx;
+  return lastMatch;
+}
+
+function findStandaloneSentinelIndex(text: string, sentinel: string): number {
+  return findStandaloneLineMatch(text, sentinel)?.index ?? -1;
 }
 
 export function buildReplySentinel(requestId: string): string {
   return `<!-- REX_AGENTS_EOF:${requestId} -->`;
+}
+
+export function buildQuestionEndMarker(requestId: string): string {
+  return `--- END PEER QUESTION | request_id=${requestId} ---`;
 }
 
 export function buildPeerRequestEnvelope(opts: {
@@ -131,7 +144,7 @@ export function buildPeerRequestEnvelope(opts: {
     "",
     "--- PEER QUESTION ---",
     opts.prompt.trim(),
-    "--- END PEER QUESTION ---",
+    buildQuestionEndMarker(opts.requestId),
   ].join("\n");
 }
 
@@ -720,14 +733,12 @@ async function pollRequestUntilSettled(
         );
         const sentinel = buildReplySentinel(record.requestId);
         const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
-        const endMarker = "--- END PEER QUESTION ---";
+        const endMarker = buildQuestionEndMarker(record.requestId);
         const headerIdx = rawScreen.lastIndexOf(requestHeader);
-        const afterCurrentPromptIdx =
-          headerIdx !== -1 ? rawScreen.indexOf(endMarker, headerIdx) : -1;
+        const endMarkerMatch =
+          headerIdx !== -1 ? findStandaloneLineMatch(rawScreen, endMarker, headerIdx) : null;
         const replyRegion =
-          afterCurrentPromptIdx !== -1
-            ? rawScreen.slice(afterCurrentPromptIdx + endMarker.length)
-            : rawScreen;
+          endMarkerMatch !== null ? rawScreen.slice(endMarkerMatch.endIndex) : rawScreen;
         const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
 
         // Remote completion strictly requires BOTH the current request's post-prompt start boundary
@@ -735,7 +746,7 @@ async function pollRequestUntilSettled(
         // the capture window truncated the beginning of the answer: fail cleanly so ephemeral panes
         // stay open for operator inspection rather than discarding the full reply.
         if (sentinelIdx !== -1) {
-          if (afterCurrentPromptIdx === -1) {
+          if (endMarkerMatch === null) {
             const safeTruncErr = sanitizeDiagnostic(
               `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
               opts.redact,
@@ -908,7 +919,12 @@ async function pollRequestUntilSettled(
     await new Promise((r) => setTimeout(r, 450));
   }
 
-  // Bounded wait window expired while peer is still working — return resumable handle!
+  // Bounded wait window expired while peer is still working — preserve any terminal result
+  // recorded concurrently by another waiter before falling back to a resumable handle!
+  const latestSaved = readRequestRecord(record.requestId, opts.env);
+  if (latestSaved?.status === "completed" && latestSaved.replyMarkdown !== undefined) {
+    return formatCompletedOutcome(latestSaved, opts.readOnlyMode, opts.redact);
+  }
   record = {
     ...record,
     status: "running",

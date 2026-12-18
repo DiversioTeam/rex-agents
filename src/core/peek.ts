@@ -51,6 +51,11 @@ export function peekPeer(
   });
 
   const peer = resolveTargetPeer(discovery, registry, opts.target);
+  if (peer.hostId !== discovery.callerHostId) {
+    throw new Error(
+      `Target ${peer.blockId} belongs to foreign Rex host "${peer.hostId}", not the selected server host "${discovery.callerHostId}"; pass --host for that block's host explicitly.`,
+    );
+  }
   const adapter = registry.get(peer.harness);
   if (!adapter) {
     throw new Error(`Unknown harness adapter "${peer.harness}"`);

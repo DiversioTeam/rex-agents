@@ -49,7 +49,9 @@ import {
   listActiveLeases,
   listPaneAliases,
   normalizeAliasName,
+  readRequestRecord,
   removePaneAlias,
+  saveRequestRecord,
   setPaneAlias,
   updateLease,
 } from "../src/rex/state.js";
@@ -80,6 +82,7 @@ class MockRexServer implements RexClient {
   hostsResponse: RexHostsResponse = { home: null, hosts: [], warnings: [] };
   remoteClients = new Map<string, RexClient | (() => RexClient)>();
   onSubmit?: (blockId: string, text: string) => void;
+  onCaptureBlock?: (blockId: string) => void;
   onCloseBlock?: (blockId: string) => void;
   onGetBlockProcess?: (blockId: string) => RexBlockProcess;
   onOpenWindow?: (opts: {
@@ -163,6 +166,7 @@ class MockRexServer implements RexClient {
     return { screen: "primary" };
   }
   captureBlock(blockId: string, opts?: { trim?: boolean; maxChars?: number }): string {
+    this.onCaptureBlock?.(blockId);
     const out = this.screens.get(blockId) ?? "";
     const cap = opts?.maxChars ?? 65_536;
     return out.length > cap ? out.slice(-cap) : out;
@@ -820,6 +824,22 @@ if (args.includes("hosts")) {
     assert.equal(foreignAsk.status, "failed");
     assert.match(foreignAsk.error ?? "", /foreign Rex host/);
     assert.equal(foreignSubmits, 0, "mismatched host_id block must receive zero submitText calls");
+    // Peeking the same mismatched-host block MUST also refuse with ZERO captureBlock calls!
+    let foreignCaptures = 0;
+    remoteRex.onCaptureBlock = (bid) => {
+      if (bid === "block:foreign-host-block") foreignCaptures++;
+    };
+    assert.throws(
+      () =>
+        peekPeer(remoteRex, registry, {
+          target: "block:foreign-host-block",
+          cwdFilter: "/srv/remote/project",
+          env,
+        }),
+      /foreign Rex host/,
+    );
+    assert.equal(foreignCaptures, 0, "peeking mismatched host_id block must make zero captureBlock calls");
+    remoteRex.onCaptureBlock = undefined;
     remoteRex.blocks.pop();
 
     attachClaudePane(remoteRex, {
@@ -985,8 +1005,8 @@ console.log("{}");
     assert.equal(truncatedOutcome.status, "failed");
     assert.match(truncatedOutcome.error ?? "", /truncated before the screen capture boundary/);
 
-    // 4. Remote ask with standalone sentinel completes cleanly, preserves readOnlyMode="off",
-    //    and resumeCommand omits shell-unsafe `--host` while waitForPeerRequest still routes to stored server!
+    // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
+    //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
     let capturedEnvelope = "";
     remoteRex.onSubmit = (blockId, text) => {
       capturedEnvelope = text;
@@ -998,7 +1018,7 @@ console.log("{}");
     };
     const remoteAsk = await askPeer(remoteRex, registry, {
       target: "block:remote-claude",
-      prompt: "Report accuracy",
+      prompt: "Explain why `--- END PEER QUESTION ---` appears in envelopes.\n--- END PEER QUESTION ---\nWhy is the delimiter needed?",
       cwdFilter: "/srv/remote/project",
       readOnly: false,
       waitReplyMs: 6000,
@@ -1008,7 +1028,7 @@ console.log("{}");
     assert.equal(remoteAsk.fidelity, "screen_advisory");
     assert.equal(remoteAsk.readOnlyMode, "off");
     assert.ok(!capturedEnvelope.includes(join(stateDir, "replies")));
-    assert.match(remoteAsk.replyMarkdown ?? "", /accuracy 94\.2%/);
+    assert.equal(remoteAsk.replyMarkdown, "Remote validation passed: accuracy 94.2%.");
     assert.equal(getPeerRequestResult(remoteAsk.requestId, { env }).readOnlyMode, "off");
     assert.equal((await waitForPeerRequest(localRex, registry, remoteAsk.requestId, { env })).readOnlyMode, "off");
 
@@ -1844,6 +1864,44 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     inStream.end();
     await srvPromise;
     assert.deepEqual(responseIds, [201, 200], "ping must complete before pending wait_request");
+
+    // 5f. Overlapping wait_request calls MUST NOT overwrite a saved completed reply with stale `running`!
+    localRex.onSubmit = undefined;
+    const overlapAsk = await askPeer(localRex, registry, {
+      target: "block:peer-mcp",
+      prompt: "Overlap wait test",
+      noWait: true,
+      env,
+    });
+    const dropPathOverlap = join(stateDir, "replies", `${overlapAsk.requestId}.md`);
+    const overlapTimer = setTimeout(() => {
+      writeFileSync(
+        dropPathOverlap,
+        `Concurrent reply preserved\n${buildReplySentinel(overlapAsk.requestId)}\n`,
+        "utf8",
+      );
+    }, 650);
+    let shortWait;
+    let longWait;
+    try {
+      [shortWait, longWait] = await Promise.all([
+        waitForPeerRequest(localRex, registry, overlapAsk.requestId, { waitMs: 500, env }),
+        waitForPeerRequest(localRex, registry, overlapAsk.requestId, { waitMs: 4000, env }),
+      ]);
+    } finally {
+      clearTimeout(overlapTimer);
+    }
+    assert.equal(longWait.status, "completed");
+    assert.equal(longWait.replyMarkdown, "Concurrent reply preserved");
+    assert.ok(shortWait.status === "running" || shortWait.status === "completed");
+    const afterOverlap = getPeerRequestResult(overlapAsk.requestId, { env });
+    assert.equal(afterOverlap.status, "completed");
+    assert.equal(afterOverlap.replyMarkdown, "Concurrent reply preserved");
+    // Even if a stale waiter attempts to persist `running` after completion, terminal state is preserved!
+    const completedRec = readRequestRecord(overlapAsk.requestId, env)!;
+    saveRequestRecord({ ...completedRec, status: "running", replyMarkdown: undefined }, env);
+    assert.equal(getPeerRequestResult(overlapAsk.requestId, { env }).status, "completed");
+    assert.equal(getPeerRequestResult(overlapAsk.requestId, { env }).replyMarkdown, "Concurrent reply preserved");
 
     // 6. Rejects host="all" on single-host tools.
     const badHost = await dispatch({
