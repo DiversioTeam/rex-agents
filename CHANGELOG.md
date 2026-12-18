@@ -2,7 +2,7 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
-## Unreleased
+## 0.3.1 - 2026-12-18
 
 ### Fixed
 
