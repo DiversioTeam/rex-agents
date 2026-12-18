@@ -5413,6 +5413,89 @@ if (args.includes("whoami")) {
     assert.equal(knownToolFailureRes?.error, undefined);
     assert.equal((knownToolFailureRes?.result as { isError?: boolean } | undefined)?.isError, true);
 
+    // Malformed non-object `arguments` envelope (e.g. `arguments: []`) MUST reject with RPC -32602
+    // and the original ID before reaching tool execution (zero tool invocations)!
+    for (const badArgs of [[], null, "not-an-object"]) {
+      const malformedArgsRes = await guardDispatch({
+        jsonrpc: "2.0",
+        id: "bad-args-1",
+        method: "tools/call",
+        params: { name: "list_adapters", arguments: badArgs },
+      });
+      assert.equal(malformedArgsRes?.id, "bad-args-1");
+      assert.equal(malformedArgsRes?.error?.code, -32602);
+      assert.equal(malformedArgsRes?.result, undefined);
+    }
+    assert.equal(invalidIdGetRexCalls, 0, "malformed arguments envelope must reject before invoking any tool");
+
+    // Negotiating MCP `2025-06-18` MUST reject JSON-RPC batches with -32600 (id: null) and ZERO
+    // member/tool invocations, while subsequent single requests still succeed!
+    let juneBatchGetRexCalls = 0;
+    const juneIn = new PassThrough();
+    const juneOut = new PassThrough();
+    let juneRaw = "";
+    juneOut.setEncoding("utf8");
+    juneOut.on("data", (d: string) => {
+      juneRaw += d;
+    });
+    const juneServerPromise = runMcpStdioServer(
+      {
+        version: "0.3.0-test",
+        registry,
+        env,
+        getRex: () => {
+          juneBatchGetRexCalls++;
+          return localRex;
+        },
+      },
+      { input: juneIn, output: juneOut },
+    );
+    juneIn.write(
+      [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 10, method: "ping" },
+          { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "list_agents", arguments: {} } },
+        ]),
+        JSON.stringify({ jsonrpc: "2.0", id: 12, method: "ping" }),
+      ].join("\n") + "\n",
+    );
+    juneIn.end();
+    await juneServerPromise;
+    const juneFrames = juneRaw
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { id: number | null; result?: { protocolVersion?: string }; error?: { code: number } });
+    assert.equal(juneFrames.length, 3);
+    assert.equal(juneFrames[0]?.id, 1);
+    assert.equal(juneFrames[0]?.result?.protocolVersion, "2025-06-18");
+    assert.equal(juneFrames[1]?.id, null);
+    assert.equal(juneFrames[1]?.error?.code, -32600);
+    assert.equal(juneBatchGetRexCalls, 0, "2025-06-18 batch rejection must execute zero tools");
+    assert.deepEqual(juneFrames[2], { jsonrpc: "2.0", id: 12, result: {} });
+
+    // `mcp --print-config` MUST preserve `--host <label>` as separate argv elements when supplied,
+    // and emit `["mcp"]` when omitted!
+    assert.deepEqual(buildMcpClientConfigSnippet("rex-agents", { host: "review-remote" }), {
+      mcpServers: { "rex-agents": { command: "rex-agents", args: ["mcp", "--host", "review-remote"] } },
+    });
+    const cliPrintDefault = execFileSync(process.execPath, [cliEntry, "mcp", "--print-config"], {
+      encoding: "utf8",
+      env,
+    });
+    assert.deepEqual(JSON.parse(cliPrintDefault), {
+      mcpServers: { "rex-agents": { command: "rex-agents", args: ["mcp"] } },
+    });
+    const cliPrintHost = execFileSync(
+      process.execPath,
+      [cliEntry, "mcp", "--host", "review-remote", "--print-config"],
+      { encoding: "utf8", env },
+    );
+    assert.deepEqual(JSON.parse(cliPrintHost), {
+      mcpServers: { "rex-agents": { command: "rex-agents", args: ["mcp", "--host", "review-remote"] } },
+    });
+
     // 8. Real spawned `rex-agents mcp --host mac-mini`: `list_agents(host="all")` and `list_hosts`
     // MUST use the local Rex client (reporting local and mac-mini once each under their real IDs),
     // while omitted `host` still defaults to `mac-mini`!

@@ -407,7 +407,7 @@ async function main(): Promise<void> {
 
     if (cmd === "mcp") {
       if (flags.booleans.has("--print-config")) {
-        console.log(JSON.stringify(buildMcpClientConfigSnippet(), null, 2));
+        console.log(JSON.stringify(buildMcpClientConfigSnippet("rex-agents", { host: defaultHost }), null, 2));
         return;
       }
       const pkg = JSON.parse(readFileSync(join(resolvePackageRoot(), "package.json"), "utf8")) as {

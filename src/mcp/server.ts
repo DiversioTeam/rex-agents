@@ -353,12 +353,20 @@ function parseOptionalHostArg(
   return trimmed;
 }
 
-export function buildMcpClientConfigSnippet(command = "rex-agents"): Record<string, unknown> {
+export function buildMcpClientConfigSnippet(
+  command = "rex-agents",
+  opts?: { host?: string },
+): Record<string, unknown> {
+  const args = ["mcp"];
+  const host = opts?.host?.trim();
+  if (host) {
+    args.push("--host", host);
+  }
   return {
     mcpServers: {
       "rex-agents": {
         command,
-        args: ["mcp"],
+        args,
       },
     },
   };
@@ -881,6 +889,17 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           error: { code: -32602, message: `Unknown MCP tool: ${toolName}` },
         };
       }
+      const rawToolArgs = req.params?.arguments;
+      if (
+        rawToolArgs !== undefined &&
+        (rawToolArgs === null || typeof rawToolArgs !== "object" || Array.isArray(rawToolArgs))
+      ) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: `Invalid params: ${toolName} arguments must be a JSON object` },
+        };
+      }
       try {
         const toolArgs = validateToolArguments(toolName, req.params?.arguments);
         const data = await callTool(toolName, toolArgs);
@@ -928,6 +947,7 @@ export async function runMcpStdioServer(
   };
 
   const inFlight = new Set<Promise<void>>();
+  let negotiatedProtocolVersion: string | null = null;
 
   for await (const line of rl) {
     const trimmed = line.trim();
@@ -943,9 +963,45 @@ export async function runMcpStdioServer(
       });
       continue;
     }
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      (parsed as JsonRpcRequest).jsonrpc === "2.0" &&
+      (parsed as JsonRpcRequest).method === "initialize" &&
+      Object.prototype.hasOwnProperty.call(parsed, "id")
+    ) {
+      const rawInitId = (parsed as { id?: unknown }).id;
+      if (typeof rawInitId === "string" || (typeof rawInitId === "number" && Number.isSafeInteger(rawInitId))) {
+        const initParams = (parsed as JsonRpcRequest).params;
+        const requested =
+          initParams &&
+          typeof initParams === "object" &&
+          !Array.isArray(initParams) &&
+          typeof initParams.protocolVersion === "string"
+            ? initParams.protocolVersion
+            : "";
+        negotiatedProtocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
+      }
+    }
+    const batchForbiddenVersion =
+      negotiatedProtocolVersion !== null && negotiatedProtocolVersion >= "2025-06-18"
+        ? negotiatedProtocolVersion
+        : null;
     const task = (async () => {
       try {
         if (Array.isArray(parsed)) {
+          if (batchForbiddenVersion) {
+            writeResponse({
+              jsonrpc: "2.0",
+              id: null,
+              error: {
+                code: -32600,
+                message: `JSON-RPC batch requests are not supported in MCP protocol version ${batchForbiddenVersion}`,
+              },
+            });
+            return;
+          }
           if (parsed.length === 0) {
             writeResponse({
               jsonrpc: "2.0",
