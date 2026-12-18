@@ -3075,6 +3075,18 @@ console.log("{}");
         creator_name: "com.superlogical.terminal",
         host_id: remoteRex.who.host_id,
       },
+      {
+        block_id: "block:remote-worker-argv0-exact",
+        window_id: "window:remote-worker-override",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
+      {
+        block_id: "block:remote-worker-argv0-decoy",
+        window_id: "window:remote-worker-override",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      },
     );
     remoteRex.processes.set("block:remote-worker-exact", {
       foreground: { pid: 66060, name: "worker-stable", path: "/opt/bin/worker-stable", cwd: "/srv/worker-app" },
@@ -3091,6 +3103,21 @@ console.log("{}");
     });
     remoteRex.statuses.set("block:remote-worker-name-only", []);
     remoteRex.screens.set("block:remote-worker-name-only", "ready>");
+    remoteRex.processes.set("block:remote-worker-argv0-exact", {
+      foreground: { pid: 66063, name: "worker-stable", argv0: "/opt/bin/worker-stable", cwd: "/srv/worker-app" },
+    });
+    remoteRex.statuses.set("block:remote-worker-argv0-exact", []);
+    remoteRex.screens.set("block:remote-worker-argv0-exact", "ready>");
+    remoteRex.processes.set("block:remote-worker-argv0-decoy", {
+      foreground: { pid: 66064, name: "worker-stable", argv0: "/usr/bin/worker-stable", cwd: "/srv/worker-app" },
+    });
+    remoteRex.statuses.set("block:remote-worker-argv0-decoy", []);
+    remoteRex.screens.set("block:remote-worker-argv0-decoy", "ready>");
+    const expectedWorkerMatches = [
+      "block:remote-worker-exact",
+      "block:remote-worker-name-only",
+      "block:remote-worker-argv0-exact",
+    ];
     const workerDisc = discoverAgents(remoteRex, workerDeclReg, {
       cwdFilter: "/srv/worker-app",
       idleOnly: true,
@@ -3098,25 +3125,62 @@ console.log("{}");
     });
     assert.deepEqual(
       workerDisc.agents.map((a) => a.blockId),
-      ["block:remote-worker-exact", "block:remote-worker-name-only"],
-      "declarative absolute override must match exact path and name-only fallback while excluding conflicting path",
+      expectedWorkerMatches,
+      "declarative absolute override must match exact path/argv0 and bare name while excluding conflicting path/argv0",
     );
-    const workerAbsDisc = discoverAgents(remoteRex, workerAbsDeclReg, {
+    const workerAbsDiscWithOverride = discoverAgents(remoteRex, workerAbsDeclReg, {
       cwdFilter: "/srv/worker-app",
       idleOnly: true,
       env: workerOverrideEnv,
     });
     assert.deepEqual(
-      workerAbsDisc.agents.map((a) => a.blockId),
-      ["block:remote-worker-exact", "block:remote-worker-name-only"],
-      "declarative manifest with absolute binaryNames must exclude conflicting /usr/bin/worker-stable",
+      workerAbsDiscWithOverride.agents.map((a) => a.blockId),
+      expectedWorkerMatches,
+      "declarative absolute manifest with override must exclude conflicting path and argv0 decoys",
     );
-    remoteRex.blocks = remoteRex.blocks.filter(
-      (b) =>
-        b.block_id !== "block:remote-worker-exact" &&
-        b.block_id !== "block:remote-worker-decoy" &&
-        b.block_id !== "block:remote-worker-name-only",
+    const workerAbsDiscNoOverride = discoverAgents(remoteRex, workerAbsDeclReg, {
+      cwdFilter: "/srv/worker-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      workerAbsDiscNoOverride.agents.map((a) => a.blockId),
+      expectedWorkerMatches,
+      "declarative absolute manifest without override must exclude conflicting path and argv0 decoys",
     );
+    const workerCleanupIds = new Set([
+      "block:remote-worker-exact",
+      "block:remote-worker-decoy",
+      "block:remote-worker-name-only",
+      "block:remote-worker-argv0-exact",
+      "block:remote-worker-argv0-decoy",
+    ]);
+    remoteRex.blocks = remoteRex.blocks.filter((b) => !workerCleanupIds.has(b.block_id));
+
+    // Case 6j-8 (Direct `fanoutPeers` API rejects remote-bound RexClient in headless mode with 0 launches):
+    const spyFanoutMarker = join(tmp, "direct-fanout-headless-spy.txt");
+    const spyFanoutBin = join(tmp, "spy-headless-worker");
+    writeFileSync(spyFanoutBin, `#!/bin/sh\necho launched > "${spyFanoutMarker}"\n`, { mode: 0o755 });
+    const spyHeadlessAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "spy-headless",
+      displayName: "Spy Headless",
+      binaryNames: [spyFanoutBin],
+      headless: { args: [], promptMode: "last_arg", outputFormat: "text" },
+    });
+    const spyHeadlessReg = new AdapterRegistry([spyHeadlessAdapter], { loadUserDeclarative: false });
+    const remoteCliClient = new CliRexClient({ binaryPath: "/nonexistent/rex", server: "remote-fixture" });
+    await assert.rejects(
+      () =>
+        fanoutPeers(remoteCliClient, spyHeadlessReg, {
+          harnesses: ["spy-headless"],
+          mode: "headless",
+          prompt: "Must refuse remote client in headless fanout",
+          env,
+        }),
+      /Cannot combine host "remote-fixture" with mode="headless"/,
+    );
+    assert.equal(existsSync(spyFanoutMarker), false, "direct remote headless fanout must launch zero local workers");
 
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
     // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the

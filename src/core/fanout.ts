@@ -74,6 +74,11 @@ export async function fanoutPeers(
   const env = opts.env ?? process.env;
   const fanoutId = randomBytes(4).toString("hex");
   const mode = opts.mode ?? "pane";
+  if (mode === "headless" && Boolean(rex?.server)) {
+    throw new Error(
+      `Cannot combine host "${rex.server}" with mode="headless"; headless runs locally. Use mode="pane" for remote hosts or pass a local RexClient.`,
+    );
+  }
   const isRemoteServer = mode === "pane" && Boolean(rex?.server);
   const isEffectivelyRemote = isRemoteServer && !isRexClientSameAsLocal(rex);
   let targetCwd: string;

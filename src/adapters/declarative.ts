@@ -1,6 +1,7 @@
 import { basename, posix } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
+  extractEntryExactPaths,
   getDangerousArgsEnvVar,
   getRemoteBinaryEnvVar,
   isGenericInterpreterName,
@@ -233,12 +234,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
           return true;
         }
         if (absDedicatedBins.length > 0) {
-          const entryPaths = [entry.script, entry.invoked_path, entry.path]
-            .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-            .map((v) => {
-              const trimmed = v.trim();
-              return trimmed.startsWith("/") ? posix.normalize(trimmed) : trimmed;
-            });
+          const entryPaths = extractEntryExactPaths(entry);
           if (entryPaths.length > 0) {
             if (absDedicatedBins.some((ab) => entryPaths.includes(ab.exactPath))) {
               return true;
@@ -264,7 +260,12 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         // Interpreter-backed adapters (e.g. python3/python3.12/node running a configured script) MUST NOT
         // match arbitrary unrelated interpreter processes; require case-sensitive script identity,
         // OSC app match, or explicit same-PID pane registration alongside the interpreter binary.
-        const entryPathRaw = (entry.invoked_path || entry.path || "").trim();
+        const argv0Clean = entry.argv0?.trim().replace(/^-/, "") ?? "";
+        const entryPathRaw = (
+          entry.invoked_path ||
+          entry.path ||
+          (argv0Clean.includes("/") ? argv0Clean : "")
+        ).trim();
         const entryPathNorm = entryPathRaw ? posix.normalize(entryPathRaw) : "";
         const entryBase = basename(entryPathRaw || entry.name || "");
         const interpreterMatches = effectiveInterpreterBins.some((ib) =>

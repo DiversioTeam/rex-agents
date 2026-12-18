@@ -66,6 +66,25 @@ export function isGenericInterpreterName(rawBase: string): boolean {
 }
 
 /**
+ * Extract normalized exact executable/script paths reported by Rex for a process entry,
+ * including path-valued `argv0` (e.g. `"/usr/bin/worker-stable"`), while excluding bare
+ * command names so basename fallback only applies to genuinely name-only records.
+ */
+export function extractEntryExactPaths(entry: RexProcessEntry): string[] {
+  const raw: Array<string | undefined> = [entry.script, entry.invoked_path, entry.path];
+  const argv0Clean = entry.argv0?.trim().replace(/^-/, "");
+  if (argv0Clean && argv0Clean.includes("/")) {
+    raw.push(argv0Clean);
+  }
+  return raw
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => {
+      const trimmed = v.trim();
+      return trimmed.startsWith("/") ? posix.normalize(trimmed) : trimmed;
+    });
+}
+
+/**
  * Match a Rex process entry against an explicitly configured remote or local binary override
  * (e.g. `REX_AGENTS_REMOTE_BIN_AIDER=/opt/bin/aider-stable` or `AIDER_CLI_PATH`).
  * Generic interpreter overrides (such as `python3.12`) are intentionally excluded here so
@@ -104,12 +123,7 @@ export function matchesActiveBinaryOverride(
     }
   }
 
-  const entryPaths = [entry.script, entry.invoked_path, entry.path]
-    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-    .map((v) => {
-      const trimmed = v.trim();
-      return trimmed.startsWith("/") ? posix.normalize(trimmed) : trimmed;
-    });
+  const entryPaths = extractEntryExactPaths(entry);
 
   if (allowedExactPaths.size > 0) {
     if (entryPaths.length > 0) {
