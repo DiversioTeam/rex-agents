@@ -53,6 +53,7 @@ import {
   listPaneAliases,
   normalizeAliasName,
   readRequestRecord,
+  registerPaneSession,
   removePaneAlias,
   saveRequestRecord,
   saveRequestRecordAtomic,
@@ -2357,13 +2358,15 @@ console.log("{}");
     assert.match(secondBlockedRace.error ?? "", /exited with status 1/);
     assert.equal(getPeerRequestResult(raceFailVsBlockedReq.requestId, { env }).status, "failed");
 
-    // Case 6j (Remote declarative adapter with interpreter binary + configured script arg):
-    // `openWindow` MUST receive the full argv `["/opt/peer/bin/python3", "/opt/peer/agent.py", "--interactive"]`!
+    // Case 6j (Remote declarative adapter with versioned interpreter binary + configured script arg):
+    // `openWindow` MUST receive the full argv `["/opt/peer/bin/python3.12", "/opt/peer/agent.py", "--interactive"]`,
+    // and discovery MUST enforce versioned-interpreter script identity, case-sensitive absolute script paths,
+    // and relative script resolution against the pane's cwd!
     const pyDeclAdapter = createDeclarativeAdapter({
       schemaVersion: 1,
       id: "py-agent",
       displayName: "Python Agent",
-      binaryNames: ["/opt/peer/bin/python3"],
+      binaryNames: ["/opt/peer/bin/python3.12"],
       interactiveArgs: ["/opt/peer/agent.py", "--interactive"],
       readyPromptRegex: "ready>",
     });
@@ -2381,8 +2384,8 @@ console.log("{}");
       remoteRex.processes.set("block:remote-py-decl", {
         foreground: {
           pid: 66001,
-          name: "python3",
-          path: "/opt/peer/bin/python3",
+          name: "python3.12",
+          path: "/opt/peer/bin/python3.12",
           script: "/opt/peer/agent.py",
           cwd: "/srv/py-app",
         },
@@ -2398,27 +2401,32 @@ console.log("{}");
       env,
     });
     remoteRex.onOpenWindow = prevRemoteOpenWindow;
-    assert.deepEqual(capturedPyCmd, ["/opt/peer/bin/python3", "/opt/peer/agent.py", "--interactive"]);
+    assert.deepEqual(capturedPyCmd, ["/opt/peer/bin/python3.12", "/opt/peer/agent.py", "--interactive"]);
 
-    // An unrelated Python script (`/usr/bin/python3` running `/srv/reports/report.py`) in the same
-    // directory MUST NOT be discovered or selectable as `py-agent`!
-    remoteRex.blocks.push({
-      block_id: "block:remote-py-unrelated",
-      window_id: "window:remote-py-decl",
-      creator_name: "com.superlogical.terminal",
-      host_id: remoteRex.who.host_id,
-    });
-    remoteRex.processes.set("block:remote-py-unrelated", {
-      foreground: {
-        pid: 66002,
-        name: "python3",
-        path: "/usr/bin/python3",
-        script: "/srv/reports/report.py",
-        cwd: "/srv/py-app",
-      },
-    });
-    remoteRex.statuses.set("block:remote-py-unrelated", []);
-    remoteRex.screens.set("block:remote-py-unrelated", "ready>");
+    // Unrelated reporting script (`/opt/peer/bin/python3.12` running `/srv/reports/report.py`) and
+    // case-mismatched absolute script (`/opt/Peer/agent.py`) MUST NOT be discovered as `py-agent`!
+    for (const bad of [
+      { id: "block:remote-py-unrelated", pid: 66002, path: "/opt/peer/bin/python3.12", script: "/srv/reports/report.py" },
+      { id: "block:remote-py-case", pid: 66003, path: "/opt/peer/bin/python3.12", script: "/opt/Peer/agent.py" },
+    ]) {
+      remoteRex.blocks.push({
+        block_id: bad.id,
+        window_id: "window:remote-py-decl",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set(bad.id, {
+        foreground: {
+          pid: bad.pid,
+          name: "python3.12",
+          path: bad.path,
+          script: bad.script,
+          cwd: "/srv/py-app",
+        },
+      });
+      remoteRex.statuses.set(bad.id, []);
+      remoteRex.screens.set(bad.id, "ready>");
+    }
     const pyDisc = discoverAgents(remoteRex, pyDeclReg, {
       cwdFilter: "/srv/py-app",
       idleOnly: true,
@@ -2427,12 +2435,160 @@ console.log("{}");
     assert.deepEqual(
       pyDisc.agents.map((a) => a.blockId),
       ["block:remote-py-decl"],
-      "interpreter-backed declarative adapter must only discover the configured agent script",
+      "versioned interpreter adapter must exclude unrelated scripts and case-mismatched paths",
+    );
+
+    // Relative script (`tools/agent.py`) resolves against pane cwd and MUST NOT match `/srv/other/agent.py` by basename!
+    const relPyAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-rel-agent",
+      displayName: "Relative Python Agent",
+      binaryNames: ["python3.12"],
+      interactiveArgs: ["tools/agent.py"],
+      readyPromptRegex: "ready>",
+    });
+    const relPyReg = new AdapterRegistry([relPyAdapter], { loadUserDeclarative: false });
+    for (const relPane of [
+      { id: "block:remote-py-rel-match", pid: 66004, script: "/srv/py-app/tools/agent.py" },
+      { id: "block:remote-py-rel-other", pid: 66005, script: "/srv/other/agent.py" },
+      { id: "block:remote-py-rel-sibling", pid: 66006, script: "/srv/py-app/other/agent.py" },
+    ]) {
+      remoteRex.blocks.push({
+        block_id: relPane.id,
+        window_id: "window:remote-py-decl",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set(relPane.id, {
+        foreground: {
+          pid: relPane.pid,
+          name: "python3.12",
+          path: "/usr/bin/python3.12",
+          script: relPane.script,
+          cwd: "/srv/py-app",
+        },
+      });
+      remoteRex.statuses.set(relPane.id, []);
+      remoteRex.screens.set(relPane.id, "ready>");
+    }
+    const relPyDisc = discoverAgents(remoteRex, relPyReg, {
+      cwdFilter: "/srv/py-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      relPyDisc.agents.map((a) => a.blockId),
+      ["block:remote-py-rel-match"],
+      "relative configured script must match against pane cwd, never bare basename in another directory",
     );
     await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-py-decl"], env });
-    remoteRex.blocks = remoteRex.blocks.filter(
-      (b) => b.block_id !== "block:remote-py-decl" && b.block_id !== "block:remote-py-unrelated",
+    const pyCleanupIds = new Set([
+      "block:remote-py-decl",
+      "block:remote-py-unrelated",
+      "block:remote-py-case",
+      "block:remote-py-rel-match",
+      "block:remote-py-rel-other",
+      "block:remote-py-rel-sibling",
+    ]);
+    remoteRex.blocks = remoteRex.blocks.filter((b) => !pyCleanupIds.has(b.block_id));
+
+    // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
+    // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the
+    // live registered PID, and MUST refuse delivery (0 sends) if the pane is replaced by a different PID!
+    const pyRegAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-reg-agent",
+      displayName: "Registered Python Agent",
+      binaryNames: ["/opt/peer/bin/python3.12"],
+      interactiveArgs: ["/opt/peer/agent.py"],
+      readyPromptRegex: "ready>",
+    });
+    const pyRegRegistry = new AdapterRegistry([pyRegAdapter], { loadUserDeclarative: false });
+    registerPaneSession(
+      {
+        blockId: "block:local-py-reg",
+        harness: "py-reg-agent",
+        sessionId: "session:1",
+        pid: process.pid,
+        cwd,
+      },
+      env,
     );
+    localRex.blocks.push({
+      block_id: "block:local-py-reg",
+      window_id: "window:peer",
+      creator_name: "com.superlogical.terminal",
+      host_id: localRex.who.host_id,
+    });
+    localRex.processes.set("block:local-py-reg", {
+      foreground: {
+        pid: process.pid,
+        name: "python3.12",
+        path: "/opt/peer/bin/python3.12",
+        cwd,
+      },
+    });
+    localRex.statuses.set("block:local-py-reg", []);
+    localRex.screens.set("block:local-py-reg", "ready>");
+    const regDisc = discoverAgents(localRex, pyRegRegistry, { idleOnly: true, env });
+    assert.deepEqual(
+      regDisc.agents.map((a) => a.blockId),
+      ["block:local-py-reg"],
+      "local registered interpreter pane without script metadata should be discovered",
+    );
+    let regSubmits = 0;
+    const prevLocalSubmitForReg = localRex.onSubmit;
+    localRex.onSubmit = (blockId, text) => {
+      if (blockId === "block:local-py-reg") {
+        regSubmits++;
+        const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+        const dropPath = join(stateDir, "replies", `${reqId}.md`);
+        writeFileSync(dropPath, `Registered interpreter reply.\n${buildReplySentinel(reqId)}\n`, "utf8");
+      }
+    };
+    const regAskOk = await askPeer(localRex, pyRegRegistry, {
+      target: "py-reg-agent",
+      prompt: "Verify registered pane ask",
+      waitReplyMs: 4000,
+      env,
+    });
+    assert.equal(regAskOk.status, "completed");
+    assert.equal(regSubmits, 1);
+    assert.match(regAskOk.replyMarkdown ?? "", /Registered interpreter reply/);
+
+    // Now simulate a replacement process taking over the pane between discovery and verifySendableNow:
+    // discovery sees registered PID (`process.pid`), then verifySendableNow sees a replacement PID -> 0 sends!
+    regSubmits = 0;
+    let regProcReads = 0;
+    const origLocalGetProc = localRex.getBlockProcess.bind(localRex);
+    localRex.getBlockProcess = (blockId: string) => {
+      if (blockId === "block:local-py-reg") {
+        regProcReads++;
+        if (regProcReads >= 2) {
+          return {
+            foreground: {
+              pid: process.pid + 99999,
+              name: "python3.12",
+              path: "/opt/peer/bin/python3.12",
+              cwd,
+            },
+          };
+        }
+      }
+      return origLocalGetProc(blockId);
+    };
+    const regAskReplaced = await askPeer(localRex, pyRegRegistry, {
+      target: "py-reg-agent",
+      prompt: "Should refuse replacement process",
+      waitReplyMs: 2000,
+      env,
+    });
+    localRex.getBlockProcess = origLocalGetProc;
+    localRex.onSubmit = prevLocalSubmitForReg;
+    assert.equal(regAskReplaced.status, "failed");
+    assert.equal(regSubmits, 0, "replacement process must receive zero submissions");
+    assert.match(regAskReplaced.error ?? "", /is no longer running py-reg-agent PID/);
+    localRex.blocks = localRex.blocks.filter((b) => b.block_id !== "block:local-py-reg");
 
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(

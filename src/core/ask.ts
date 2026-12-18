@@ -8,6 +8,7 @@ import {
   getReplyFilePath,
   isRequestRecordDelivered,
   newRequestId,
+  readPaneRegistration,
   readRequestRecord,
   registerPaneSession,
   releaseWaitEdge,
@@ -179,7 +180,7 @@ function verifySendableNow(
   rex: RexClient,
   registry: AdapterRegistry,
   peer: DiscoveredAgentPane,
-  opts: { forceSend?: boolean; serverHostId: string },
+  opts: { forceSend?: boolean; serverHostId: string; isForeignHost?: boolean; env?: NodeJS.ProcessEnv },
 ):
   | { ok: true; statusTree: ReturnType<typeof evaluateProgramStatusTree> }
   | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
@@ -206,12 +207,16 @@ function verifySendableNow(
   const proc = rex.getBlockProcess(peer.blockId);
   const statusRecords = rex.getBlockProgramStatus(peer.blockId);
   const resumeRecords = rex.getBlockResumeRecords(peer.blockId);
+  const isForeignHost = Boolean(opts.isForeignHost || peer.hostId !== opts.serverHostId);
+  const registration = isForeignHost ? null : readPaneRegistration(peer.blockId, peer.harnessPid, opts.env);
   const detected = adapter.detectProcess({
     blockId: peer.blockId,
+    hostId: peer.hostId,
     title: peer.title,
     process: proc,
     statusRecords,
     resumeRecords,
+    registration,
   });
 
   if (!detected || detected.harnessPid !== peer.harnessPid) {
@@ -407,6 +412,8 @@ export async function askPeer(
       const check = verifySendableNow(rex, registry, peer, {
         forceSend: opts.forceSend,
         serverHostId: discovery.callerHostId,
+        isForeignHost: isEffectivelyRemote,
+        env,
       });
       if (check.ok) {
         preSendStatus = {
@@ -1069,12 +1076,16 @@ async function pollRequestUntilSettled(
     let txConfidence = record.transcriptConfidence;
     if (!txPath || !existsSync(txPath)) {
       const resumeRecords = rex.getBlockResumeRecords(record.targetBlockId);
+      const registration = record.isRemoteServer
+        ? null
+        : readPaneRegistration(record.targetBlockId, undefined, opts.env);
       const detected = adapter.detectProcess({
         blockId: record.targetBlockId,
         title: "",
         process: proc,
         statusRecords,
         resumeRecords,
+        registration,
       });
       if (detected) {
         const refreshed = adapter.resolveTranscript(
@@ -1084,6 +1095,7 @@ async function pollRequestUntilSettled(
             process: proc,
             statusRecords,
             resumeRecords,
+            registration,
           },
           detected,
           {

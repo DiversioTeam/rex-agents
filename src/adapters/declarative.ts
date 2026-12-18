@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, posix } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getDangerousArgsEnvVar,
@@ -23,8 +23,8 @@ import type {
 
 const GENERIC_INTERPRETER_NAMES = new Set([
   "python",
-  "python2",
-  "python3",
+  "pythonw",
+  "pypy",
   "node",
   "nodejs",
   "bun",
@@ -32,6 +32,7 @@ const GENERIC_INTERPRETER_NAMES = new Set([
   "tsx",
   "npx",
   "uv",
+  "uvx",
   "ruby",
   "perl",
   "php",
@@ -42,8 +43,31 @@ const GENERIC_INTERPRETER_NAMES = new Set([
   "zsh",
   "fish",
   "dash",
+  "ash",
+  "ksh",
+  "csh",
+  "tcsh",
   "env",
+  "pwsh",
+  "powershell",
+  "lua",
+  "luajit",
+  "elixir",
+  "erl",
+  "rscript",
+  "julia",
+  "groovy",
+  "scala",
+  "swift",
 ]);
+
+const VERSIONED_INTERPRETER_RE =
+  /^(?:pythonw?|pypy|node(?:js)?|ruby|perl|php|java|lua|luajit|bash|zsh|sh)\d+(?:\.\d+)*[a-z]?$/;
+
+function isGenericInterpreterName(rawBase: string): boolean {
+  const lower = rawBase.toLowerCase().replace(/\.exe$/, "");
+  return GENERIC_INTERPRETER_NAMES.has(lower) || VERSIONED_INTERPRETER_RE.test(lower);
+}
 
 function extractConfiguredScript(args?: readonly string[]): string | null {
   if (!args) return null;
@@ -53,6 +77,27 @@ function extractConfiguredScript(args?: readonly string[]): string | null {
     return trimmed;
   }
   return null;
+}
+
+function matchesConfiguredScript(configuredScript: string, entryScript: string, paneCwd: string): boolean {
+  const configuredIsAbs = configuredScript.startsWith("/");
+  const entryIsAbs = entryScript.startsWith("/");
+  const normalizedConfigured = posix.normalize(configuredScript);
+  const normalizedEntry = posix.normalize(entryScript);
+  const normalizedCwd = paneCwd.trim();
+
+  if (configuredIsAbs && entryIsAbs) {
+    return normalizedEntry === normalizedConfigured;
+  }
+  if (!configuredIsAbs && entryIsAbs) {
+    if (!normalizedCwd.startsWith("/")) return false;
+    return normalizedEntry === posix.resolve(normalizedCwd, configuredScript);
+  }
+  if (configuredIsAbs && !entryIsAbs) {
+    if (!normalizedCwd.startsWith("/")) return false;
+    return posix.resolve(normalizedCwd, entryScript) === normalizedConfigured;
+  }
+  return normalizedEntry === normalizedConfigured;
 }
 
 /**
@@ -75,22 +120,20 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
   for (const b of manifest.binaryNames) {
     const trimmed = b.trim();
     if (!trimmed) continue;
-    const lower = trimmed.toLowerCase();
-    const base = basename(trimmed).toLowerCase();
-    if (GENERIC_INTERPRETER_NAMES.has(base)) {
+    const base = basename(trimmed);
+    if (isGenericInterpreterName(base)) {
       interpreterBins.push({
-        exactPath: trimmed.startsWith("/") ? lower : undefined,
+        exactPath: trimmed.startsWith("/") ? posix.normalize(trimmed) : undefined,
         base,
       });
     } else {
+      const lower = trimmed.toLowerCase();
       dedicatedBinSet.add(lower);
-      if (base) dedicatedBinSet.add(base);
+      const lowerBase = base.toLowerCase();
+      if (lowerBase) dedicatedBinSet.add(lowerBase);
     }
   }
   const configuredScript = extractConfiguredScript(manifest.interactiveArgs);
-  const configuredScriptLower = configuredScript?.toLowerCase() ?? null;
-  const configuredScriptIsAbs = Boolean(configuredScript?.startsWith("/"));
-  const configuredScriptBase = configuredScript ? basename(configuredScript).toLowerCase() : null;
   const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
   const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
   const dangerousEnvVar = getDangerousArgsEnvVar(manifest.id);
@@ -155,33 +198,31 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         }
         if (interpreterBins.length === 0) return false;
 
-        // Interpreter-backed adapters (e.g. python3/node running a configured script) MUST NOT
-        // match arbitrary unrelated interpreter processes; require script identity, OSC app match,
-        // or explicit pane registration alongside the interpreter binary.
-        const entryPath = (entry.invoked_path || entry.path || "").toLowerCase();
-        const entryBase = basename(entry.invoked_path || entry.path || entry.name || "").toLowerCase();
+        // Interpreter-backed adapters (e.g. python3/python3.12/node running a configured script) MUST NOT
+        // match arbitrary unrelated interpreter processes; require case-sensitive script identity,
+        // OSC app match, or explicit same-PID pane registration alongside the interpreter binary.
+        const entryPathRaw = (entry.invoked_path || entry.path || "").trim();
+        const entryPathNorm = entryPathRaw ? posix.normalize(entryPathRaw) : "";
+        const entryBase = basename(entryPathRaw || entry.name || "");
         const interpreterMatches = interpreterBins.some((ib) =>
           ib.exactPath
-            ? entryPath
-              ? entryPath === ib.exactPath
+            ? entryPathNorm
+              ? entryPathNorm === ib.exactPath
               : entryBase === ib.base
             : entryBase === ib.base,
         );
         if (!interpreterMatches) return false;
 
-        const entryScript = entry.script?.trim().toLowerCase();
-        if (configuredScriptLower) {
-          if (entryScript) {
-            return configuredScriptIsAbs
-              ? entryScript === configuredScriptLower
-              : basename(entryScript) === configuredScriptBase || entryScript === configuredScriptLower;
-          }
+        const entryScript = entry.script?.trim();
+        if (configuredScript && entryScript) {
+          const paneCwd = entry.cwd?.trim() || snapshot.process.foreground?.cwd?.trim() || "";
+          return matchesConfiguredScript(configuredScript, entryScript, paneCwd);
         }
         const st = evaluateProgramStatusTree(snapshot.statusRecords, entry.pid);
         if (st.effectiveApp && oscApps.has(st.effectiveApp)) {
           return true;
         }
-        if (snapshot.registration?.harness === manifest.id) {
+        if (snapshot.registration?.harness === manifest.id && snapshot.registration.pid === entry.pid) {
           return true;
         }
         return false;

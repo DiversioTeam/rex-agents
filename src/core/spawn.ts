@@ -14,6 +14,7 @@ import {
   listActiveLeases,
   listPaneAliases,
   normalizeAliasName,
+  readPaneRegistration,
   registerPaneSession,
   removeAliasesForBlock,
   setPaneAlias,
@@ -312,12 +313,14 @@ export async function spawnPeerInRex(
 
     const statusRecords = rex.getBlockProgramStatus(blockId);
     const resumeRecords = rex.getBlockResumeRecords(blockId);
+    const registration = isEffectivelyRemote ? null : readPaneRegistration(blockId, undefined, env);
     const detected = adapter.detectProcess({
       blockId,
       title: "",
       process: proc,
       statusRecords,
       resumeRecords,
+      registration,
     });
 
     if (detected) {
