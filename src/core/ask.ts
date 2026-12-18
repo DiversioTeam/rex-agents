@@ -17,8 +17,19 @@ import {
   waitForTargetTurnOrder,
   type PeerRequestRecord,
 } from "../rex/state.js";
+import {
+  isWithinRepoScope,
+  resolveRepoScope,
+  safeRealpath,
+  type RepoScopeIdentity,
+} from "../security/policy.js";
 import { frameUntrustedPeerOutput, redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
-import { discoverAgents, resolveTargetPeer, type DiscoveredAgentPane } from "./discovery.js";
+import {
+  discoverAgents,
+  isWithinRemoteCwdScope,
+  resolveTargetPeer,
+  type DiscoveredAgentPane,
+} from "./discovery.js";
 
 export interface AskOptions {
   target: string;
@@ -180,7 +191,15 @@ function verifySendableNow(
   rex: RexClient,
   registry: AdapterRegistry,
   peer: DiscoveredAgentPane,
-  opts: { forceSend?: boolean; serverHostId: string; isForeignHost?: boolean; env?: NodeJS.ProcessEnv },
+  opts: {
+    forceSend?: boolean;
+    serverHostId: string;
+    isForeignHost?: boolean;
+    cwdFilter?: string;
+    allowCrossRepo?: boolean;
+    callerRepo?: RepoScopeIdentity;
+    env?: NodeJS.ProcessEnv;
+  },
 ):
   | { ok: true; statusTree: ReturnType<typeof evaluateProgramStatusTree> }
   | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
@@ -227,6 +246,59 @@ function verifySendableNow(
       permanent: true,
       reason: `Target ${peer.blockId} is no longer running ${peer.harness} PID ${peer.harnessPid} (pane exited to shell or changed process).`,
     };
+  }
+
+  // Re-verify the original directory/repository scope against the live harness PID's current cwd
+  // so a worker that changed checkouts while queued or waiting for idle cannot receive a prompt
+  // meant for a different directory.
+  const harnessEntry =
+    proc.foreground?.pid === detected.harnessPid
+      ? proc.foreground
+      : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
+  const currentCwd =
+    harnessEntry?.cwd ||
+    (detected.isForegroundItself ? proc.foreground?.cwd : undefined) ||
+    resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd ||
+    "";
+  if (isForeignHost) {
+    if (!opts.allowCrossRepo) {
+      if (!opts.cwdFilter || !isWithinRemoteCwdScope(currentCwd, opts.cwdFilter)) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} changed working directory to "${currentCwd || "(unknown)"}", outside requested remote scope "${opts.cwdFilter ?? "(none)"}".`,
+        };
+      }
+    } else if (opts.cwdFilter && !isWithinRemoteCwdScope(currentCwd, opts.cwdFilter)) {
+      return {
+        ok: false,
+        permanent: true,
+        reason: `Target ${peer.blockId} changed working directory to "${currentCwd || "(unknown)"}", outside requested remote scope "${opts.cwdFilter}".`,
+      };
+    }
+  } else if (currentCwd) {
+    const targetRepo = resolveRepoScope(currentCwd);
+    if (
+      !opts.allowCrossRepo &&
+      opts.callerRepo &&
+      !isWithinRepoScope(opts.callerRepo, targetRepo, {
+        allowCrossRepo: false,
+        allowSiblingWorktrees: true,
+      })
+    ) {
+      return {
+        ok: false,
+        permanent: true,
+        reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside caller repository scope.`,
+      };
+    }
+    if (opts.cwdFilter && !isWithinRemoteCwdScope(targetRepo.canonicalCwd, safeRealpath(opts.cwdFilter))) {
+      return {
+        ok: false,
+        permanent: true,
+        reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside requested scope "${opts.cwdFilter}".`,
+      };
+    }
   }
 
   if (!detected.isForegroundItself) {
@@ -415,6 +487,9 @@ export async function askPeer(
         forceSend: opts.forceSend,
         serverHostId: discovery.callerHostId,
         isForeignHost: isEffectivelyRemote,
+        cwdFilter: opts.cwdFilter,
+        allowCrossRepo: opts.allowCrossRepo,
+        callerRepo: discovery.callerRepo,
         env,
       });
       if (check.ok) {

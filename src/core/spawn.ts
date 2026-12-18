@@ -128,15 +128,16 @@ function getRemoteAbsoluteBinaryPath(
   const envKey = getRemoteBinaryEnvVar(adapter.id);
   const override = env[envKey]?.trim();
   const preferredName = adapter.primaryBinaryName?.trim() || adapter.id;
+  const hasDisallowedControlChar = (p: string): boolean => /[\0\r\n\t\v\f]/.test(p);
   if (override) {
-    if (!override.startsWith("/") || /\s/.test(override)) {
+    if (!override.startsWith("/") || hasDisallowedControlChar(override)) {
       throw new Error(
-        `Invalid ${envKey}="${override}": remote launches require an absolute POSIX executable path with no spaces (for example /usr/local/bin/${basename(preferredName)}).`,
+        `Invalid ${envKey}="${override}": remote launches require an absolute POSIX executable path without control characters (for example /usr/local/bin/${basename(preferredName)}).`,
       );
     }
     return override;
   }
-  if (preferredName.startsWith("/") && !/\s/.test(preferredName)) {
+  if (preferredName.startsWith("/") && !hasDisallowedControlChar(preferredName)) {
     return preferredName;
   }
   throw new Error(

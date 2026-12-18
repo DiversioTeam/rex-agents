@@ -40,7 +40,7 @@ function normalizeRemotePath(raw: string): string {
   return normalized.replace(/\/+$/, "");
 }
 
-function isWithinRemoteCwdScope(paneCwd: string, cwdFilter: string): boolean {
+export function isWithinRemoteCwdScope(paneCwd: string, cwdFilter: string): boolean {
   const normPane = normalizeRemotePath(paneCwd);
   const normFilter = normalizeRemotePath(cwdFilter);
   if (!normPane || !normFilter) return false;

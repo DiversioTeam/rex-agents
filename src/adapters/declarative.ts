@@ -217,8 +217,24 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
   if (manifest.schemaVersion !== 1 || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(manifest.id)) {
     throw new Error(`Invalid declarative adapter manifest id/version: ${JSON.stringify(manifest.id)}`);
   }
-  if (!Array.isArray(manifest.binaryNames) || manifest.binaryNames.length === 0) {
-    throw new Error(`Declarative adapter "${manifest.id}" must declare at least one binaryName`);
+  if (
+    !Array.isArray(manifest.binaryNames) ||
+    manifest.binaryNames.length === 0 ||
+    !manifest.binaryNames.every((b) => typeof b === "string" && b.trim().length > 0)
+  ) {
+    throw new Error(`Declarative adapter "${manifest.id}" must declare at least one non-empty string binaryName`);
+  }
+  if (
+    manifest.scriptPath !== undefined &&
+    (typeof manifest.scriptPath !== "string" || manifest.scriptPath.trim().length === 0)
+  ) {
+    throw new Error(`Declarative adapter "${manifest.id}" scriptPath must be a non-empty string when provided`);
+  }
+  if (
+    manifest.interactiveArgs !== undefined &&
+    (!Array.isArray(manifest.interactiveArgs) || !manifest.interactiveArgs.every((a) => typeof a === "string"))
+  ) {
+    throw new Error(`Declarative adapter "${manifest.id}" interactiveArgs must be an array of strings when provided`);
   }
 
   const readyRe = manifest.readyPromptRegex ? new RegExp(manifest.readyPromptRegex, "m") : null;

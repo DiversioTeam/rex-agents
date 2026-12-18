@@ -985,7 +985,7 @@ export async function runMcpStdioServer(
       }
     }
     const batchForbiddenVersion =
-      negotiatedProtocolVersion !== null && negotiatedProtocolVersion >= "2025-06-18"
+      negotiatedProtocolVersion !== null && negotiatedProtocolVersion !== "2025-03-26"
         ? negotiatedProtocolVersion
         : null;
     const task = (async () => {

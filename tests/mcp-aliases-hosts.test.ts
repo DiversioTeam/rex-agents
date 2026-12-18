@@ -3488,6 +3488,176 @@ console.log("{}");
       remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== hitId && b.block_id !== otherId);
     }
 
+    // Case 6j-12 (Queued remote ask where the worker changes checkout with the SAME PID before delivery):
+    // `verifySendableNow` MUST re-check the live harness PID's cwd against the original `--cwd` scope
+    // and fail permanently with ZERO submissions!
+    remoteRex.blocks.push({
+      block_id: "block:remote-cwd-drift",
+      window_id: "window:remote-cwd-drift",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-cwd-drift", {
+      foreground: { pid: 66100, name: "claude", cwd: "/srv/project-a" },
+    });
+    remoteRex.statuses.set("block:remote-cwd-drift", [
+      { owner: { pid: 66100, name: "claude" }, app: "claude", state: "idle" },
+    ]);
+    remoteRex.screens.set("block:remote-cwd-drift", "❯ ");
+    let driftProcReads = 0;
+    let driftSubmits = 0;
+    const origRemoteGetProcForDrift = remoteRex.getBlockProcess.bind(remoteRex);
+    const prevRemoteSubmitForDrift = remoteRex.onSubmit;
+    remoteRex.onSubmit = (blockId) => {
+      if (blockId === "block:remote-cwd-drift") driftSubmits++;
+    };
+    remoteRex.getBlockProcess = (blockId: string) => {
+      if (blockId === "block:remote-cwd-drift") {
+        driftProcReads++;
+        if (driftProcReads >= 2) {
+          return {
+            foreground: { pid: 66100, name: "claude", cwd: "/srv/project-b" },
+          };
+        }
+      }
+      return origRemoteGetProcForDrift(blockId);
+    };
+    const driftAsk = await askPeer(remoteRex, registry, {
+      target: "block:remote-cwd-drift",
+      cwdFilter: "/srv/project-a",
+      prompt: "Must not deliver after worker cd'd to /srv/project-b",
+      waitReplyMs: 2000,
+      env,
+    });
+    remoteRex.getBlockProcess = origRemoteGetProcForDrift;
+    remoteRex.onSubmit = prevRemoteSubmitForDrift;
+    assert.equal(driftAsk.status, "failed");
+    assert.equal(driftSubmits, 0, "worker that changed checkout before delivery must receive zero submissions");
+    assert.match(driftAsk.error ?? "", /changed working directory.*\/srv\/project-b.*outside requested remote scope/);
+    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-cwd-drift");
+
+    // Case 6j-13 (Malformed `scriptPath: ["worker.py"]` JSON manifest fails at load time with a warning
+    // instead of crashing discovery for healthy adapters):
+    const badManifestXdg = join(tmp, "xdg-bad-scriptpath");
+    const badManifestDir = join(badManifestXdg, "rex-agents", "adapters");
+    mkdirSync(badManifestDir, { recursive: true });
+    writeFileSync(
+      join(badManifestDir, "bad-script.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "bad-script-agent",
+        displayName: "Bad Script Agent",
+        binaryNames: ["python3"],
+        scriptPath: ["worker.py"],
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(badManifestDir, "good-script.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "good-script-agent",
+        displayName: "Good Script Agent",
+        binaryNames: ["python3"],
+        scriptPath: "/srv/peer/good.py",
+        readyPromptRegex: "ready>",
+      }),
+      { mode: 0o600 },
+    );
+    const badManifestEnv: NodeJS.ProcessEnv = { ...env, XDG_CONFIG_HOME: badManifestXdg };
+    const loadedReg = new AdapterRegistry(undefined, { env: badManifestEnv });
+    assert.ok(
+      loadedReg.warnings.some((w) => w.includes("bad-script.json") && w.includes("scriptPath")),
+      "malformed scriptPath manifest must be skipped with a load-time warning",
+    );
+    assert.equal(loadedReg.get("bad-script-agent"), undefined);
+    assert.ok(loadedReg.get("good-script-agent"));
+    remoteRex.blocks.push({
+      block_id: "block:remote-good-py",
+      window_id: "window:remote-good-py",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-good-py", {
+      foreground: { pid: 66110, name: "python3", path: "/usr/bin/python3", script: "/srv/peer/good.py", cwd: "/srv/peer" },
+    });
+    remoteRex.statuses.set("block:remote-good-py", []);
+    remoteRex.screens.set("block:remote-good-py", "ready>");
+    const goodDisc = discoverAgents(remoteRex, loadedReg, { cwdFilter: "/srv/peer", idleOnly: true, env: badManifestEnv });
+    assert.deepEqual(goodDisc.agents.map((a) => a.blockId), ["block:remote-good-py"]);
+    remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-good-py");
+
+    // Case 6j-14 (Remote executable paths containing spaces, e.g. `/opt/Agent Tools/aider` via override
+    // and `/opt/Agent Tools/custom-worker` via `binaryNames[0]`, are passed intact as a single argv element):
+    const spaceAiderEnv: NodeJS.ProcessEnv = {
+      ...env,
+      REX_AGENTS_REMOTE_BIN_AIDER: "/opt/Agent Tools/aider",
+    };
+    let capturedSpaceAiderCmd: readonly string[] | undefined;
+    const prevRemoteOpenForSpace = remoteRex.onOpenWindow;
+    remoteRex.onOpenWindow = (o) => {
+      capturedSpaceAiderCmd = o.command;
+      remoteRex.blocks.push({
+        block_id: "block:remote-space-aider",
+        window_id: "window:remote-space-aider",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-space-aider", {
+        foreground: { pid: 66120, name: "aider", path: "/opt/Agent Tools/aider", cwd: "/srv/space-app" },
+      });
+      remoteRex.statuses.set("block:remote-space-aider", []);
+      remoteRex.screens.set("block:remote-space-aider", "ask> ");
+      return { window_id: "window:remote-space-aider", block_ids: ["block:remote-space-aider"] };
+    };
+    await spawnPeerInRex(remoteRex, registry, {
+      harness: "aider",
+      cwd: "/srv/space-app",
+      placement: { kind: "window", name: "space-aider" },
+      bootTimeoutMs: 4000,
+      env: spaceAiderEnv,
+    });
+    assert.deepEqual(capturedSpaceAiderCmd, ["/opt/Agent Tools/aider", "--no-auto-commits"]);
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-space-aider"], env: spaceAiderEnv });
+
+    const spaceDeclAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "space-worker",
+      displayName: "Space Worker",
+      binaryNames: ["/opt/Agent Tools/custom-worker"],
+      readyPromptRegex: "ready>",
+    });
+    const spaceDeclReg = new AdapterRegistry([spaceDeclAdapter], { loadUserDeclarative: false });
+    let capturedSpaceDeclCmd: readonly string[] | undefined;
+    remoteRex.onOpenWindow = (o) => {
+      capturedSpaceDeclCmd = o.command;
+      remoteRex.blocks.push({
+        block_id: "block:remote-space-decl",
+        window_id: "window:remote-space-decl",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-space-decl", {
+        foreground: { pid: 66121, name: "custom-worker", path: "/opt/Agent Tools/custom-worker", cwd: "/srv/space-app" },
+      });
+      remoteRex.statuses.set("block:remote-space-decl", []);
+      remoteRex.screens.set("block:remote-space-decl", "ready>");
+      return { window_id: "window:remote-space-decl", block_ids: ["block:remote-space-decl"] };
+    };
+    await spawnPeerInRex(remoteRex, spaceDeclReg, {
+      harness: "space-worker",
+      cwd: "/srv/space-app",
+      placement: { kind: "window", name: "space-decl" },
+      bootTimeoutMs: 4000,
+      env,
+    });
+    remoteRex.onOpenWindow = prevRemoteOpenForSpace;
+    assert.deepEqual(capturedSpaceDeclCmd, ["/opt/Agent Tools/custom-worker"]);
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-space-decl"], env });
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-space-aider" && b.block_id !== "block:remote-space-decl",
+    );
+
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
     // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the
     // live registered PID, and MUST refuse delivery (0 sends) if the pane is replaced by a different PID!
@@ -5501,6 +5671,53 @@ if (args.includes("whoami")) {
     assert.equal(juneFrames[2]?.error?.code, -32600);
     assert.equal(juneBatchGetRexCalls, 0, "batched initialize and 2025-06-18 batch rejection must execute zero tools");
     assert.deepEqual(juneFrames[3], { jsonrpc: "2.0", id: 12, result: {} });
+
+    // Negotiating MCP `2024-11-05` (before batching was introduced in `2025-03-26`) MUST ALSO
+    // reject JSON-RPC batches with -32600 (id: null) and ZERO tool invocations!
+    let novBatchGetRexCalls = 0;
+    const novIn = new PassThrough();
+    const novOut = new PassThrough();
+    let novRaw = "";
+    novOut.setEncoding("utf8");
+    novOut.on("data", (d: string) => {
+      novRaw += d;
+    });
+    const novServerPromise = runMcpStdioServer(
+      {
+        version: "0.3.0-test",
+        registry,
+        env,
+        getRex: () => {
+          novBatchGetRexCalls++;
+          return localRex;
+        },
+      },
+      { input: novIn, output: novOut },
+    );
+    novIn.write(
+      [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 10, method: "ping" },
+          { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "list_agents", arguments: {} } },
+        ]),
+        JSON.stringify({ jsonrpc: "2.0", id: 12, method: "ping" }),
+      ].join("\n") + "\n",
+    );
+    novIn.end();
+    await novServerPromise;
+    const novFrames = novRaw
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { id: number | null; result?: { protocolVersion?: string }; error?: { code: number } });
+    assert.equal(novFrames.length, 3);
+    assert.equal(novFrames[0]?.id, 1);
+    assert.equal(novFrames[0]?.result?.protocolVersion, "2024-11-05");
+    assert.equal(novFrames[1]?.id, null);
+    assert.equal(novFrames[1]?.error?.code, -32600);
+    assert.equal(novBatchGetRexCalls, 0, "2024-11-05 batch rejection must execute zero tools");
+    assert.deepEqual(novFrames[2], { jsonrpc: "2.0", id: 12, result: {} });
 
     // `mcp --print-config` MUST preserve `--host <label>` as separate argv elements when supplied,
     // and emit `["mcp"]` when omitted!
