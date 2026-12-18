@@ -259,8 +259,12 @@ function asString(val: unknown): string | undefined {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
 }
 
-function asBool(val: unknown): boolean | undefined {
-  return typeof val === "boolean" ? val : undefined;
+function asBool(val: unknown, fieldName: string, toolName: string): boolean | undefined {
+  if (val === undefined) return undefined;
+  if (typeof val !== "boolean") {
+    throw new Error(`${toolName} ${fieldName} must be a boolean when provided.`);
+  }
+  return val;
 }
 
 function asNum(val: unknown): number | undefined {
@@ -392,8 +396,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         sessionId: asString(args.session) ?? "all",
         harnessFilter: asString(args.harness),
         cwdFilter: asString(args.cwd),
-        idleOnly: asBool(args.idle_only),
-        allowCrossRepo: asBool(args.allow_cross_repo),
+        idleOnly: asBool(args.idle_only, "idle_only", "list_agents"),
+        allowCrossRepo: asBool(args.allow_cross_repo, "allow_cross_repo", "list_agents"),
         allowSiblingWorktrees: true,
         includeSelf: true,
         env,
@@ -408,13 +412,15 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const target = asString(args.target);
       if (!target) throw new Error("peek_agent requires target");
       const host = parseOptionalHostArg(args.host, "peek_agent");
+      const allowScreenFallback = asBool(args.allow_screen, "allow_screen", "peek_agent");
+      const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "peek_agent");
       return peekPeer(deps.getRex(host), deps.registry, {
         target,
         maxTurns: asNum(args.turns) ?? 6,
         searchRegex: asString(args.search),
         cwdFilter: asString(args.cwd),
-        allowScreenFallback: asBool(args.allow_screen),
-        allowCrossRepo: asBool(args.allow_cross_repo),
+        allowScreenFallback,
+        allowCrossRepo,
         sessionId: "all",
         env,
       });
@@ -435,9 +441,18 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const target = asString(args.target);
       const prompt = typeof args.prompt === "string" ? args.prompt : "";
       if (!target || !prompt.trim()) throw new Error("ask_agent requires non-empty target and prompt");
-      const readOnly = asBool(args.read_only);
-      const allowActions = asBool(args.allow_actions);
-      const dangerous = asBool(args.dangerous);
+      const readOnly = asBool(args.read_only, "read_only", "ask_agent");
+      const allowActions = asBool(args.allow_actions, "allow_actions", "ask_agent");
+      const dangerous = asBool(args.dangerous, "dangerous", "ask_agent");
+      const headless = asBool(args.headless, "headless", "ask_agent");
+      const keep = asBool(args.keep, "keep", "ask_agent") ?? false;
+      const noWait = asBool(args.no_wait, "no_wait", "ask_agent");
+      const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "ask_agent");
+      const allowPrivilegedTarget = asBool(
+        args.allow_privileged_target,
+        "allow_privileged_target",
+        "ask_agent",
+      );
       if (dangerous && readOnly) {
         throw new Error("Cannot combine dangerous=true with read_only=true.");
       }
@@ -457,11 +472,11 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
             : allowActions
               ? "default"
               : "read-only";
-        if (asBool(args.headless)) {
+        if (headless) {
           if (host) {
             throw new Error("Cannot combine host with headless=true; headless runs locally.");
           }
-          if (asBool(args.no_wait)) {
+          if (noWait) {
             throw new Error(
               "Cannot combine headless=true with no_wait=true; no_wait requires pane mode.",
             );
@@ -473,13 +488,12 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
             model: asString(args.model),
             permissionProfile: profile,
             subagentPolicy: subagents,
-            allowCrossRepo: asBool(args.allow_cross_repo),
+            allowCrossRepo,
             timeoutMs: waitMs,
             env,
           });
         }
         const rex = deps.getRex(host);
-        const keep = asBool(args.keep) ?? false;
         const sp = await spawnPeerInRex(rex, deps.registry, {
           harness,
           cwd: asString(args.cwd),
@@ -488,10 +502,10 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           subagentPolicy: subagents,
           ephemeral: !keep,
           focus: false,
-          allowCrossRepo: asBool(args.allow_cross_repo),
+          allowCrossRepo,
           initialPrompt: prompt,
           waitReplyMs: waitMs,
-          noWait: asBool(args.no_wait),
+          noWait,
           env,
         });
         const outcome = sp.initialAskOutcome!;
@@ -529,10 +543,10 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         cwdFilter: asString(args.cwd),
         readOnly: allowActions ? false : (readOnly ?? true),
         subagents,
-        allowCrossRepo: asBool(args.allow_cross_repo),
-        allowPrivilegedTarget: asBool(args.allow_privileged_target),
+        allowCrossRepo,
+        allowPrivilegedTarget,
         waitReplyMs: waitMs,
-        noWait: asBool(args.no_wait),
+        noWait,
         sessionId: "all",
         env,
       });
@@ -555,6 +569,9 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         throw new Error("Cannot combine host with mode='headless'; headless runs locally.");
       }
       const permissionProfile = asProfile(args.permission_profile, "read-only");
+      const subagents = asSubagents(args.subagents);
+      const keepPanes = asBool(args.keep, "keep", "fanout_agents");
+      const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "fanout_agents");
       const waitMs = parseWaitSecondsMs(args.wait_seconds, 240, "fanout_agents");
       return fanoutPeers(
         mode === "headless" ? (null as unknown as RexClient) : deps.getRex(host),
@@ -565,9 +582,9 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           mode,
           cwd: asString(args.cwd),
           permissionProfile,
-          subagents: asSubagents(args.subagents),
-          keepPanes: asBool(args.keep),
-          allowCrossRepo: asBool(args.allow_cross_repo),
+          subagents,
+          keepPanes,
+          allowCrossRepo,
           timeoutMs: waitMs,
           env,
         },
@@ -578,11 +595,15 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const harness = asString(args.harness);
       if (!harness) throw new Error("spawn_agent requires harness");
       const host = parseOptionalHostArg(args.host, "spawn_agent");
-      const rex = deps.getRex(host);
       const splitDir = asString(args.split) as "right" | "left" | "above" | "below" | undefined;
       if (splitDir && !["right", "left", "above", "below"].includes(splitDir)) {
         throw new Error(`Invalid split direction "${splitDir}"`);
       }
+      const permissionProfile = asProfile(args.permission_profile, "default");
+      const subagentPolicy = asSubagents(args.subagents);
+      const ephemeral = asBool(args.ephemeral, "ephemeral", "spawn_agent");
+      const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "spawn_agent");
+      const rex = deps.getRex(host);
       const who = rex.whoami();
       const isSameLocal = isRexClientSameAsLocal(rex, who);
       const anchor = isSameLocal ? env.REX_BLOCK?.trim() || who.block_id : undefined;
@@ -603,18 +624,18 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         cwd: asString(args.cwd),
         placement,
         model: asString(args.model),
-        permissionProfile: asProfile(args.permission_profile, "default"),
-        subagentPolicy: asSubagents(args.subagents),
-        ephemeral: asBool(args.ephemeral),
+        permissionProfile,
+        subagentPolicy,
+        ephemeral,
         focus: false,
-        allowCrossRepo: asBool(args.allow_cross_repo),
+        allowCrossRepo,
         env,
       });
     }
 
     if (name === "close_agents") {
       const host = parseOptionalHostArg(args.host, "close_agents");
-      const onlyMine = asBool(args.only_mine) ?? false;
+      const onlyMine = asBool(args.only_mine, "only_mine", "close_agents") ?? false;
       const targetsRaw = args.targets;
       if (targetsRaw !== undefined && !Array.isArray(targetsRaw)) {
         throw new Error("close_agents targets must be an array of non-empty block IDs or @aliases.");

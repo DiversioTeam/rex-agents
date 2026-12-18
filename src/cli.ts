@@ -56,6 +56,14 @@ const VALUE_FLAGS = new Set([
   "--alias",
 ]);
 
+function hasPreSeparatorJsonFlag(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") return false;
+    if (arg === "--json") return true;
+  }
+  return false;
+}
+
 function parseArgs(argv: readonly string[]): ParsedFlags {
   const positionals: string[] = [];
   const booleans = new Set<string>();
@@ -185,11 +193,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  const jsonOut = argv.slice(1).includes("--json");
+  const subArgv = argv.slice(1);
+  let jsonOut = hasPreSeparatorJsonFlag(subArgv);
   const registry = new AdapterRegistry();
 
   try {
-    const flags = parseArgs(argv.slice(1));
+    const flags = parseArgs(subArgv);
+    jsonOut = flags.booleans.has("--json");
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
         const bin = a.resolveBinary();

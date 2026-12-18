@@ -610,6 +610,22 @@ if (args.includes("hosts")) {
     assert.match(badJsonParsed.error, /requires a value/);
     assert.equal(readFileSync(argLog, "utf8").trim().split("\n").length, callsBeforeBadHost);
 
+    // Verify `--` stops flag scanning so positional `--json` does NOT switch output to JSON!
+    const adaptersAfterSep = spawnSync(process.execPath, [cliEntry, "adapters", "--", "--json"], {
+      env: { ...env, REX_CLI_PATH: fakeRexBin },
+      encoding: "utf8",
+    });
+    assert.equal(adaptersAfterSep.status, 0);
+    assert.throws(() => JSON.parse(adaptersAfterSep.stdout), "adapters -- --json must emit human text, not JSON");
+    assert.match(adaptersAfterSep.stdout, /claude/);
+
+    const adaptersJsonFlag = spawnSync(process.execPath, [cliEntry, "adapters", "--json"], {
+      env: { ...env, REX_CLI_PATH: fakeRexBin },
+      encoding: "utf8",
+    });
+    assert.equal(adaptersJsonFlag.status, 0);
+    assert.ok(Array.isArray((JSON.parse(adaptersJsonFlag.stdout) as { adapters?: unknown[] }).adapters));
+
     // Verify `list --host all` prints unreachable-host warnings even when 0 agents are found!
     const fakeEmptyMultiBin = join(tmp, "fake-empty-multi-rex");
     writeFileSync(
@@ -1478,6 +1494,90 @@ console.log("{}");
     assert.equal(rf.results[0]?.ok, true);
     assert.match(rf.results[0]?.replyMarkdown ?? "", /Remote fanout reply/);
 
+    // 9b. Explicit remote `cwd` is preserved through delivery: if the remote harness starts in
+    // `/srv/project-b` when the caller selected `/srv/project-a`, both `spawnPeerInRex` (with
+    // initialPrompt) and `fanoutPeers` MUST refuse delivery with ZERO submissions!
+    let mismatchSeq = 0;
+    remoteRex.onOpenWindow = () => {
+      mismatchSeq++;
+      const bid = `block:rf-mismatch-${mismatchSeq}`;
+      remoteRex.blocks.push({
+        block_id: bid,
+        window_id: `window:rf-mismatch-${mismatchSeq}`,
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set(bid, {
+        foreground: { pid: 55100 + mismatchSeq, name: "custom-coder-cli", cwd: "/srv/project-b" },
+      });
+      remoteRex.statuses.set(bid, []);
+      remoteRex.screens.set(bid, "ready>");
+      return { window_id: `window:rf-mismatch-${mismatchSeq}`, block_ids: [bid] };
+    };
+    let cwdSubmits = 0;
+    remoteRex.onSubmit = (blockId, text) => {
+      cwdSubmits++;
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(blockId, `${text}\n\nExplicit remote cwd reply.\n${buildReplySentinel(reqId)}\nready>`);
+    };
+    await assert.rejects(
+      () =>
+        spawnPeerInRex(remoteRex, declReg, {
+          harness: "custom-coder",
+          cwd: "/srv/project-a",
+          placement: { kind: "window", name: "mismatch-spawn" },
+          initialPrompt: "Must not reach project-b",
+          waitReplyMs: 2000,
+          env: remoteBinEnv,
+        }),
+      /No peer agent panes found on remote host/,
+    );
+    assert.equal(
+      cwdSubmits,
+      0,
+      "spawnPeerInRex must send zero submissions when remote cwd mismatches explicit caller cwd",
+    );
+
+    const rfMismatch = await fanoutPeers(remoteRex, declReg, {
+      harnesses: ["custom-coder"],
+      cwd: "/srv/project-a",
+      prompt: "Must not reach project-b via fanout",
+      timeoutMs: 2000,
+      env: remoteBinEnv,
+    });
+    assert.equal(rfMismatch.results[0]?.ok, false);
+    assert.equal(
+      cwdSubmits,
+      0,
+      "fanoutPeers must send zero submissions when remote cwd mismatches explicit caller cwd",
+    );
+
+    // Explicit remote `cwd` matching the spawned pane's observed cwd succeeds normally!
+    remoteRex.onOpenWindow = () => {
+      remoteRex.blocks.push({
+        block_id: "block:rf-match-a",
+        window_id: "window:rf-match-a",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:rf-match-a", {
+        foreground: { pid: 55201, name: "custom-coder-cli", cwd: "/srv/project-a" },
+      });
+      remoteRex.statuses.set("block:rf-match-a", []);
+      remoteRex.screens.set("block:rf-match-a", "ready>");
+      return { window_id: "window:rf-match-a", block_ids: ["block:rf-match-a"] };
+    };
+    const matchSpawn = await spawnPeerInRex(remoteRex, declReg, {
+      harness: "custom-coder",
+      cwd: "/srv/project-a",
+      placement: { kind: "window", name: "match-spawn" },
+      initialPrompt: "Allowed in project-a",
+      waitReplyMs: 5000,
+      env: remoteBinEnv,
+    });
+    assert.equal(matchSpawn.initialAskOutcome?.status, "completed");
+    assert.equal(cwdSubmits, 1);
+
     // Verify local enforced_by_lease readOnlyMode is persisted and restored via getPeerRequestResult!
     const localLease = await createPreSpawnLease(
       {
@@ -1707,6 +1807,74 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     });
     assert.equal((closeBlankHost?.result as { isError: boolean }).isError, true);
     assert.equal(localRex.closedBlocks.length, 0);
+
+    // 5a. MCP `close_agents` rejects wrong-type `only_mine` ("true") BEFORE selecting a Rex client,
+    // preserving another owner's named lease with zero close calls!
+    const otherOwnerLease = await createPreSpawnLease(
+      {
+        hostId: localRex.who.host_id,
+        serverInstanceId: localRex.who.instance_id,
+        sessionId: "session:1",
+        harness: "claude",
+        cwd,
+        ownerBlockId: "block:other-owner",
+        ephemeral: true,
+      },
+      env,
+    );
+    await updateLease(
+      otherOwnerLease.leaseId,
+      {
+        status: "active",
+        blockId: "block:other-owned-pane",
+        spawnedPid: process.pid,
+        spawnedStartSig: getProcessStartSignature(process.pid),
+      },
+      env,
+    );
+    let getRexCallsOnBadBool = 0;
+    const strictBoolDispatch = createMcpDispatcher({
+      registry,
+      getRex: () => {
+        getRexCallsOnBadBool++;
+        return localRex;
+      },
+      version: "0.3.0-test",
+      env: { ...env, REX_BLOCK: "block:caller-1" },
+    });
+    const badOnlyMine = await strictBoolDispatch({
+      jsonrpc: "2.0",
+      id: 710,
+      method: "tools/call",
+      params: {
+        name: "close_agents",
+        arguments: { targets: ["block:other-owned-pane"], only_mine: "true" },
+      },
+    });
+    assert.equal((badOnlyMine?.result as { isError: boolean }).isError, true);
+    assert.match(
+      (badOnlyMine?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      /only_mine must be a boolean/,
+    );
+    assert.equal(getRexCallsOnBadBool, 0, "wrong-type only_mine must reject before selecting a Rex client");
+    assert.equal(localRex.closedBlocks.length, 0);
+    assert.equal(listActiveLeases({ blockId: "block:other-owned-pane" }, env).length, 1);
+
+    const badReadOnly = await strictBoolDispatch({
+      jsonrpc: "2.0",
+      id: 711,
+      method: "tools/call",
+      params: {
+        name: "ask_agent",
+        arguments: { target: "block:peer-mcp", prompt: "Inspect", read_only: "true" },
+      },
+    });
+    assert.equal((badReadOnly?.result as { isError: boolean }).isError, true);
+    assert.match(
+      (badReadOnly?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      /read_only must be a boolean/,
+    );
+    assert.equal(getRexCallsOnBadBool, 0);
 
     // 5b. Ephemeral MCP `ask_agent(target="new:...")` reports `kept: true` + `cleanupWarning` when close skips!
     const ephemAdapter: HarnessAdapter = {
