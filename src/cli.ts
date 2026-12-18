@@ -645,7 +645,9 @@ async function main(): Promise<void> {
           `Request ${out.requestId}: status=${out.status}${out.error ? ` — ${out.error}` : ""}${out.resumeCommand ? `\nResume with: ${out.resumeCommand}` : ""}`,
         );
       }
-      if (out.status === "failed" || out.status === "blocked") process.exitCode = 1;
+      if (out.status === "failed" || out.status === "blocked" || out.status === "timed_out") {
+        process.exitCode = 1;
+      }
       return;
     }
 
@@ -757,7 +759,9 @@ async function main(): Promise<void> {
         } else {
           console.log(`Request ${outcome.requestId} on ${sp.blockId}: status=${outcome.status} ${outcome.error ?? ""}`);
         }
-        if (outcome.status === "failed" || outcome.status === "blocked") process.exitCode = 1;
+        if (outcome.status === "failed" || outcome.status === "blocked" || outcome.status === "timed_out") {
+          process.exitCode = 1;
+        }
         return;
       }
 
@@ -793,7 +797,9 @@ async function main(): Promise<void> {
           `Request ${out.requestId} (${out.targetHarness} @ ${out.targetBlockId}): status=${out.status}${out.error ? ` — ${out.error}` : ""}${out.resumeCommand ? `\nResume waiting: ${out.resumeCommand}` : ""}`,
         );
       }
-      if (out.status === "failed" || out.status === "blocked") process.exitCode = 1;
+      if (out.status === "failed" || out.status === "blocked" || out.status === "timed_out") {
+        process.exitCode = 1;
+      }
       return;
     }
 

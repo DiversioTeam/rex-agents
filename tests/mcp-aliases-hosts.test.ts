@@ -1713,6 +1713,17 @@ console.log("{}");
     assert.equal(waitAfterPreTimeout2.resumeCommand, undefined);
     assert.equal(getPeerRequestResult(preDeliveryTimeout.requestId, { env }).status, "timed_out");
 
+    // CLI `wait` for a pre-delivery `timed_out` request MUST exit non-zero alongside JSON status="timed_out"!
+    const cliWaitTimedOut = spawnSync(
+      process.execPath,
+      [cliEntry, "wait", preDeliveryTimeout.requestId, "--json"],
+      { env: { ...env, REX_CLI_PATH: fakeRexBin }, encoding: "utf8" },
+    );
+    assert.equal(cliWaitTimedOut.status, 1);
+    const cliWaitTimedOutJson = JSON.parse(cliWaitTimedOut.stdout) as { status: string; resumeCommand?: string };
+    assert.equal(cliWaitTimedOutJson.status, "timed_out");
+    assert.equal(cliWaitTimedOutJson.resumeCommand, undefined);
+
     // Case 5 (real built-in Codex adapter): request A gets final_answer + task_complete, then turn B
     // starts (task_started + user message, leaving txState.isIdle=false) and exits / closes pane.
     // Both `wait(A)` and `get_result(A)` MUST recover A's finalized transcript answer!
@@ -1853,6 +1864,55 @@ console.log("{}");
     const piStoredA = getPeerRequestResult(piReqA.requestId, { env });
     assert.equal(piStoredA.status, "completed");
     assert.equal(piStoredA.replyMarkdown, "Pi Turn A finalized answer");
+
+    // Case 6b (Pi interrupted stopReason "aborted" and "error"): partial text MUST NOT be accepted
+    // as a finalized `completed` answer when followed by Turn B and worker exit!
+    for (const badStopReason of ["aborted", "error"] as const) {
+      localRex.processes.set("block:local-pi", { foreground: { pid: process.pid, name: "pi", cwd } });
+      localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
+      const piInterruptedReq = await askPeer(localRex, piLocalReg, {
+        target: "block:local-pi",
+        prompt: `Pi interrupted ${badStopReason}`,
+        noWait: true,
+        env,
+      });
+      writeFileSync(
+        piSessionPath,
+        [
+          JSON.stringify({
+            type: "message",
+            id: "i1",
+            parentId: null,
+            message: { role: "user", content: [{ type: "text", text: `request_id=${piInterruptedReq.requestId}\nPi interrupted` }] },
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "i2",
+            parentId: "i1",
+            message: { role: "assistant", stopReason: badStopReason, content: [{ type: "text", text: "Partial fragment before interrupt..." }] },
+          }),
+          JSON.stringify({
+            type: "message",
+            id: "i3",
+            parentId: "i2",
+            message: { role: "user", content: [{ type: "text", text: "Later Turn B prompt" }] },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      localRex.processes.set("block:local-pi", { last_exit: 1 });
+      localRex.statuses.set("block:local-pi", []);
+      const piInterruptedWait = await waitForPeerRequest(localRex, piLocalReg, piInterruptedReq.requestId, {
+        waitMs: 4000,
+        env,
+      });
+      assert.equal(
+        piInterruptedWait.status,
+        "failed",
+        `Pi stopReason="${badStopReason}" partial fragment must not be accepted as completed`,
+      );
+      assert.equal(getPeerRequestResult(piInterruptedReq.requestId, { env }).status, "failed");
+    }
 
     // Remove synthetic local-exit / local-codex / local-pi blocks so later checks remain unaffected.
     localRex.blocks = localRex.blocks.filter(

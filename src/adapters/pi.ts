@@ -331,8 +331,9 @@ export const piAdapter: HarnessAdapter = {
         }
       } else if (role === "assistant") {
         const stopReason = entry.message.stopReason;
-        const isTerminal = stopReason !== "toolUse";
-        isIdle = isTerminal;
+        const isSuccessfulFinish =
+          stopReason === undefined || stopReason === "stop" || stopReason === "end_turn";
+        isIdle = stopReason !== "toolUse";
         const text = extractPiText(entry.message.content);
         if (text) {
           turns.push({
@@ -340,17 +341,19 @@ export const piAdapter: HarnessAdapter = {
             role: "assistant",
             text,
             timestamp: entry.timestamp,
-            isFinalAnswer: isTerminal,
+            isFinalAnswer: isSuccessfulFinish,
           });
           if (collectingForRequest) {
-            if (isTerminal) {
+            if (isSuccessfulFinish) {
               latestFinalReply = text;
               requestFinalized = true;
             } else {
+              latestFinalReply = undefined;
               requestFinalized = false;
             }
           }
-        } else if (collectingForRequest && !isTerminal) {
+        } else if (collectingForRequest && !isSuccessfulFinish) {
+          latestFinalReply = undefined;
           requestFinalized = false;
         }
       } else if (role === "toolResult") {
