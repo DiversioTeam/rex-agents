@@ -628,6 +628,46 @@ function formatCompletedOutcome(
   };
 }
 
+type RemoteScreenExtractResult =
+  | { kind: "completed"; replyMarkdown: string }
+  | { kind: "truncated" }
+  | { kind: "transient_error" }
+  | { kind: "none" };
+
+function tryExtractRemoteScreenReply(
+  rex: RexClient,
+  record: PeerRequestRecord,
+): RemoteScreenExtractResult {
+  let rawScreen: string;
+  try {
+    rawScreen = stripTerminalControls(
+      rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 }),
+    );
+  } catch {
+    return { kind: "transient_error" };
+  }
+  const sentinel = buildReplySentinel(record.requestId);
+  const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
+  const endMarker = buildQuestionEndMarker(record.requestId);
+  const headerIdx = rawScreen.lastIndexOf(requestHeader);
+  const endMarkerMatch = findStandaloneLineMatch(
+    rawScreen,
+    endMarker,
+    headerIdx !== -1 ? headerIdx : 0,
+  );
+  const replyRegion =
+    endMarkerMatch !== null ? rawScreen.slice(endMarkerMatch.endIndex) : rawScreen;
+  const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
+
+  if (sentinelIdx === -1) {
+    return { kind: "none" };
+  }
+  if (endMarkerMatch === null) {
+    return { kind: "truncated" };
+  }
+  return { kind: "completed", replyMarkdown: replyRegion.slice(0, sentinelIdx).trim() };
+}
+
 async function pollRequestUntilSettled(
   rex: RexClient,
   registry: AdapterRegistry,
@@ -704,6 +744,63 @@ async function pollRequestUntilSettled(
         }
       }
     } else if (st.isBlocked) {
+      // Check for a completed reply for THIS request BEFORE attributing a pane-wide approval
+      // prompt, so a later turn's blocked state never hides an already-answered request.
+      if (record.isRemoteServer) {
+        const extracted = tryExtractRemoteScreenReply(rex, record);
+        if (extracted.kind === "transient_error") {
+          await new Promise((r) => setTimeout(r, 450));
+          continue;
+        }
+        if (extracted.kind === "completed") {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: "screen_advisory",
+            replyMarkdown: extracted.replyMarkdown,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+        if (extracted.kind === "truncated") {
+          const safeTruncErr = sanitizeDiagnostic(
+            `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+            opts.redact,
+          );
+          record = {
+            ...record,
+            status: "failed",
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          if (record.status === "completed" && record.replyMarkdown !== undefined) {
+            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+          }
+          return {
+            requestId: record.requestId,
+            status: "failed",
+            targetBlockId: record.targetBlockId,
+            targetHarness: record.targetHarness,
+            targetCwd: record.targetCwd,
+            readOnlyMode: opts.readOnlyMode,
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+        }
+      } else {
+        const droppedReply = checkReplyDropFile(record.replyFilePath, record.requestId, false);
+        if (droppedReply !== null) {
+          record = {
+            ...record,
+            status: "completed",
+            fidelity: "file_drop",
+            replyMarkdown: droppedReply,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
+      }
       const safeBlocked = sanitizeDiagnostic(
         `Target ${record.targetBlockId} blocked mid-turn on user input (kind=${st.blockedKind ?? "unknown"}: ${st.blockedMessage})`,
         opts.redact,
@@ -751,66 +848,49 @@ async function pollRequestUntilSettled(
             st.rootMessage !== record.preSendStatus.rootMessage ||
             (Boolean(st.rootUpdatedAt) && st.rootUpdatedAt !== record.preSendStatus.updatedAt)));
       if ((isQuiescent || isNonOsc) && st.activeChildTasks.length === 0) {
-        let rawScreen: string;
-        try {
-          rawScreen = stripTerminalControls(
-            rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 }),
-          );
-        } catch {
+        const extracted = tryExtractRemoteScreenReply(rex, record);
+        if (extracted.kind === "transient_error") {
           // Transient post-delivery capture failure: retry until deadline so the caller keeps
           // its resumable request_id handle instead of losing it and re-submitting work.
           await new Promise((r) => setTimeout(r, 450));
           continue;
         }
-        const sentinel = buildReplySentinel(record.requestId);
-        const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
-        const endMarker = buildQuestionEndMarker(record.requestId);
-        const headerIdx = rawScreen.lastIndexOf(requestHeader);
-        const endMarkerMatch = findStandaloneLineMatch(
-          rawScreen,
-          endMarker,
-          headerIdx !== -1 ? headerIdx : 0,
-        );
-        const replyRegion =
-          endMarkerMatch !== null ? rawScreen.slice(endMarkerMatch.endIndex) : rawScreen;
-        const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
 
         // Remote completion strictly requires BOTH the current request's post-prompt start boundary
         // AND its standalone reply sentinel. Checking request-specific markers BEFORE attributing a
         // pane-wide OSC error ensures a later turn's error never hides an earlier turn's complete reply.
-        if (sentinelIdx !== -1) {
-          if (endMarkerMatch === null) {
-            const safeTruncErr = sanitizeDiagnostic(
-              `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
-              opts.redact,
-            );
-            record = {
-              ...record,
-              status: "failed",
-              fidelity: "screen_advisory",
-              error: safeTruncErr,
-            };
-            record = await saveRequestRecordAtomic(record, opts.env);
-            if (record.status === "completed" && record.replyMarkdown !== undefined) {
-              return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-            }
-            return {
-              requestId: record.requestId,
-              status: "failed",
-              targetBlockId: record.targetBlockId,
-              targetHarness: record.targetHarness,
-              targetCwd: record.targetCwd,
-              readOnlyMode: opts.readOnlyMode,
-              fidelity: "screen_advisory",
-              error: safeTruncErr,
-            };
+        if (extracted.kind === "truncated") {
+          const safeTruncErr = sanitizeDiagnostic(
+            `Remote reply for ${record.requestId} was truncated before the screen capture boundary (prompt end marker scrolled out of capture window); leaving pane open for inspection.`,
+            opts.redact,
+          );
+          record = {
+            ...record,
+            status: "failed",
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+          record = await saveRequestRecordAtomic(record, opts.env);
+          if (record.status === "completed" && record.replyMarkdown !== undefined) {
+            return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
           }
-          const extracted = replyRegion.slice(0, sentinelIdx);
+          return {
+            requestId: record.requestId,
+            status: "failed",
+            targetBlockId: record.targetBlockId,
+            targetHarness: record.targetHarness,
+            targetCwd: record.targetCwd,
+            readOnlyMode: opts.readOnlyMode,
+            fidelity: "screen_advisory",
+            error: safeTruncErr,
+          };
+        }
+        if (extracted.kind === "completed") {
           record = {
             ...record,
             status: "completed",
             fidelity: "screen_advisory",
-            replyMarkdown: extracted.trim(),
+            replyMarkdown: extracted.replyMarkdown,
           };
           record = await saveRequestRecordAtomic(record, opts.env);
           return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);

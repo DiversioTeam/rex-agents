@@ -1259,6 +1259,65 @@ console.log("{}");
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
 
+    // 3j. Two-turn `blocked` precedence: if request A2 already completed on screen and later turn B
+    // enters an approval prompt, `wait(A2)` and `get_result(A2)` MUST return A2's answer; when no
+    // completed reply exists, the approval prompt MUST still surface as `blocked`!
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `${text}\n\nTurn A2 answer before B blocked.\n${buildReplySentinel(reqId)}\n[Turn B waiting approval]\n❯ `,
+      );
+    };
+    const turnA2Req = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Turn A2 question",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "blocked", kind: "approval", msg: "Approve turn B tool" },
+    ]);
+    const turnA2Wait = await waitForPeerRequest(remoteRex, registry, turnA2Req.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(turnA2Wait.status, "completed");
+    assert.equal(turnA2Wait.replyMarkdown, "Turn A2 answer before B blocked.");
+    const turnA2Stored = getPeerRequestResult(turnA2Req.requestId, { env });
+    assert.equal(turnA2Stored.status, "completed");
+    assert.equal(turnA2Stored.replyMarkdown, "Turn A2 answer before B blocked.");
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
+
+    // Without a completed reply sentinel on screen, an approval prompt MUST still surface as `blocked`!
+    remoteRex.onSubmit = (blockId, text) => {
+      remoteRex.screens.set(blockId, `${text}\nApprove tool execution? [y/n]`);
+    };
+    const blockedNoReplyReq = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Needs approval before reply",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "blocked", kind: "approval", msg: "Approve A3 tool call" },
+    ]);
+    const blockedNoReplyWait = await waitForPeerRequest(remoteRex, registry, blockedNoReplyReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    assert.equal(blockedNoReplyWait.status, "blocked");
+    assert.match(blockedNoReplyWait.error ?? "", /Approve A3 tool call/);
+    const blockedNoReplyStored = getPeerRequestResult(blockedNoReplyReq.requestId, { env });
+    assert.equal(blockedNoReplyStored.status, "blocked");
+    remoteRex.statuses.set("block:remote-claude", [
+      { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
+    ]);
+
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
     let capturedEnvelope = "";
@@ -1992,6 +2051,42 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       /read_only must be a boolean/,
     );
     assert.equal(getRexCallsOnBadBool, 0);
+
+    // 5a-2. MCP `manage_alias` reserves `self` default strictly for omitted `target`:
+    // number, null, or blank string MUST fail before selecting a Rex client and preserve existing binding!
+    const bindReviewer = await dispatch({
+      jsonrpc: "2.0",
+      id: 712,
+      method: "tools/call",
+      params: {
+        name: "manage_alias",
+        arguments: { action: "set", alias: "@reviewer", target: "block:peer-mcp" },
+      },
+    });
+    assert.equal((bindReviewer?.result as { isError: boolean }).isError, false);
+    for (const [idx, badTarget] of [17, null, "   "].entries()) {
+      const badAliasRes = await strictBoolDispatch({
+        jsonrpc: "2.0",
+        id: 713 + idx,
+        method: "tools/call",
+        params: {
+          name: "manage_alias",
+          arguments: { action: "set", alias: "@reviewer", target: badTarget },
+        },
+      });
+      assert.equal((badAliasRes?.result as { isError: boolean }).isError, true);
+      assert.match(
+        (badAliasRes?.result as { content: Array<{ text: string }> }).content[0]!.text,
+        /target must be a non-empty string/,
+      );
+    }
+    assert.equal(getRexCallsOnBadBool, 0, "invalid manage_alias target must reject before selecting a Rex client");
+    const preservedAliases = listPaneAliases({ serverInstanceId: localRex.who.instance_id }, env);
+    assert.equal(
+      preservedAliases.find((a) => a.alias === "reviewer")?.blockId,
+      "block:peer-mcp",
+      "invalid manage_alias target must leave existing @reviewer binding intact",
+    );
 
     // 5b. Ephemeral MCP `ask_agent(target="new:...")` reports `kept: true` + `cleanupWarning` when close skips!
     const ephemAdapter: HarnessAdapter = {

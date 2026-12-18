@@ -257,8 +257,19 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
-function asString(val: unknown): string | undefined {
-  return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+function parseOptionalString(val: unknown, fieldName: string, toolName: string): string | undefined {
+  if (val === undefined) return undefined;
+  if (typeof val !== "string" || !val.trim()) {
+    throw new Error(`${toolName} ${fieldName} must be a non-empty string when provided.`);
+  }
+  return val.trim();
+}
+
+function parseRequiredString(val: unknown, fieldName: string, toolName: string): string {
+  if (typeof val !== "string" || !val.trim()) {
+    throw new Error(`${toolName} requires a non-empty string ${fieldName}.`);
+  }
+  return val.trim();
 }
 
 function asBool(val: unknown, fieldName: string, toolName: string): boolean | undefined {
@@ -269,8 +280,19 @@ function asBool(val: unknown, fieldName: string, toolName: string): boolean | un
   return val;
 }
 
-function asNum(val: unknown): number | undefined {
-  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+function parseOptionalIntRange(
+  val: unknown,
+  fieldName: string,
+  toolName: string,
+  min: number,
+  max: number,
+  defaultVal: number,
+): number {
+  if (val === undefined) return defaultVal;
+  if (typeof val !== "number" || !Number.isInteger(val) || val < min || val > max) {
+    throw new Error(`${toolName} ${fieldName} must be an integer between ${min} and ${max}.`);
+  }
+  return val;
 }
 
 function asSubagents(val: unknown): SubagentPolicy {
@@ -392,17 +414,16 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "get_result") {
-      const requestId = asString(args.request_id);
-      if (!requestId) throw new Error("get_result requires request_id");
+      const requestId = parseRequiredString(args.request_id, "request_id", "get_result");
       return getPeerRequestResult(requestId, { env });
     }
 
     if (name === "list_agents") {
       const host = parseOptionalHostArg(args.host, "list_agents", true);
       const discoverOpts = {
-        sessionId: asString(args.session) ?? "all",
-        harnessFilter: asString(args.harness),
-        cwdFilter: asString(args.cwd),
+        sessionId: parseOptionalString(args.session, "session", "list_agents") ?? "all",
+        harnessFilter: parseOptionalString(args.harness, "harness", "list_agents"),
+        cwdFilter: parseOptionalString(args.cwd, "cwd", "list_agents"),
         idleOnly: asBool(args.idle_only, "idle_only", "list_agents"),
         allowCrossRepo: asBool(args.allow_cross_repo, "allow_cross_repo", "list_agents"),
         allowSiblingWorktrees: true,
@@ -416,16 +437,18 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "peek_agent") {
-      const target = asString(args.target);
-      if (!target) throw new Error("peek_agent requires target");
+      const target = parseRequiredString(args.target, "target", "peek_agent");
       const host = parseOptionalHostArg(args.host, "peek_agent");
+      const maxTurns = parseOptionalIntRange(args.turns, "turns", "peek_agent", 1, 50, 6);
+      const searchRegex = parseOptionalString(args.search, "search", "peek_agent");
+      const cwdFilter = parseOptionalString(args.cwd, "cwd", "peek_agent");
       const allowScreenFallback = asBool(args.allow_screen, "allow_screen", "peek_agent");
       const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "peek_agent");
       return peekPeer(deps.getRex(host), deps.registry, {
         target,
-        maxTurns: asNum(args.turns) ?? 6,
-        searchRegex: asString(args.search),
-        cwdFilter: asString(args.cwd),
+        maxTurns,
+        searchRegex,
+        cwdFilter,
         allowScreenFallback,
         allowCrossRepo,
         sessionId: "all",
@@ -434,8 +457,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "wait_request") {
-      const requestId = asString(args.request_id);
-      if (!requestId) throw new Error("wait_request requires request_id");
+      const requestId = parseRequiredString(args.request_id, "request_id", "wait_request");
       const host = parseOptionalHostArg(args.host, "wait_request");
       const waitMs = parseWaitSecondsMs(args.wait_seconds, 180, "wait_request");
       return waitForPeerRequest(deps.getRex(host), deps.registry, requestId, {
@@ -445,9 +467,9 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "ask_agent") {
-      const target = asString(args.target);
+      const target = parseRequiredString(args.target, "target", "ask_agent");
       const prompt = typeof args.prompt === "string" ? args.prompt : "";
-      if (!target || !prompt.trim()) throw new Error("ask_agent requires non-empty target and prompt");
+      if (!prompt.trim()) throw new Error("ask_agent requires a non-empty string prompt.");
       const readOnly = asBool(args.read_only, "read_only", "ask_agent");
       const allowActions = asBool(args.allow_actions, "allow_actions", "ask_agent");
       const dangerous = asBool(args.dangerous, "dangerous", "ask_agent");
@@ -460,6 +482,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         "allow_privileged_target",
         "ask_agent",
       );
+      const cwdArg = parseOptionalString(args.cwd, "cwd", "ask_agent");
+      const modelArg = parseOptionalString(args.model, "model", "ask_agent");
       if (dangerous && readOnly) {
         throw new Error("Cannot combine dangerous=true with read_only=true.");
       }
@@ -491,9 +515,9 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           }
           return runHeadlessPeer(deps.registry, {
             harness,
-            cwd: asString(args.cwd) ?? process.cwd(),
+            cwd: cwdArg ?? process.cwd(),
             prompt,
-            model: asString(args.model),
+            model: modelArg,
             permissionProfile: profile,
             subagentPolicy: subagents,
             allowCrossRepo,
@@ -504,8 +528,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         const rex = deps.getRex(host);
         const sp = await spawnPeerInRex(rex, deps.registry, {
           harness,
-          cwd: asString(args.cwd),
-          model: asString(args.model),
+          cwd: cwdArg,
+          model: modelArg,
           permissionProfile: profile,
           subagentPolicy: subagents,
           ephemeral: !keep,
@@ -548,7 +572,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       return askPeer(deps.getRex(host), deps.registry, {
         target,
         prompt,
-        cwdFilter: asString(args.cwd),
+        cwdFilter: cwdArg,
         readOnly: allowActions ? false : (readOnly ?? true),
         subagents,
         allowCrossRepo,
@@ -577,6 +601,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       if (mode === "headless" && effectiveHost) {
         throw new Error("Cannot combine host with mode='headless'; headless runs locally.");
       }
+      const cwdArg = parseOptionalString(args.cwd, "cwd", "fanout_agents");
       const permissionProfile = asProfile(args.permission_profile, "read-only");
       const subagents = asSubagents(args.subagents);
       const keepPanes = asBool(args.keep, "keep", "fanout_agents");
@@ -589,7 +614,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           harnesses: harnessesRaw.map((h) => h.trim()),
           prompt,
           mode,
-          cwd: asString(args.cwd),
+          cwd: cwdArg,
           permissionProfile,
           subagents,
           keepPanes,
@@ -601,13 +626,21 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "spawn_agent") {
-      const harness = asString(args.harness);
-      if (!harness) throw new Error("spawn_agent requires harness");
+      const harness = parseRequiredString(args.harness, "harness", "spawn_agent");
       const host = parseOptionalHostArg(args.host, "spawn_agent");
-      const splitDir = asString(args.split) as "right" | "left" | "above" | "below" | undefined;
+      const splitDir = parseOptionalString(args.split, "split", "spawn_agent") as
+        | "right"
+        | "left"
+        | "above"
+        | "below"
+        | undefined;
       if (splitDir && !["right", "left", "above", "below"].includes(splitDir)) {
         throw new Error(`Invalid split direction "${splitDir}"`);
       }
+      const aliasArg = parseOptionalString(args.alias, "alias", "spawn_agent");
+      const cwdArg = parseOptionalString(args.cwd, "cwd", "spawn_agent");
+      const modelArg = parseOptionalString(args.model, "model", "spawn_agent");
+      const windowNameArg = parseOptionalString(args.window_name, "window_name", "spawn_agent");
       const permissionProfile = asProfile(args.permission_profile, "default");
       const subagentPolicy = asSubagents(args.subagents);
       const ephemeral = asBool(args.ephemeral, "ephemeral", "spawn_agent");
@@ -623,16 +656,16 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           })()
         : {
             kind: "window" as const,
-            name: asString(args.window_name),
+            name: windowNameArg,
             sessionId: isSameLocal ? who.session_id : undefined,
           };
 
       return spawnPeerInRex(rex, deps.registry, {
         harness,
-        alias: asString(args.alias),
-        cwd: asString(args.cwd),
+        alias: aliasArg,
+        cwd: cwdArg,
         placement,
-        model: asString(args.model),
+        model: modelArg,
         permissionProfile,
         subagentPolicy,
         ephemeral,
@@ -666,67 +699,68 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (name === "manage_alias") {
-      const action = asString(args.action);
+      const action = parseRequiredString(args.action, "action", "manage_alias");
+      if (action !== "set" && action !== "list" && action !== "remove") {
+        throw new Error(`Invalid manage_alias action "${action}" (use set, list, or remove)`);
+      }
       const host = parseOptionalHostArg(args.host, "manage_alias");
-      const rex = deps.getRex(host);
-      const who = rex.whoami();
-
       if (action === "list") {
+        const rex = deps.getRex(host);
+        const who = rex.whoami();
         return { aliases: listPaneAliases({ serverInstanceId: who.instance_id }, env) };
       }
       if (action === "remove") {
-        const alias = asString(args.alias);
-        if (!alias) throw new Error("manage_alias action='remove' requires alias");
+        const alias = parseRequiredString(args.alias, "alias", "manage_alias");
+        const rex = deps.getRex(host);
+        const who = rex.whoami();
         const removed = await removePaneAlias(alias, { serverInstanceId: who.instance_id }, env);
         return { alias: normalizeAliasName(alias), removed };
       }
-      if (action === "set") {
-        const alias = asString(args.alias);
-        if (!alias) throw new Error("manage_alias action='set' requires alias");
-        const target = asString(args.target) ?? "self";
-        let blockId: string;
-        let harness: string | undefined;
-        if (target === "self") {
-          if (!isRexClientSameAsLocal(rex, who)) {
-            throw new Error("Cannot bind 'self' on a remote host; pass an explicit target block_id or window label.");
-          }
-          const selfBlock = env.REX_BLOCK?.trim() || who.block_id;
-          if (!selfBlock) throw new Error("Not running inside an active Rex pane ($REX_BLOCK); pass an explicit target.");
-          blockId = selfBlock;
-        } else {
-          const disc = discoverAgents(rex, deps.registry, {
-            sessionId: "all",
-            allowCrossRepo: true,
-            includeSelf: true,
-            env,
-          });
-          const strippedTarget = target.startsWith("block:") ? target.slice(6) : target;
-          const selfMatch = disc.agents.find(
-            (a) => a.isCaller && (a.blockId === target || a.blockId === strippedTarget),
-          );
-          if (selfMatch) {
-            blockId = selfMatch.blockId;
-            harness = selfMatch.harness;
-          } else {
-            const peer = resolveTargetPeer(disc, deps.registry, target);
-            blockId = peer.blockId;
-            harness = peer.harness;
-          }
+      const alias = parseRequiredString(args.alias, "alias", "manage_alias");
+      const target = parseOptionalString(args.target, "target", "manage_alias") ?? "self";
+      const rex = deps.getRex(host);
+      const who = rex.whoami();
+      let blockId: string;
+      let harness: string | undefined;
+      if (target === "self") {
+        if (!isRexClientSameAsLocal(rex, who)) {
+          throw new Error("Cannot bind 'self' on a remote host; pass an explicit target block_id or window label.");
         }
-        const record = await setPaneAlias(
-          {
-            alias,
-            blockId,
-            serverInstanceId: who.instance_id,
-            hostId: who.host_id,
-            server: rex.server,
-            harness,
-          },
+        const selfBlock = env.REX_BLOCK?.trim() || who.block_id;
+        if (!selfBlock) throw new Error("Not running inside an active Rex pane ($REX_BLOCK); pass an explicit target.");
+        blockId = selfBlock;
+      } else {
+        const disc = discoverAgents(rex, deps.registry, {
+          sessionId: "all",
+          allowCrossRepo: true,
+          includeSelf: true,
           env,
+        });
+        const strippedTarget = target.startsWith("block:") ? target.slice(6) : target;
+        const selfMatch = disc.agents.find(
+          (a) => a.isCaller && (a.blockId === target || a.blockId === strippedTarget),
         );
-        return { record };
+        if (selfMatch) {
+          blockId = selfMatch.blockId;
+          harness = selfMatch.harness;
+        } else {
+          const peer = resolveTargetPeer(disc, deps.registry, target);
+          blockId = peer.blockId;
+          harness = peer.harness;
+        }
       }
-      throw new Error(`Invalid manage_alias action "${String(args.action)}" (use set, list, or remove)`);
+      const record = await setPaneAlias(
+        {
+          alias,
+          blockId,
+          serverInstanceId: who.instance_id,
+          hostId: who.host_id,
+          server: rex.server,
+          harness,
+        },
+        env,
+      );
+      return { record };
     }
 
     throw new Error(`Unknown MCP tool "${name}"`);
