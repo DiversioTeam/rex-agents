@@ -240,6 +240,8 @@ export function discoverAgents(
         statusRecords,
         resumeRecords,
         registration,
+        env,
+        isRemoteHost: isForeignHost,
       };
 
       let matchedAdapter = undefined;

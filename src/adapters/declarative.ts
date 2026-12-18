@@ -2,6 +2,7 @@ import { basename, posix } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getDangerousArgsEnvVar,
+  getRemoteBinaryEnvVar,
   isSshForeground,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
@@ -69,14 +70,78 @@ function isGenericInterpreterName(rawBase: string): boolean {
   return GENERIC_INTERPRETER_NAMES.has(lower) || VERSIONED_INTERPRETER_RE.test(lower);
 }
 
-function extractConfiguredScript(args?: readonly string[]): string | null {
+const VALUE_TAKING_INTERPRETER_FLAGS = new Set([
+  // Python
+  "-W",
+  "-X",
+  "-c",
+  "-m",
+  "--check-hash-based-pycs",
+  // Node / Bun / Deno
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--env-file",
+  "--env-file-if-exists",
+  "--preload",
+  "--config",
+  "-e",
+  "--eval",
+  // Java
+  "-cp",
+  "-classpath",
+  "--class-path",
+  "--module-path",
+  "--add-opens",
+  "--add-exports",
+  // uv
+  "--directory",
+  "--project",
+  "--python",
+  "--with",
+]);
+
+const SCRIPT_EXT_RE = /\.(?:py|pyw|js|mjs|cjs|ts|mts|cts|rb|pl|php|sh|bash|zsh|lua|jar|ps1|r|jl)$/i;
+
+function extractConfiguredScript(manifest: DeclarativeAdapterManifest): string | null {
+  const explicit = manifest.scriptPath?.trim();
+  if (explicit) return explicit;
+  const args = manifest.interactiveArgs;
   if (!args) return null;
-  for (const arg of args) {
-    const trimmed = arg.trim();
-    if (!trimmed || trimmed.startsWith("-")) continue;
-    return trimmed;
+  let firstPositional: string | null = null;
+  let afterDoubleDash = false;
+  let skipNext = false;
+  for (const raw of args) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (skipNext) {
+      skipNext = false;
+      continue;
+    }
+    if (!afterDoubleDash) {
+      if (trimmed === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (trimmed.startsWith("-")) {
+        if (!trimmed.includes("=") && VALUE_TAKING_INTERPRETER_FLAGS.has(trimmed)) {
+          skipNext = true;
+        }
+        continue;
+      }
+    }
+    if (trimmed.includes("/") || SCRIPT_EXT_RE.test(trimmed)) {
+      return trimmed;
+    }
+    if (!firstPositional) {
+      firstPositional = trimmed;
+    }
   }
-  return null;
+  return firstPositional;
 }
 
 function matchesConfiguredScript(configuredScript: string, entryScript: string, paneCwd: string): boolean {
@@ -133,7 +198,8 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       if (lowerBase) dedicatedBinSet.add(lowerBase);
     }
   }
-  const configuredScript = extractConfiguredScript(manifest.interactiveArgs);
+  const configuredScript = extractConfiguredScript(manifest);
+  const remoteBinEnvVar = getRemoteBinaryEnvVar(manifest.id);
   const defaultDangerousInteractive = manifest.dangerousArgs ?? [];
   const defaultDangerousHeadless = manifest.dangerousHeadlessArgs ?? manifest.dangerousArgs ?? [];
   const dangerousEnvVar = getDangerousArgsEnvVar(manifest.id);
@@ -188,15 +254,45 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         return null;
       }
 
+      const env = snapshot.env ?? process.env;
+      const activeOverrideRaw = snapshot.isRemoteHost
+        ? env[remoteBinEnvVar]?.trim()
+        : manifest.envOverrideVar
+          ? env[manifest.envOverrideVar]?.trim()
+          : undefined;
+
+      let effectiveDedicatedBinSet = dedicatedBinSet;
+      let effectiveInterpreterBins = interpreterBins;
+      if (activeOverrideRaw) {
+        const overrideBase = basename(activeOverrideRaw);
+        if (isGenericInterpreterName(overrideBase)) {
+          effectiveInterpreterBins = [
+            ...interpreterBins,
+            {
+              exactPath: activeOverrideRaw.startsWith("/") ? posix.normalize(activeOverrideRaw) : undefined,
+              base: overrideBase,
+            },
+          ];
+        } else {
+          const lower = activeOverrideRaw.toLowerCase();
+          const lowerBase = overrideBase.toLowerCase();
+          effectiveDedicatedBinSet = new Set(dedicatedBinSet);
+          effectiveDedicatedBinSet.add(lower);
+          if (lowerBase) effectiveDedicatedBinSet.add(lowerBase);
+        }
+      }
+
       const hit = matchProcessInHierarchy(snapshot.process, (tokens, entry) => {
         const lowerTokens = tokens.map((t) => t.toLowerCase());
         if (
-          dedicatedBinSet.size > 0 &&
-          lowerTokens.some((t) => dedicatedBinSet.has(t) || [...dedicatedBinSet].some((b) => t.endsWith(`/${b}`)))
+          effectiveDedicatedBinSet.size > 0 &&
+          lowerTokens.some(
+            (t) => effectiveDedicatedBinSet.has(t) || [...effectiveDedicatedBinSet].some((b) => t.endsWith(`/${b}`)),
+          )
         ) {
           return true;
         }
-        if (interpreterBins.length === 0) return false;
+        if (effectiveInterpreterBins.length === 0) return false;
 
         // Interpreter-backed adapters (e.g. python3/python3.12/node running a configured script) MUST NOT
         // match arbitrary unrelated interpreter processes; require case-sensitive script identity,
@@ -204,7 +300,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         const entryPathRaw = (entry.invoked_path || entry.path || "").trim();
         const entryPathNorm = entryPathRaw ? posix.normalize(entryPathRaw) : "";
         const entryBase = basename(entryPathRaw || entry.name || "");
-        const interpreterMatches = interpreterBins.some((ib) =>
+        const interpreterMatches = effectiveInterpreterBins.some((ib) =>
           ib.exactPath
             ? entryPathNorm
               ? entryPathNorm === ib.exactPath

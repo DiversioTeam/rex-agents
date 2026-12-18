@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
+import { getRemoteBinaryEnvVar } from "../src/adapters/helpers.js";
 import { codexAdapter } from "../src/adapters/codex.js";
 import { piAdapter } from "../src/adapters/pi.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
@@ -2491,6 +2492,192 @@ console.log("{}");
       "block:remote-py-rel-sibling",
     ]);
     remoteRex.blocks = remoteRex.blocks.filter((b) => !pyCleanupIds.has(b.block_id));
+
+    // Case 6j-2 (Remote binary override on interpreter-backed adapter + ask after boot):
+    // When `REX_AGENTS_REMOTE_BIN_PY_2D_AGENT=/usr/local/bin/python3.12` overrides the manifest's
+    // `/opt/peer/bin/python3.12`, startup detection, discovery, and `askPeer` (`verifySendableNow`)
+    // MUST accept the overridden interpreter while still excluding unrelated scripts!
+    const pyOverrideEnv: NodeJS.ProcessEnv = {
+      ...env,
+      [getRemoteBinaryEnvVar("py-agent")]: "/usr/local/bin/python3.12",
+    };
+    let capturedOverrideCmd: readonly string[] | undefined;
+    const prevRemoteOpenForOverride = remoteRex.onOpenWindow;
+    remoteRex.onOpenWindow = (o) => {
+      capturedOverrideCmd = o.command;
+      remoteRex.blocks.push({
+        block_id: "block:remote-py-override",
+        window_id: "window:remote-py-override",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-py-override", {
+        foreground: {
+          pid: 66010,
+          name: "python3.12",
+          path: "/usr/local/bin/python3.12",
+          script: "/opt/peer/agent.py",
+          cwd: "/srv/py-app",
+        },
+      });
+      remoteRex.statuses.set("block:remote-py-override", []);
+      remoteRex.screens.set("block:remote-py-override", "ready>");
+      return { window_id: "window:remote-py-override", block_ids: ["block:remote-py-override"] };
+    };
+    await spawnPeerInRex(remoteRex, pyDeclReg, {
+      harness: "py-agent",
+      cwd: "/srv/py-app",
+      placement: { kind: "window", name: "py-override" },
+      bootTimeoutMs: 4000,
+      env: pyOverrideEnv,
+    });
+    remoteRex.onOpenWindow = prevRemoteOpenForOverride;
+    assert.deepEqual(capturedOverrideCmd, ["/usr/local/bin/python3.12", "/opt/peer/agent.py", "--interactive"]);
+    remoteRex.blocks.push({
+      block_id: "block:remote-py-override-unrelated",
+      window_id: "window:remote-py-override",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-py-override-unrelated", {
+      foreground: {
+        pid: 66011,
+        name: "python3.12",
+        path: "/usr/local/bin/python3.12",
+        script: "/srv/reports/report.py",
+        cwd: "/srv/py-app",
+      },
+    });
+    remoteRex.statuses.set("block:remote-py-override-unrelated", []);
+    remoteRex.screens.set("block:remote-py-override-unrelated", "ready>");
+    const overrideDisc = discoverAgents(remoteRex, pyDeclReg, {
+      cwdFilter: "/srv/py-app",
+      idleOnly: true,
+      env: pyOverrideEnv,
+    });
+    assert.deepEqual(
+      overrideDisc.agents.map((a) => a.blockId),
+      ["block:remote-py-override"],
+      "remote binary override must discover the booted worker and still exclude unrelated scripts",
+    );
+    const prevRemoteSubmitForOverride = remoteRex.onSubmit;
+    remoteRex.onSubmit = (blockId, text) => {
+      if (blockId === "block:remote-py-override") {
+        const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+        remoteRex.screens.set(
+          blockId,
+          `${text}\n\nOverridden remote python reply.\n${buildReplySentinel(reqId)}\nready>`,
+        );
+      }
+    };
+    const overrideAsk = await askPeer(remoteRex, pyDeclReg, {
+      target: "py-agent",
+      cwdFilter: "/srv/py-app",
+      prompt: "Verify ask after remote interpreter override",
+      waitReplyMs: 4000,
+      env: pyOverrideEnv,
+    });
+    remoteRex.onSubmit = prevRemoteSubmitForOverride;
+    assert.equal(overrideAsk.status, "completed");
+    assert.match(overrideAsk.replyMarkdown ?? "", /Overridden remote python reply/);
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-py-override"], env: pyOverrideEnv });
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-py-override" && b.block_id !== "block:remote-py-override-unrelated",
+    );
+
+    // Case 6j-3 (Interpreter option with value before script + explicit `scriptPath`):
+    // `interactiveArgs: ["-W", "ignore", "/opt/peer/agent.py", "--interactive"]` MUST NOT mistake
+    // `"ignore"` for the script path; boot reaches readiness while unrelated scripts stay excluded!
+    const pyFlagAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-flag-agent",
+      displayName: "Python Flag Agent",
+      binaryNames: ["/opt/peer/bin/python3.12"],
+      interactiveArgs: ["-W", "ignore", "/opt/peer/agent.py", "--interactive"],
+      readyPromptRegex: "ready>",
+    });
+    const pyFlagReg = new AdapterRegistry([pyFlagAdapter], { loadUserDeclarative: false });
+    const prevRemoteOpenForFlags = remoteRex.onOpenWindow;
+    remoteRex.onOpenWindow = () => {
+      remoteRex.blocks.push({
+        block_id: "block:remote-py-flag",
+        window_id: "window:remote-py-flag",
+        creator_name: "com.superlogical.terminal",
+        host_id: remoteRex.who.host_id,
+      });
+      remoteRex.processes.set("block:remote-py-flag", {
+        foreground: {
+          pid: 66020,
+          name: "python3.12",
+          path: "/opt/peer/bin/python3.12",
+          script: "/opt/peer/agent.py",
+          cwd: "/srv/py-app",
+        },
+      });
+      remoteRex.statuses.set("block:remote-py-flag", []);
+      remoteRex.screens.set("block:remote-py-flag", "ready>");
+      return { window_id: "window:remote-py-flag", block_ids: ["block:remote-py-flag"] };
+    };
+    await spawnPeerInRex(remoteRex, pyFlagReg, {
+      harness: "py-flag-agent",
+      cwd: "/srv/py-app",
+      placement: { kind: "window", name: "py-flag" },
+      bootTimeoutMs: 4000,
+      env,
+    });
+    remoteRex.onOpenWindow = prevRemoteOpenForFlags;
+    remoteRex.blocks.push({
+      block_id: "block:remote-py-flag-other",
+      window_id: "window:remote-py-flag",
+      creator_name: "com.superlogical.terminal",
+      host_id: remoteRex.who.host_id,
+    });
+    remoteRex.processes.set("block:remote-py-flag-other", {
+      foreground: {
+        pid: 66021,
+        name: "python3.12",
+        path: "/opt/peer/bin/python3.12",
+        script: "/srv/reports/report.py",
+        cwd: "/srv/py-app",
+      },
+    });
+    remoteRex.statuses.set("block:remote-py-flag-other", []);
+    remoteRex.screens.set("block:remote-py-flag-other", "ready>");
+    const flagDisc = discoverAgents(remoteRex, pyFlagReg, {
+      cwdFilter: "/srv/py-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      flagDisc.agents.map((a) => a.blockId),
+      ["block:remote-py-flag"],
+      "interpreter option values like -W ignore must not break script detection or match unrelated scripts",
+    );
+    // Explicit `scriptPath` pins script identity unambiguously even for extensionless runners with custom flags.
+    const explicitScriptAdapter = createDeclarativeAdapter({
+      schemaVersion: 1,
+      id: "py-explicit-script",
+      displayName: "Explicit Script Agent",
+      binaryNames: ["/opt/peer/bin/python3.12"],
+      scriptPath: "/opt/peer/agent.py",
+      interactiveArgs: ["--custom-opt", "ignore", "/opt/peer/agent.py"],
+      readyPromptRegex: "ready>",
+    });
+    const explicitScriptReg = new AdapterRegistry([explicitScriptAdapter], { loadUserDeclarative: false });
+    const explicitDisc = discoverAgents(remoteRex, explicitScriptReg, {
+      cwdFilter: "/srv/py-app",
+      idleOnly: true,
+      env,
+    });
+    assert.deepEqual(
+      explicitDisc.agents.map((a) => a.blockId),
+      ["block:remote-py-flag"],
+      "explicit manifest scriptPath must match only the declared script",
+    );
+    await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-py-flag"], env });
+    remoteRex.blocks = remoteRex.blocks.filter(
+      (b) => b.block_id !== "block:remote-py-flag" && b.block_id !== "block:remote-py-flag-other",
+    );
 
     // Case 6k (Local registered interpreter pane whose process metadata omits `script`):
     // `discoverAgents` and `askPeer` (`verifySendableNow`) MUST agree via local pane registration for the

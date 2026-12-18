@@ -321,6 +321,8 @@ export async function spawnPeerInRex(
       statusRecords,
       resumeRecords,
       registration,
+      env,
+      isRemoteHost: isEffectivelyRemote,
     });
 
     if (detected) {

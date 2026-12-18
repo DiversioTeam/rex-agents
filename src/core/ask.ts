@@ -217,6 +217,8 @@ function verifySendableNow(
     statusRecords,
     resumeRecords,
     registration,
+    env: opts.env,
+    isRemoteHost: isForeignHost,
   });
 
   if (!detected || detected.harnessPid !== peer.harnessPid) {
@@ -1086,6 +1088,8 @@ async function pollRequestUntilSettled(
         statusRecords,
         resumeRecords,
         registration,
+        env: opts.env,
+        isRemoteHost: record.isRemoteServer,
       });
       if (detected) {
         const refreshed = adapter.resolveTranscript(
