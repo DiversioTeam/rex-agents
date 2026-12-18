@@ -731,6 +731,9 @@ async function pollRequestUntilSettled(
           error: safeOscErr,
         };
         record = await saveRequestRecordAtomic(record, opts.env);
+        if (record.status === "completed" && record.replyMarkdown !== undefined) {
+          return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+        }
         return {
           requestId: record.requestId,
           status: "failed",
@@ -749,8 +752,11 @@ async function pollRequestUntilSettled(
         const requestHeader = `[REX-AGENTS PEER REQUEST | request_id=${record.requestId}]`;
         const endMarker = buildQuestionEndMarker(record.requestId);
         const headerIdx = rawScreen.lastIndexOf(requestHeader);
-        const endMarkerMatch =
-          headerIdx !== -1 ? findStandaloneLineMatch(rawScreen, endMarker, headerIdx) : null;
+        const endMarkerMatch = findStandaloneLineMatch(
+          rawScreen,
+          endMarker,
+          headerIdx !== -1 ? headerIdx : 0,
+        );
         const replyRegion =
           endMarkerMatch !== null ? rawScreen.slice(endMarkerMatch.endIndex) : rawScreen;
         const sentinelIdx = findStandaloneSentinelIndex(replyRegion, sentinel);
@@ -772,6 +778,9 @@ async function pollRequestUntilSettled(
               error: safeTruncErr,
             };
             record = await saveRequestRecordAtomic(record, opts.env);
+            if (record.status === "completed" && record.replyMarkdown !== undefined) {
+              return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
+            }
             return {
               requestId: record.requestId,
               status: "failed",

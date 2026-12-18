@@ -10,6 +10,7 @@ import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
 import {
   askPeer,
+  buildQuestionEndMarker,
   buildReplySentinel,
   getPeerRequestResult,
   waitForPeerRequest,
@@ -1019,6 +1020,61 @@ console.log("{}");
     });
     assert.equal(truncatedOutcome.status, "failed");
     assert.match(truncatedOutcome.error ?? "", /truncated before the screen capture boundary/);
+
+    // 3c. Long question pushing the header out of capture while BOTH the request-specific closing marker
+    //     and EOF sentinel remain visible MUST still complete with the exact answer!
+    remoteRex.onSubmit = (blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      remoteRex.screens.set(
+        blockId,
+        `...long question tail...\n${buildQuestionEndMarker(reqId)}\nComplete answer after long prompt.\n${buildReplySentinel(reqId)}\n❯ `,
+      );
+    };
+    const headerScrolledOutcome = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Long prompt",
+      cwdFilter: "/srv/remote/project",
+      waitReplyMs: 4000,
+      env,
+    });
+    assert.equal(headerScrolledOutcome.status, "completed");
+    assert.equal(headerScrolledOutcome.replyMarkdown, "Complete answer after long prompt.");
+
+    // 3d. Overlapping remote waiters where one observes complete boundaries and another observes
+    //     a truncated capture MUST BOTH return the winning `completed` reply!
+    remoteRex.onSubmit = () => {
+      remoteRex.screens.set("block:remote-claude", "working...");
+    };
+    const remoteRaceAsk = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "Remote race test",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    let captureCount = 0;
+    const origCapture = remoteRex.captureBlock.bind(remoteRex);
+    remoteRex.captureBlock = (bid, cOpts) => {
+      if (bid === "block:remote-claude") {
+        captureCount++;
+        // First capture sees complete markers + answer; later captures see truncated sentinel-only screen.
+        if (captureCount <= 1) {
+          return `${buildQuestionEndMarker(remoteRaceAsk.requestId)}\nWinning remote answer\n${buildReplySentinel(remoteRaceAsk.requestId)}\n❯ `;
+        }
+        return `truncated suffix\n${buildReplySentinel(remoteRaceAsk.requestId)}\n❯ `;
+      }
+      return origCapture(bid, cOpts);
+    };
+    const [rWait1, rWait2] = await Promise.all([
+      waitForPeerRequest(remoteRex, registry, remoteRaceAsk.requestId, { waitMs: 4000, env }),
+      waitForPeerRequest(remoteRex, registry, remoteRaceAsk.requestId, { waitMs: 4000, env }),
+    ]);
+    remoteRex.captureBlock = origCapture;
+    assert.equal(rWait1.status, "completed");
+    assert.equal(rWait1.replyMarkdown, "Winning remote answer");
+    assert.equal(rWait2.status, "completed");
+    assert.equal(rWait2.replyMarkdown, "Winning remote answer");
+    assert.equal(getPeerRequestResult(remoteRaceAsk.requestId, { env }).replyMarkdown, "Winning remote answer");
 
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
