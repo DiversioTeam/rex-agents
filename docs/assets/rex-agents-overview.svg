@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 340" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 384" width="1120" height="384" role="img" aria-labelledby="title desc">
   <title id="title">rex-agents cross-harness architecture in Rex</title>
-  <desc id="desc">Any coding agent running in Rex discovers, peeks, messages, or fans out across peer harnesses through rex-agents with OSC 7501 barriers, wait-graph cycle checks, 3-way pane leases, and secret redaction.</desc>
+  <desc id="desc">Any coding agent running in Rex discovers, peeks, messages, or fans out across peer harnesses through rex-agents with OSC 7501 barriers, wait-graph cycle checks, 3-way pane leases, named aliases, MCP tools, cross-host routing, and secret redaction.</desc>
   <style>
     :root {
       --bg: #f8fafc;
@@ -30,15 +30,16 @@
         --muted: #94a3b8;
       }
     }
-    .bg { fill: var(--bg); rx: 14; }
-    .card { fill: var(--card); stroke: var(--border); stroke-width: 1.5; rx: 10; }
-    .hub { fill: var(--blue-bg); stroke: var(--blue); stroke-width: 2; rx: 12; }
-    .pill { fill: var(--teal-bg); stroke: var(--teal); stroke-width: 1.25; rx: 6; }
-    .soft { fill: var(--accent-soft); rx: 6; }
-    .h1 { font: 700 15px ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--text); }
-    .h2 { font: 600 13px ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--text); }
-    .mono { font: 500 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--text); }
-    .sub { font: 400 11.5px ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: var(--muted); }
+    .bg { fill: var(--bg); }
+    .card { fill: var(--card); stroke: var(--border); stroke-width: 1.5; }
+    .hub { fill: var(--blue-bg); stroke: var(--blue); stroke-width: 2; }
+    .pill { fill: var(--teal-bg); stroke: var(--teal); stroke-width: 1.25; }
+    .soft { fill: var(--accent-soft); }
+    .h1 { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: var(--text); }
+    .h2 { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: var(--text); }
+    .mono { font: 500 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: var(--text); }
+    .mono-sm { font: 500 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: var(--text); }
+    .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: var(--muted); }
     .arrow { stroke: var(--muted); stroke-width: 1.75; fill: none; marker-end: url(#head); }
   </style>
   <defs>
@@ -47,68 +48,77 @@
     </marker>
   </defs>
 
-  <rect class="bg" x="0" y="0" width="980" height="340"/>
+  <rect class="bg" x="0" y="0" width="1120" height="384" rx="14"/>
 
   <!-- Left: Caller Pane -->
-  <rect class="card" x="24" y="34" width="248" height="272"/>
+  <rect class="card" x="24" y="32" width="286" height="320" rx="10"/>
   <text class="h1" x="42" y="62">Your Active Rex Pane</text>
-  <text class="sub" x="42" y="82">Any installed harness (or its subagent)</text>
-  <rect class="soft" x="42" y="98" width="212" height="34"/>
-  <text class="mono" x="54" y="120">claude · codex · agy · pi</text>
-  <rect class="pill" x="42" y="148" width="212" height="58"/>
-  <text class="h2" x="54" y="170">Out-of-the-box Skill</text>
-  <text class="sub" x="54" y="190">~/.agents/skills &amp; ~/.claude/skills</text>
-  <text class="sub" x="42" y="232">"Ask the Belka tab what schema</text>
-  <text class="sub" x="42" y="249">it picked, or fan out to 3 peers</text>
-  <text class="sub" x="42" y="266">and close their panes when done."</text>
+  <text class="sub" x="42" y="82">Any installed harness or subagent</text>
+
+  <rect class="soft" x="42" y="98" width="250" height="34" rx="6"/>
+  <text class="mono" x="167" y="119" text-anchor="middle">claude · codex · agy · pi</text>
+
+  <rect class="pill" x="42" y="148" width="250" height="60" rx="6"/>
+  <text class="h2" x="56" y="172">Out-of-the-box Skill &amp; MCP</text>
+  <text class="sub" x="56" y="192">~/.agents/skills · rex-agents mcp</text>
+
+  <text class="sub" x="42" y="242">"Ask @reviewer what schema it</text>
+  <text class="sub" x="42" y="261">picked, or fan out to 3 peers</text>
+  <text class="sub" x="42" y="280">and close their panes when done."</text>
 
   <!-- Center: rex-agents Coordinator -->
-  <rect class="hub" x="336" y="26" width="308" height="288"/>
-  <text class="h1" x="358" y="56">@diversio/rex-agents CLI &amp; SDK</text>
-  <text class="mono" x="358" y="78">list · peek · ask · spawn · fanout · close</text>
+  <rect class="hub" x="358" y="24" width="404" height="336" rx="12"/>
+  <text class="h1" x="378" y="54">@diversio/rex-agents CLI · MCP · SDK</text>
+  <text class="mono-sm" x="378" y="76">list · peek · ask · spawn · fanout · alias · mcp</text>
 
-  <rect class="card" x="356" y="94" width="268" height="44"/>
-  <text class="h2" x="370" y="113">1. Exact Identity &amp; Transcript Map</text>
-  <text class="sub" x="370" y="129">OSC 7577 · open FDs · TUI UUIDv7 · registry</text>
+  <rect class="card" x="378" y="94" width="364" height="52" rx="8"/>
+  <text class="h2" x="392" y="116">1. Exact Identity &amp; Transcript Map</text>
+  <text class="sub" x="392" y="134">OSC 7577 · open FDs · UUIDv7 · @aliases</text>
 
-  <rect class="card" x="356" y="146" width="268" height="44"/>
-  <text class="h2" x="370" y="165">2. 4-Part Sendable &amp; Cycle Guard</text>
-  <text class="sub" x="370" y="181">Live PID · OSC 7501 tree · draft &amp; DAG check</text>
+  <rect class="card" x="378" y="156" width="364" height="52" rx="8"/>
+  <text class="h2" x="392" y="178">2. 4-Part Sendable &amp; Cycle Guard</text>
+  <text class="sub" x="392" y="196">Live PID · OSC 7501 tree · draft &amp; DAG check</text>
 
-  <rect class="card" x="356" y="198" width="268" height="44"/>
-  <text class="h2" x="370" y="217">3. Enforced Policy &amp; 3-Way Leases</text>
-  <text class="sub" x="370" y="233">--shell=none · --read-only · never closes human tabs</text>
+  <rect class="card" x="378" y="218" width="364" height="52" rx="8"/>
+  <text class="h2" x="392" y="240">3. Enforced Policy &amp; 3-Way Leases</text>
+  <text class="sub" x="392" y="258">--shell=none · --read-only · protects human tabs</text>
 
-  <rect class="card" x="356" y="250" width="268" height="44"/>
-  <text class="h2" x="370" y="269">4. Untrusted Framing &amp; Redaction</text>
-  <text class="sub" x="370" y="285">Strips ANSI/OSC · redacts tokens · same-repo scope</text>
+  <rect class="card" x="378" y="280" width="364" height="52" rx="8"/>
+  <text class="h2" x="392" y="302">4. Cross-Host, Framing &amp; Redaction</text>
+  <text class="sub" x="392" y="320">--host routing · strips ANSI/OSC · redacts secrets</text>
 
   <!-- Right: Target Rex Panes / Tabs -->
-  <rect class="card" x="708" y="34" width="248" height="126"/>
-  <text class="h1" x="726" y="60">Existing Peer Tabs &amp; Splits</text>
-  <text class="sub" x="726" y="80">Same repo scope by default</text>
-  <rect class="soft" x="726" y="94" width="212" height="24"/>
-  <text class="mono" x="736" y="110">peek → zero-touch JSONL read</text>
-  <rect class="soft" x="726" y="124" width="212" height="24"/>
-  <text class="mono" x="736" y="140">ask  → idle wait + clean reply</text>
+  <rect class="card" x="810" y="32" width="286" height="150" rx="10"/>
+  <text class="h1" x="828" y="60">Existing Peer Tabs &amp; Splits</text>
+  <text class="sub" x="828" y="80">Same repo scope · local or --host</text>
 
-  <rect class="card" x="708" y="180" width="248" height="126"/>
-  <text class="h1" x="726" y="206">Ephemeral Fan-Out Tab</text>
-  <text class="sub" x="726" y="226">Unfocused (--focus=false) or --headless</text>
-  <rect class="pill" x="726" y="240" width="98" height="24"/>
-  <text class="mono" x="738" y="256">claude</text>
-  <rect class="pill" x="840" y="240" width="98" height="24"/>
-  <text class="mono" x="854" y="256">codex</text>
-  <rect class="pill" x="726" y="270" width="98" height="24"/>
-  <text class="mono" x="744" y="286">agy</text>
-  <rect class="pill" x="840" y="270" width="98" height="24"/>
-  <text class="mono" x="868" y="286">pi</text>
+  <rect class="soft" x="828" y="96" width="250" height="30" rx="6"/>
+  <text class="mono-sm" x="840" y="115">peek → zero-touch JSONL read</text>
+
+  <rect class="soft" x="828" y="134" width="250" height="30" rx="6"/>
+  <text class="mono-sm" x="840" y="153">ask  → idle wait + clean reply</text>
+
+  <rect class="card" x="810" y="202" width="286" height="150" rx="10"/>
+  <text class="h1" x="828" y="230">Ephemeral Fan-Out Tab</text>
+  <text class="sub" x="828" y="250">Unfocused (--focus=false) or --headless</text>
+
+  <rect class="pill" x="828" y="266" width="119" height="30" rx="6"/>
+  <text class="mono" x="887.5" y="285" text-anchor="middle">claude</text>
+
+  <rect class="pill" x="959" y="266" width="119" height="30" rx="6"/>
+  <text class="mono" x="1018.5" y="285" text-anchor="middle">codex</text>
+
+  <rect class="pill" x="828" y="304" width="119" height="30" rx="6"/>
+  <text class="mono" x="887.5" y="323" text-anchor="middle">agy</text>
+
+  <rect class="pill" x="959" y="304" width="119" height="30" rx="6"/>
+  <text class="mono" x="1018.5" y="323" text-anchor="middle">pi</text>
 
   <!-- Arrows -->
-  <path class="arrow" d="M 272 155 L 332 155"/>
-  <path class="arrow" d="M 332 185 L 272 185"/>
-  <path class="arrow" d="M 644 105 L 704 105"/>
-  <path class="arrow" d="M 704 125 L 644 125"/>
-  <path class="arrow" d="M 644 235 L 704 235"/>
-  <path class="arrow" d="M 704 255 L 644 255"/>
+  <path class="arrow" d="M 310 176 L 354 176"/>
+  <path class="arrow" d="M 354 208 L 310 208"/>
+  <path class="arrow" d="M 762 98 L 806 98"/>
+  <path class="arrow" d="M 806 122 L 762 122"/>
+  <path class="arrow" d="M 762 264 L 806 264"/>
+  <path class="arrow" d="M 806 288 L 762 288"/>
 </svg>
