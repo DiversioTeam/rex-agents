@@ -1106,6 +1106,34 @@ console.log("{}");
     assert.equal(recoveredAsk.status, "completed");
     assert.equal(recoveredAsk.replyMarkdown, "Recovered after capture glitch");
 
+    // 3f. Remote `noWait` ask MUST make only the single readiness capture (no redundant 16KB pre-send capture)!
+    let noWaitCaptures = 0;
+    let noWaitSubmits = 0;
+    remoteRex.onSubmit = () => {
+      noWaitSubmits++;
+    };
+    remoteRex.captureBlock = (bid, cOpts) => {
+      if (bid === "block:remote-claude") {
+        noWaitCaptures++;
+        if (noWaitCaptures > 1) {
+          throw new Error("unexpected second capture before submit");
+        }
+        return "❯ ";
+      }
+      return origCapture(bid, cOpts);
+    };
+    const singleCaptureNoWait = await askPeer(remoteRex, registry, {
+      target: "block:remote-claude",
+      prompt: "No redundant pre-send capture",
+      cwdFilter: "/srv/remote/project",
+      noWait: true,
+      env,
+    });
+    remoteRex.captureBlock = origCapture;
+    assert.equal(singleCaptureNoWait.status, "delivered");
+    assert.equal(noWaitCaptures, 1, "ready remote noWait ask should capture once for readiness only");
+    assert.equal(noWaitSubmits, 1);
+
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
     let capturedEnvelope = "";
@@ -2210,6 +2238,38 @@ if (args.includes("whoami")) {
     });
     assert.equal((splitRemoteRefused?.result as { isError: boolean }).isError, true);
     assert.equal(genuineRemoteSplitRex.openedSplits.length, 0);
+
+    // 5j. MCP `ask_agent` rejects `headless: true` + `no_wait: true` BEFORE launching any headless worker!
+    let headlessLaunches = 0;
+    const headlessSpyAdapter: HarnessAdapter = {
+      ...ephemAdapter,
+      capabilities: { ...ephemAdapter.capabilities, headlessExec: true },
+      buildHeadlessExec: () => {
+        headlessLaunches++;
+        throw new Error("should not launch headless when no_wait=true");
+      },
+    };
+    const headlessSpyDispatch = createMcpDispatcher({
+      registry: new AdapterRegistry([headlessSpyAdapter], { loadUserDeclarative: false }),
+      getRex: () => localRex,
+      version: "0.3.0-test",
+      env,
+    });
+    const badHeadlessNoWait = await headlessSpyDispatch({
+      jsonrpc: "2.0",
+      id: 83,
+      method: "tools/call",
+      params: {
+        name: "ask_agent",
+        arguments: { target: "new:claude", prompt: "Should reject", headless: true, no_wait: true },
+      },
+    });
+    assert.equal((badHeadlessNoWait?.result as { isError: boolean }).isError, true);
+    assert.match(
+      (badHeadlessNoWait?.result as { content: Array<{ text: string }> }).content[0]!.text,
+      /Cannot combine headless=true with no_wait=true/,
+    );
+    assert.equal(headlessLaunches, 0);
 
     // 6. Rejects host="all" on single-host tools.
     const badHost = await dispatch({

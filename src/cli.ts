@@ -644,6 +644,9 @@ async function main(): Promise<void> {
           if (hostOpt) {
             throw new Error("Cannot combine --host with --headless; headless runs locally.");
           }
+          if (flags.booleans.has("--no-wait")) {
+            throw new Error("Cannot combine --headless with --no-wait; --no-wait requires pane mode.");
+          }
           const hRes = await runHeadlessPeer(registry, {
             harness: harnessName,
             cwd: flags.values.get("--cwd") ?? flags.values.get("-c") ?? process.cwd(),

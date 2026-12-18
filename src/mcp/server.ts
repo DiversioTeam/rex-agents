@@ -114,7 +114,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         model: { type: "string", description: "Optional model override for 'new:<harness>'." },
         cwd: { type: "string", description: "Optional working directory for 'new:<harness>'." },
         wait_seconds: { type: "number", minimum: 1, maximum: 600, description: "Bounded wait timeout in seconds (default 240)." },
-        no_wait: { type: "boolean", description: "Return immediately after delivery with a resumable request_id." },
+        no_wait: { type: "boolean", description: "Return immediately after delivery with a resumable request_id (pane mode only; cannot combine with headless=true)." },
         allow_cross_repo: { type: "boolean", description: "Allow cross-repository targeting." },
         allow_privileged_target: { type: "boolean", description: "Explicit opt-in to send action requests to an unleased bypass-permissions pane." },
       },
@@ -460,6 +460,11 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         if (asBool(args.headless)) {
           if (host) {
             throw new Error("Cannot combine host with headless=true; headless runs locally.");
+          }
+          if (asBool(args.no_wait)) {
+            throw new Error(
+              "Cannot combine headless=true with no_wait=true; no_wait requires pane mode.",
+            );
           }
           return runHeadlessPeer(deps.registry, {
             harness,

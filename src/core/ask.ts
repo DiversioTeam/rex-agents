@@ -444,14 +444,11 @@ export async function askPeer(
       await new Promise((r) => setTimeout(r, 400));
     }
 
-    // 3. Snapshot transcript cursor (and pre-send remote screen) immediately prior to delivery.
+    // 3. Snapshot transcript cursor immediately prior to delivery.
     const preRead =
       peer.transcript.confidence !== "none"
         ? adapter.readTranscript(peer.transcript, { maxTurns: 1 })
         : null;
-    const preSendScreen = isEffectivelyRemote
-      ? stripTerminalControls(rex.captureBlock(peer.blockId, { trim: true, maxChars: 16_000 }))
-      : undefined;
 
     const subagentPolicy: SubagentPolicy = opts.subagents ?? "allow";
     const calleeSubagentHint =
@@ -504,7 +501,6 @@ export async function askPeer(
     return await pollRequestUntilSettled(rex, registry, record, {
       waitMs: opts.waitReplyMs ?? 240_000,
       readOnlyMode,
-      preSendScreen,
       redact: opts.redact,
       env,
     });
@@ -625,7 +621,6 @@ async function pollRequestUntilSettled(
   opts: {
     waitMs: number;
     readOnlyMode: AskOutcome["readOnlyMode"];
-    preSendScreen?: string;
     redact?: boolean;
     env: NodeJS.ProcessEnv;
   },
