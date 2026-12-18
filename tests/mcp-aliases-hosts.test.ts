@@ -3564,6 +3564,9 @@ console.log("{}");
           cwd: wtMain,
           screen: "❯ ",
         });
+        // Include a saved resume record still naming `wtMain` (without an owner PID) to prove
+        // `verifySendableNow` NEVER falls back to a stale resume record when the live cwd is empty!
+        localRex.resumes.set(blockId, [{ program: "claude", cwd: wtMain }]);
         let localDriftReads = 0;
         let localDriftSubmits = 0;
         const origLocalProcForDrift = localRex.getBlockProcess.bind(localRex);
@@ -4488,7 +4491,7 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
       jsonrpc: "2.0",
       id: 1,
       method: "initialize",
-      params: { protocolVersion: "2025-03-26" },
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
     });
     assert.equal((init?.result as { protocolVersion: string }).protocolVersion, "2025-03-26");
     assert.equal(await dispatch({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
@@ -5536,7 +5539,12 @@ if (args.includes("whoami")) {
 
       child.stdin.write(
         [
-          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
+          }),
           JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
           JSON.stringify({ jsonrpc: "2.0", id: 2, method: "notifications/example" }),
           JSON.stringify({ jsonrpc: "2.0", id: {}, method: "ping" }),
@@ -5704,10 +5712,20 @@ if (args.includes("whoami")) {
     juneIn.write(
       [
         JSON.stringify([
-          { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
+          },
           { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "list_agents", arguments: {} } },
         ]),
-        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-06-18" } }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "initialize",
+          params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
+        }),
         JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
         JSON.stringify([
           { jsonrpc: "2.0", id: 10, method: "ping" },
@@ -5757,7 +5775,12 @@ if (args.includes("whoami")) {
     );
     novIn.write(
       [
-        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
+        }),
         JSON.stringify([
           { jsonrpc: "2.0", id: 10, method: "ping" },
           { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "list_agents", arguments: {} } },
@@ -5807,7 +5830,17 @@ if (args.includes("whoami")) {
         JSON.stringify([
           { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_agents", arguments: {} } },
         ]),
-        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+        // Malformed initialize (missing params) MUST return -32602 and MUST NOT enable March batching!
+        JSON.stringify({ jsonrpc: "2.0", id: 10, method: "initialize" }),
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "list_agents", arguments: {} } },
+        ]),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "initialize",
+          params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
+        }),
         JSON.stringify([
           { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_agents", arguments: {} } },
         ]),
@@ -5820,14 +5853,20 @@ if (args.includes("whoami")) {
       .split("\n")
       .filter(Boolean)
       .map((l) => JSON.parse(l) as unknown);
-    assert.equal(preInitFrames.length, 3);
+    assert.equal(preInitFrames.length, 5);
     const preInitReject = preInitFrames[0] as { id: number | null; error?: { code: number } };
     assert.equal(preInitReject.id, null);
     assert.equal(preInitReject.error?.code, -32600);
-    const preInitHandshake = preInitFrames[1] as { id: number; result?: { protocolVersion?: string } };
+    const badInitReject = preInitFrames[1] as { id: number | null; error?: { code: number } };
+    assert.equal(badInitReject.id, 10);
+    assert.equal(badInitReject.error?.code, -32602);
+    const afterBadInitBatch = preInitFrames[2] as { id: number | null; error?: { code: number } };
+    assert.equal(afterBadInitBatch.id, null);
+    assert.equal(afterBadInitBatch.error?.code, -32600);
+    const preInitHandshake = preInitFrames[3] as { id: number; result?: { protocolVersion?: string } };
     assert.equal(preInitHandshake.id, 2);
     assert.equal(preInitHandshake.result?.protocolVersion, "2025-03-26");
-    const postMarchBatch = preInitFrames[2] as Array<{ id: number; result?: { isError?: boolean } }>;
+    const postMarchBatch = preInitFrames[4] as Array<{ id: number; result?: { isError?: boolean } }>;
     assert.equal(Array.isArray(postMarchBatch), true);
     assert.equal(postMarchBatch.length, 1);
     assert.equal(postMarchBatch[0]?.id, 3);
@@ -5835,7 +5874,7 @@ if (args.includes("whoami")) {
     assert.equal(
       preInitBatchGetRexCalls,
       1,
-      "pre-init batch must execute zero tools; post-2025-03-26 batch must execute exactly once",
+      "pre-init and post-malformed-init batches must execute zero tools; post-2025-03-26 batch must execute once",
     );
 
     // `mcp --print-config` MUST preserve `--host <label>` as separate argv elements when supplied,
@@ -5927,7 +5966,12 @@ console.log("should never run");
       });
       child.stdin.write(
         [
-          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } },
+          }),
           JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_hosts", arguments: {} } }),
           JSON.stringify({
             jsonrpc: "2.0",

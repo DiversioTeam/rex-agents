@@ -250,17 +250,13 @@ function verifySendableNow(
   }
 
   // Re-verify the original directory/repository scope against the live harness PID's current cwd
-  // so a worker that changed checkouts while queued or waiting for idle cannot receive a prompt
-  // meant for a different directory.
+  // (never falling back to a stale saved resume record) so a worker that changed checkouts or
+  // lacks a verifiable live cwd while queued cannot receive a scoped prompt.
   const harnessEntry =
     proc.foreground?.pid === detected.harnessPid
       ? proc.foreground
       : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
-  const currentCwd =
-    harnessEntry?.cwd ||
-    (detected.isForegroundItself ? proc.foreground?.cwd : undefined) ||
-    resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd ||
-    "";
+  const currentCwd = (harnessEntry?.cwd || "").trim();
   if (isForeignHost) {
     if (!opts.allowCrossRepo) {
       if (!opts.cwdFilter || !isWithinRemoteCwdScope(currentCwd, opts.cwdFilter)) {

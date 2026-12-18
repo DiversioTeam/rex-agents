@@ -24,6 +24,47 @@ import { redactSecrets } from "../security/redact.js";
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
+function validateInitializeParams(
+  rawParams: unknown,
+): { ok: true; protocolVersion: string } | { ok: false; message: string } {
+  if (!rawParams || typeof rawParams !== "object" || Array.isArray(rawParams)) {
+    return {
+      ok: false,
+      message: "Invalid params: initialize requires params object with protocolVersion, capabilities, and clientInfo",
+    };
+  }
+  const params = rawParams as Record<string, unknown>;
+  const requested = typeof params.protocolVersion === "string" ? params.protocolVersion.trim() : "";
+  if (!requested) {
+    return {
+      ok: false,
+      message: "Invalid params: initialize requires a non-empty string params.protocolVersion",
+    };
+  }
+  if (!params.capabilities || typeof params.capabilities !== "object" || Array.isArray(params.capabilities)) {
+    return {
+      ok: false,
+      message: "Invalid params: initialize requires an object params.capabilities",
+    };
+  }
+  const clientInfo = params.clientInfo;
+  if (
+    !clientInfo ||
+    typeof clientInfo !== "object" ||
+    Array.isArray(clientInfo) ||
+    typeof (clientInfo as Record<string, unknown>).name !== "string" ||
+    !((clientInfo as Record<string, unknown>).name as string).trim() ||
+    typeof (clientInfo as Record<string, unknown>).version !== "string"
+  ) {
+    return {
+      ok: false,
+      message: "Invalid params: initialize requires params.clientInfo with string name and version",
+    };
+  }
+  const negotiated = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
+  return { ok: true, protocolVersion: negotiated };
+}
+
 interface JsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
@@ -848,13 +889,19 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
     }
 
     if (req.method === "initialize") {
-      const requested = typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "";
-      const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
+      const checked = validateInitializeParams(req.params);
+      if (!checked.ok) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32602, message: checked.message },
+        };
+      }
       return {
         jsonrpc: "2.0",
         id,
         result: {
-          protocolVersion,
+          protocolVersion: checked.protocolVersion,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "rex-agents", version: deps.version },
         },
@@ -973,15 +1020,10 @@ export async function runMcpStdioServer(
     ) {
       const rawInitId = (parsed as { id?: unknown }).id;
       if (typeof rawInitId === "string" || (typeof rawInitId === "number" && Number.isSafeInteger(rawInitId))) {
-        const initParams = (parsed as JsonRpcRequest).params;
-        const requested =
-          initParams &&
-          typeof initParams === "object" &&
-          !Array.isArray(initParams) &&
-          typeof initParams.protocolVersion === "string"
-            ? initParams.protocolVersion
-            : "";
-        negotiatedProtocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
+        const checked = validateInitializeParams((parsed as JsonRpcRequest).params);
+        if (checked.ok) {
+          negotiatedProtocolVersion = checked.protocolVersion;
+        }
       }
     }
     const batchAllowed = negotiatedProtocolVersion === "2025-03-26";
