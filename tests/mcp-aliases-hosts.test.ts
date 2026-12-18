@@ -3536,6 +3536,67 @@ console.log("{}");
     assert.match(driftAsk.error ?? "", /changed working directory.*\/srv\/project-b.*outside requested remote scope/);
     remoteRex.blocks = remoteRex.blocks.filter((b) => b.block_id !== "block:remote-cwd-drift");
 
+    // Local sibling-worktree drift and missing-cwd drift at delivery MUST ALSO fail with ZERO submissions
+    // because default local asks disable sibling worktrees (`allowSiblingWorktrees: false`) and require a cwd!
+    const wtRoot = join(tmp, "local-wt-scope");
+    const wtMain = join(wtRoot, "main");
+    const wtSibling = join(wtRoot, "sibling");
+    mkdirSync(wtMain, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: wtMain });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: wtMain });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: wtMain });
+    writeFileSync(join(wtMain, "README.md"), "wt test\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: wtMain });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: wtMain });
+    execFileSync("git", ["worktree", "add", "-q", "-b", "sibling-branch", wtSibling], { cwd: wtMain });
+    const prevProcessCwd = process.cwd();
+    try {
+      process.chdir(wtMain);
+      for (const driftCase of [
+        { name: "sibling worktree", nextCwd: wtSibling, expectRe: /outside caller repository scope/ },
+        { name: "missing cwd", nextCwd: "", expectRe: /no verifiable current working directory/ },
+      ]) {
+        const blockId = `block:local-drift-${driftCase.name.replace(/\s+/g, "-")}`;
+        attachClaudePane(localRex, {
+          blockId,
+          windowId: "window:peer",
+          pid: process.pid,
+          cwd: wtMain,
+          screen: "❯ ",
+        });
+        let localDriftReads = 0;
+        let localDriftSubmits = 0;
+        const origLocalProcForDrift = localRex.getBlockProcess.bind(localRex);
+        const prevLocalSubmitForDrift = localRex.onSubmit;
+        localRex.onSubmit = (bid) => {
+          if (bid === blockId) localDriftSubmits++;
+        };
+        localRex.getBlockProcess = (bid: string) => {
+          if (bid === blockId) {
+            localDriftReads++;
+            if (localDriftReads >= 2) {
+              return { foreground: { pid: process.pid, name: "claude", cwd: driftCase.nextCwd } };
+            }
+          }
+          return origLocalProcForDrift(bid);
+        };
+        const localDriftAsk = await askPeer(localRex, registry, {
+          target: blockId,
+          prompt: `Must refuse ${driftCase.name} drift`,
+          waitReplyMs: 2000,
+          env,
+        });
+        localRex.getBlockProcess = origLocalProcForDrift;
+        localRex.onSubmit = prevLocalSubmitForDrift;
+        assert.equal(localDriftAsk.status, "failed");
+        assert.equal(localDriftSubmits, 0, `local ${driftCase.name} drift must make zero submissions`);
+        assert.match(localDriftAsk.error ?? "", driftCase.expectRe);
+        localRex.blocks = localRex.blocks.filter((b) => b.block_id !== blockId);
+      }
+    } finally {
+      process.chdir(prevProcessCwd);
+    }
+
     // Case 6j-13 (Malformed `scriptPath: ["worker.py"]` JSON manifest fails at load time with a warning
     // instead of crashing discovery for healthy adapters):
     const badManifestXdg = join(tmp, "xdg-bad-scriptpath");
@@ -5718,6 +5779,64 @@ if (args.includes("whoami")) {
     assert.equal(novFrames[1]?.error?.code, -32600);
     assert.equal(novBatchGetRexCalls, 0, "2024-11-05 batch rejection must execute zero tools");
     assert.deepEqual(novFrames[2], { jsonrpc: "2.0", id: 12, result: {} });
+
+    // On a fresh stdio connection BEFORE initialization, a batch MUST be rejected with -32600 and
+    // ZERO tool invocations; after negotiating `2025-03-26`, the same batch runs once and succeeds!
+    let preInitBatchGetRexCalls = 0;
+    const preInitIn = new PassThrough();
+    const preInitOut = new PassThrough();
+    let preInitRaw = "";
+    preInitOut.setEncoding("utf8");
+    preInitOut.on("data", (d: string) => {
+      preInitRaw += d;
+    });
+    const preInitServerPromise = runMcpStdioServer(
+      {
+        version: "0.3.0-test",
+        registry,
+        env,
+        getRex: () => {
+          preInitBatchGetRexCalls++;
+          return localRex;
+        },
+      },
+      { input: preInitIn, output: preInitOut },
+    );
+    preInitIn.write(
+      [
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_agents", arguments: {} } },
+        ]),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "2025-03-26" } }),
+        JSON.stringify([
+          { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "list_agents", arguments: {} } },
+        ]),
+      ].join("\n") + "\n",
+    );
+    preInitIn.end();
+    await preInitServerPromise;
+    const preInitFrames = preInitRaw
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as unknown);
+    assert.equal(preInitFrames.length, 3);
+    const preInitReject = preInitFrames[0] as { id: number | null; error?: { code: number } };
+    assert.equal(preInitReject.id, null);
+    assert.equal(preInitReject.error?.code, -32600);
+    const preInitHandshake = preInitFrames[1] as { id: number; result?: { protocolVersion?: string } };
+    assert.equal(preInitHandshake.id, 2);
+    assert.equal(preInitHandshake.result?.protocolVersion, "2025-03-26");
+    const postMarchBatch = preInitFrames[2] as Array<{ id: number; result?: { isError?: boolean } }>;
+    assert.equal(Array.isArray(postMarchBatch), true);
+    assert.equal(postMarchBatch.length, 1);
+    assert.equal(postMarchBatch[0]?.id, 3);
+    assert.equal(postMarchBatch[0]?.result?.isError, false);
+    assert.equal(
+      preInitBatchGetRexCalls,
+      1,
+      "pre-init batch must execute zero tools; post-2025-03-26 batch must execute exactly once",
+    );
 
     // `mcp --print-config` MUST preserve `--host <label>` as separate argv elements when supplied,
     // and emit `["mcp"]` when omitted!

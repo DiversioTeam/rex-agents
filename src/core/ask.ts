@@ -197,6 +197,7 @@ function verifySendableNow(
     isForeignHost?: boolean;
     cwdFilter?: string;
     allowCrossRepo?: boolean;
+    allowSiblingWorktrees?: boolean;
     callerRepo?: RepoScopeIdentity;
     env?: NodeJS.ProcessEnv;
   },
@@ -276,28 +277,39 @@ function verifySendableNow(
         reason: `Target ${peer.blockId} changed working directory to "${currentCwd || "(unknown)"}", outside requested remote scope "${opts.cwdFilter}".`,
       };
     }
-  } else if (currentCwd) {
-    const targetRepo = resolveRepoScope(currentCwd);
-    if (
-      !opts.allowCrossRepo &&
-      opts.callerRepo &&
-      !isWithinRepoScope(opts.callerRepo, targetRepo, {
-        allowCrossRepo: false,
-        allowSiblingWorktrees: true,
-      })
-    ) {
-      return {
-        ok: false,
-        permanent: true,
-        reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside caller repository scope.`,
-      };
-    }
-    if (opts.cwdFilter && !isWithinRemoteCwdScope(targetRepo.canonicalCwd, safeRealpath(opts.cwdFilter))) {
-      return {
-        ok: false,
-        permanent: true,
-        reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside requested scope "${opts.cwdFilter}".`,
-      };
+  } else {
+    const isScopedLocalAsk = !opts.allowCrossRepo || Boolean(opts.cwdFilter);
+    if (!currentCwd) {
+      if (isScopedLocalAsk) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} has no verifiable current working directory; refusing delivery for scoped ask.`,
+        };
+      }
+    } else {
+      const targetRepo = resolveRepoScope(currentCwd);
+      if (
+        !opts.allowCrossRepo &&
+        opts.callerRepo &&
+        !isWithinRepoScope(opts.callerRepo, targetRepo, {
+          allowCrossRepo: false,
+          allowSiblingWorktrees: opts.allowSiblingWorktrees ?? false,
+        })
+      ) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside caller repository scope.`,
+        };
+      }
+      if (opts.cwdFilter && !isWithinRemoteCwdScope(targetRepo.canonicalCwd, safeRealpath(opts.cwdFilter))) {
+        return {
+          ok: false,
+          permanent: true,
+          reason: `Target ${peer.blockId} changed working directory to "${currentCwd}", outside requested scope "${opts.cwdFilter}".`,
+        };
+      }
     }
   }
 
@@ -489,6 +501,7 @@ export async function askPeer(
         isForeignHost: isEffectivelyRemote,
         cwdFilter: opts.cwdFilter,
         allowCrossRepo: opts.allowCrossRepo,
+        allowSiblingWorktrees: opts.allowCrossRepo ?? false,
         callerRepo: discovery.callerRepo,
         env,
       });

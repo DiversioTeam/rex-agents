@@ -984,20 +984,19 @@ export async function runMcpStdioServer(
         negotiatedProtocolVersion = SUPPORTED_PROTOCOL_VERSIONS.has(requested) ? requested : "2025-03-26";
       }
     }
-    const batchForbiddenVersion =
-      negotiatedProtocolVersion !== null && negotiatedProtocolVersion !== "2025-03-26"
-        ? negotiatedProtocolVersion
-        : null;
+    const batchAllowed = negotiatedProtocolVersion === "2025-03-26";
     const task = (async () => {
       try {
         if (Array.isArray(parsed)) {
-          if (batchForbiddenVersion) {
+          if (!batchAllowed) {
             writeResponse({
               jsonrpc: "2.0",
               id: null,
               error: {
                 code: -32600,
-                message: `JSON-RPC batch requests are not supported in MCP protocol version ${batchForbiddenVersion}`,
+                message: negotiatedProtocolVersion
+                  ? `JSON-RPC batch requests are not supported in MCP protocol version ${negotiatedProtocolVersion}`
+                  : "JSON-RPC batch requests require negotiating MCP protocol version 2025-03-26 first",
               },
             });
             return;
