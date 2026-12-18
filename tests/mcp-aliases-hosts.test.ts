@@ -1576,19 +1576,21 @@ console.log("{}");
     assert.equal(exitPartialOnlyWait.status, "failed");
     assert.match(exitPartialOnlyWait.error ?? "", /exited with status 1/);
 
-    // Case 4 (missing-pane recovery): local pane closes (`no such block`) AFTER writing its
-    // sentinel-terminated drop file and BEFORE the first wait -> `wait` & `get_result` recover it!
+    // Case 4 (missing-pane recovery + standalone final-line EOF sentinel):
+    // A reply file that mentions the sentinel inline, continues with more text, and ends with
+    // the standalone sentinel line preserves the ENTIRE answer when the pane closes before wait!
     localRex.processes.set("block:local-exit", { foreground: { pid: process.pid, name: "claude", cwd } });
     localRex.statuses.set("block:local-exit", [{ owner: { pid: process.pid, name: "claude" }, state: "idle" }]);
     const closedAfterDropReq = await askPeer(localRex, localExitReg, {
       target: "block:local-exit",
-      prompt: "Write reply file then close pane",
+      prompt: "Write reply file quoting sentinel inline then close pane",
       noWait: true,
       env,
     });
+    const inlineSentinel = buildReplySentinel(closedAfterDropReq.requestId);
     writeFileSync(
       join(stateDir, "replies", `${closedAfterDropReq.requestId}.md`),
-      `Recovered before pane closed\n${buildReplySentinel(closedAfterDropReq.requestId)}\n`,
+      `Inline mention: ${inlineSentinel} inside text.\nFull trailing paragraph preserved.\n${inlineSentinel}\n`,
       "utf8",
     );
     localRex.onGetBlockProcess = (bid) => {
@@ -1604,8 +1606,78 @@ console.log("{}");
     localRex.onGetBlockProcess = undefined;
     assert.equal(closedDropWait.status, "completed");
     assert.equal(closedDropWait.fidelity, "file_drop");
-    assert.equal(closedDropWait.replyMarkdown, "Recovered before pane closed");
+    assert.equal(
+      closedDropWait.replyMarkdown,
+      `Inline mention: ${inlineSentinel} inside text.\nFull trailing paragraph preserved.`,
+    );
     assert.equal(getPeerRequestResult(closedAfterDropReq.requestId, { env }).status, "completed");
+
+    // Case 4b (incomplete inline-only mention falls through to finalized transcript on closed pane):
+    localRex.processes.set("block:local-exit", { foreground: { pid: process.pid, name: "claude", cwd } });
+    localRex.statuses.set("block:local-exit", [{ owner: { pid: process.pid, name: "claude" }, state: "idle" }]);
+    const inlineOnlyReq = await askPeer(localRex, localExitReg, {
+      target: "block:local-exit",
+      prompt: "Incomplete drop file with only inline mention",
+      noWait: true,
+      env,
+    });
+    writeFileSync(
+      join(stateDir, "replies", `${inlineOnlyReq.requestId}.md`),
+      `Incomplete write mentioning ${buildReplySentinel(inlineOnlyReq.requestId)} mid-line without final sentinel`,
+      "utf8",
+    );
+    writeFileSync(
+      localTxPath,
+      `${JSON.stringify({ requestId: inlineOnlyReq.requestId, reply: "Complete transcript fallback answer" })}\n`,
+      "utf8",
+    );
+    localRex.onGetBlockProcess = (bid) => {
+      if (bid === "block:local-exit") {
+        throw new Error("no such block: block:local-exit");
+      }
+      return localRex.processes.get(bid) ?? {};
+    };
+    const inlineOnlyWait = await waitForPeerRequest(localRex, localExitReg, inlineOnlyReq.requestId, {
+      waitMs: 4000,
+      env,
+    });
+    localRex.onGetBlockProcess = undefined;
+    assert.equal(inlineOnlyWait.status, "completed");
+    assert.equal(inlineOnlyWait.fidelity, "structured_transcript");
+    assert.equal(inlineOnlyWait.replyMarkdown, "Complete transcript fallback answer");
+
+    // Case 4c (pre-delivery timeout stays terminal across repeated waits and omits resumeCommand):
+    localRex.processes.set("block:local-exit", { foreground: { pid: process.pid, name: "claude", cwd } });
+    localRex.statuses.set("block:local-exit", [{ owner: { pid: process.pid, name: "claude" }, state: "working" }]);
+    const preDeliveryTimeout = await askPeer(localRex, localExitReg, {
+      target: "block:local-exit",
+      prompt: "Never delivered because busy",
+      waitIdleMs: 120,
+      env,
+    });
+    assert.equal(preDeliveryTimeout.status, "timed_out");
+    assert.equal(preDeliveryTimeout.resumeCommand, undefined);
+    assert.match(preDeliveryTimeout.error ?? "", /not delivered.*fresh ask/i);
+    const storedPreTimeout = getPeerRequestResult(preDeliveryTimeout.requestId, { env });
+    assert.equal(storedPreTimeout.status, "timed_out");
+    assert.equal(storedPreTimeout.resumeCommand, undefined);
+    const waitAfterPreTimeout1 = await waitForPeerRequest(
+      localRex,
+      localExitReg,
+      preDeliveryTimeout.requestId,
+      { waitMs: 500, env },
+    );
+    const waitAfterPreTimeout2 = await waitForPeerRequest(
+      localRex,
+      localExitReg,
+      preDeliveryTimeout.requestId,
+      { waitMs: 500, env },
+    );
+    assert.equal(waitAfterPreTimeout1.status, "timed_out");
+    assert.equal(waitAfterPreTimeout1.resumeCommand, undefined);
+    assert.equal(waitAfterPreTimeout2.status, "timed_out");
+    assert.equal(waitAfterPreTimeout2.resumeCommand, undefined);
+    assert.equal(getPeerRequestResult(preDeliveryTimeout.requestId, { env }).status, "timed_out");
 
     // Case 5 (real built-in Codex adapter): request A gets final_answer + task_complete, then turn B
     // starts (task_started + user message, leaving txState.isIdle=false) and exits / closes pane.
@@ -2659,6 +2731,54 @@ test("MCP server: defaults, close_agents guard, diagnostic redaction, null-frame
     assert.equal(ephemPayload.status, "completed");
     assert.equal(ephemPayload.kept, true);
     assert.match(ephemPayload.cleanupWarning ?? "", /retained/);
+
+    // 5b-2. Automatic cleanup MUST preserve a busy pane (e.g. turn B or OSC child task working
+    // when turn A completes) with ZERO `closeBlock` calls and `kept: true`!
+    localRex.onCloseBlock = undefined;
+    let closeCallsDuringBusyCleanup = 0;
+    const origCloseBlock = localRex.closeBlock.bind(localRex);
+    localRex.closeBlock = (bid: string) => {
+      if (bid === "block:ephem-busy") {
+        closeCallsDuringBusyCleanup++;
+      }
+      origCloseBlock(bid);
+    };
+    localRex.onOpenWindow = () => {
+      attachClaudePane(localRex, {
+        blockId: "block:ephem-busy",
+        windowId: "window:ephem-busy",
+        pid: process.pid,
+        cwd,
+        state: "idle",
+        screen: "❯ ",
+      });
+      return { window_id: "window:ephem-busy", block_ids: ["block:ephem-busy"] };
+    };
+    localRex.onSubmit = (_blockId, text) => {
+      const reqId = text.match(/request_id=([0-9a-f]+)/)?.[1] ?? "";
+      const dropPath = join(stateDir, "replies", `${reqId}.md`);
+      writeFileSync(dropPath, `Turn A completed answer\n${buildReplySentinel(reqId)}\n`, "utf8");
+      // Simulate Turn B AND an OSC child task working immediately after Turn A writes its answer!
+      localRex.statuses.set("block:ephem-busy", [
+        { owner: { pid: process.pid, name: "claude" }, state: "working", msg: "Turn B working" },
+        { id: "subtask-b", owner: { pid: process.pid, name: "claude" }, state: "working", title: "Turn B child" },
+      ]);
+    };
+    const busyCleanupAsk = await ephemDispatch({
+      jsonrpc: "2.0",
+      id: 720,
+      method: "tools/call",
+      params: { name: "ask_agent", arguments: { target: "new:claude", prompt: "Turn A before Turn B starts" } },
+    });
+    const busyCleanupPayload = JSON.parse(
+      (busyCleanupAsk?.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { status: string; replyMarkdown?: string; kept: boolean; cleanupWarning?: string };
+    localRex.closeBlock = origCloseBlock;
+    assert.equal(busyCleanupPayload.status, "completed");
+    assert.equal(busyCleanupPayload.replyMarkdown, "Turn A completed answer");
+    assert.equal(busyCleanupPayload.kept, true);
+    assert.match(busyCleanupPayload.cleanupWarning ?? "", /currently busy/);
+    assert.equal(closeCallsDuringBusyCleanup, 0, "auto-cleanup must make zero close calls on busy panes");
 
     // 5c. Confirmed-absent pane (`no such block`) during ephemeral cleanup reports `kept: false` with no warning!
     localRex.onOpenWindow = () => {

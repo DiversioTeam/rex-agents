@@ -359,7 +359,11 @@ export async function fanoutPeers(
     keptPanes.push(...failedBlocks);
 
     if (cleanCompletedBlocks.length > 0) {
-      const closed = await closeLeasedPanes(rex, { blockIds: cleanCompletedBlocks, env });
+      const closed = await closeLeasedPanes(rex, {
+        blockIds: cleanCompletedBlocks,
+        skipIfBusy: true,
+        env,
+      });
       closedPanes.push(...closed.closedBlocks, ...closed.alreadyClosedBlocks);
       const alreadyClosedSet = new Set(closed.alreadyClosedBlocks);
       for (const sk of closed.skipped) {

@@ -487,7 +487,7 @@ export function getReplyFilePath(requestId: string, env?: NodeJS.ProcessEnv): st
   return join(dir, `${safeFileKey(requestId)}.md`);
 }
 
-const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", "failed", "blocked"]);
+const TERMINAL_REQUEST_STATUSES = new Set<RequestLifecycleStatus>(["completed", "failed", "blocked", "timed_out"]);
 
 function applyRequestRecordTransition(
   filePath: string,

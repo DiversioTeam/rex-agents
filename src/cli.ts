@@ -718,7 +718,7 @@ async function main(): Promise<void> {
         let kept = keep || outcome.status !== "completed";
         let cleanupWarning: string | undefined;
         if (!keep && outcome.status === "completed") {
-          const closed = await closeLeasedPanes(getRex(), { blockIds: [sp.blockId] });
+          const closed = await closeLeasedPanes(getRex(), { blockIds: [sp.blockId], skipIfBusy: true });
           const isGone =
             closed.closedBlocks.includes(sp.blockId) ||
             closed.alreadyClosedBlocks.includes(sp.blockId);

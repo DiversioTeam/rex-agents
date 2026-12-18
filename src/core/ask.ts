@@ -290,8 +290,13 @@ function checkReplyDropFile(
   try {
     const raw = readFileSync(replyFilePath, "utf8");
     const sentinel = buildReplySentinel(requestId);
-    if (raw.includes(sentinel)) {
-      return raw.split(sentinel)[0]!.trim();
+    const lines = raw.split(/\r?\n/);
+    let lastNonBlank = lines.length - 1;
+    while (lastNonBlank >= 0 && lines[lastNonBlank]!.trim() === "") {
+      lastNonBlank--;
+    }
+    if (lastNonBlank >= 0 && lines[lastNonBlank]!.trim() === sentinel) {
+      return lines.slice(0, lastNonBlank).join("\n").trim();
     }
     if (isTargetResting && raw.trim().length > 0) {
       return raw.trim();
@@ -432,7 +437,7 @@ export async function askPeer(
       }
       if (Date.now() >= idleDeadline) {
         const safeTimeout = sanitizeDiagnostic(
-          `Timed out after ${Math.round(waitIdleMs / 1000)}s waiting for ${peer.blockId} to become idle (${check.reason})`,
+          `Timed out after ${Math.round(waitIdleMs / 1000)}s waiting for ${peer.blockId} to become idle (${check.reason}). The question was not delivered; submit a fresh ask once the pane is idle.`,
           opts.redact,
         );
         record = {
@@ -536,7 +541,8 @@ export async function waitForPeerRequest(
   const savedReadOnlyMode = record.readOnlyMode ?? "advisory";
   if (
     (record.status === "completed" && record.replyMarkdown !== undefined) ||
-    record.status === "failed"
+    record.status === "failed" ||
+    record.status === "timed_out"
   ) {
     return formatStoredOutcome(record, savedReadOnlyMode, opts?.redact);
   }
@@ -580,7 +586,7 @@ function formatStoredOutcome(
     blockedKind: record.blockedKind,
     error: sanitizeDiagnostic(record.error, redact),
     resumeCommand:
-      record.status === "delivered" || record.status === "running" || record.status === "timed_out"
+      record.status === "delivered" || record.status === "running"
         ? `rex-agents wait ${record.requestId} --for 180`
         : undefined,
   };

@@ -763,6 +763,7 @@ export async function closeLeasedPanes(
     blockIds?: readonly string[];
     onlyMine?: boolean;
     includeNeedsHuman?: boolean;
+    skipIfBusy?: boolean;
     env?: NodeJS.ProcessEnv;
   } = {},
 ): Promise<{
@@ -884,6 +885,17 @@ export async function closeLeasedPanes(
           reason: `Original spawned process (PID ${lease.spawnedPid}) was replaced by PID ${proc.foreground.pid}; preserving pane`,
         });
         continue;
+      }
+      if (opts.skipIfBusy && !cleanlyExitedWithNoReplacement) {
+        const statusRecords = rex.getBlockProgramStatus(blockId);
+        const st = evaluateProgramStatusTree(statusRecords, proc.foreground?.pid ?? lease.spawnedPid);
+        if (st.rootState === "working" || st.isBlocked || st.activeChildTasks.length > 0) {
+          skipped.push({
+            blockId,
+            reason: `Pane is currently busy (${st.rootState}${st.activeChildTasks.length > 0 ? `, ${st.activeChildTasks.length} active child task(s)` : ""}); preserving pane`,
+          });
+          continue;
+        }
       }
       rex.closeBlock(blockId);
       closedBlocks.push(blockId);
