@@ -436,7 +436,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
                 });
                 const rh = resolveDangerousModeFlags({
                   adapterId: a.id,
-                  defaultFlags: declared.headlessFlags,
+                  defaultFlags: () => (bin && a.defaultHeadlessDangerousFlags?.(bin, env)) ?? declared.headlessFlags,
                   env,
                 });
                 return {

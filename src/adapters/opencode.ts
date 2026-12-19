@@ -156,6 +156,15 @@ export const opencodeAdapter: HarnessAdapter = {
     };
   },
 
+  defaultHeadlessDangerousFlags(bin, env) {
+    const probe = spawnSync(bin.executable, [...bin.prefixArgs, "--version"], {
+      env, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const version = probe.stdout?.trim().match(/^v?(\d+\.\d+\.\d+)$/)?.[1];
+    return probe.status === 0 && version && compareSemverDesc(version, "1.4.0") <= 0
+      ? ["--dangerously-skip-permissions"] : [];
+  },
+
   buildHeadlessExec(opts: HeadlessExecOptions): HeadlessExecPlan {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("OpenCode (`opencode`) binary not found");
@@ -166,19 +175,10 @@ export const opencodeAdapter: HarnessAdapter = {
     if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "opencode",
-        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
+        defaultFlags: () => this.defaultHeadlessDangerousFlags!(bin, opts.env),
         env: opts.env,
       });
       dangerousFlagsUsed = resolved.flags;
-      if (resolved.source === "default") {
-        const probe = spawnSync(bin.executable, [...bin.prefixArgs, "--version"], {
-          env: opts.env, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
-        });
-        const version = probe.stdout?.trim().match(/^v?(\d+\.\d+\.\d+)$/)?.[1];
-        if (probe.status === 0 && version && compareSemverDesc(version, "1.4.0") <= 0) {
-          dangerousFlagsUsed = ["--dangerously-skip-permissions"];
-        }
-      }
       args.push(...dangerousFlagsUsed);
       dangerousModeApplied = dangerousFlagsUsed.length > 0;
     }

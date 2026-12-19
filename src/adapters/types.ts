@@ -147,6 +147,7 @@ export interface HarnessAdapter {
   readonly testedVersions: string;
   readonly capabilities: HarnessCapabilities;
 
+  defaultHeadlessDangerousFlags?(bin: ResolvedBinary, env?: NodeJS.ProcessEnv): readonly string[];
   detectProcess(snapshot: BlockInspectionSnapshot): DetectedHarness | null;
   resolveBinary(env?: NodeJS.ProcessEnv): ResolvedBinary | null;
   resolveTranscript(

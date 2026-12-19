@@ -87,3 +87,23 @@ test("PEER-5 only explicitly dangerous OpenCode headless launches on supported v
   assert.deepEqual(flags("1.4.0", { REX_AGENTS_DANGEROUS_ARGS_OPENCODE: "--custom" }), ["--custom"]);
   assert.deepEqual(flags("1.4.0", {}, "default"), []);
 });
+
+test("PEER-5 inspection and launch agree on version-specific flags", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "opencode-list-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "opencode");
+  for (const [v, supported] of [["1.3.9", false], ["1.4.0", true]] as const) {
+    writeFileSync(bin, "#!/bin/sh\necho " + v + "\n", {mode: 0o755});
+    const env = { ...process.env, XDG_CONFIG_HOME: dir, OPENCODE_CLI_PATH: bin };
+    delete (env as NodeJS.ProcessEnv).REX_AGENTS_DANGEROUS_ARGS_OPENCODE;
+    const cli = (...args: string[]) => JSON.parse(spawnSync(process.execPath, ["dist/src/cli.js", ...args], {
+      env, encoding: "utf8", input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_adapters", arguments: {} } }) + "\n",
+    }).stdout);
+    for (const data of [cli("adapters","--json"), JSON.parse(cli("mcp").result.content[0].text)]) {
+      const dm = data.adapters.find((a: { id: string }) => a.id === "opencode").capabilities.dangerousMode;
+      assert.equal(dm.enforced, supported);
+      assert.deepEqual(dm.headlessFlags, supported ? ["--dangerously-skip-permissions"] : []);
+      assert.deepEqual(dm.interactiveFlags, []);
+    }
+  }
+});

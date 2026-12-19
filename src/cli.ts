@@ -219,7 +219,7 @@ async function main(): Promise<void> {
               });
               const resolvedHeadless = resolveDangerousModeFlags({
                 adapterId: a.id,
-                defaultFlags: declaredDangerous.headlessFlags,
+                defaultFlags: () => (bin && a.defaultHeadlessDangerousFlags?.(bin, process.env)) ?? declaredDangerous.headlessFlags,
               });
               return {
                 ...declaredDangerous,
