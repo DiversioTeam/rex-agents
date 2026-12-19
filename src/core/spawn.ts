@@ -363,10 +363,13 @@ export async function waitForOpenedPeerPane(
   const SCREEN_DIALOG_CONFIRM_TICKS = 2;
   const DROPPED_TO_SHELL_CONFIRM_TICKS = 4;
 
-  const dialogHint =
-    permissionProfile === "read-only" && adapter.buildHeadlessExec && !isEffectivelyRemote
-      ? ` For unattended read-only runs without interactive startup dialogs, re-run with --headless (e.g. \`rex-agents ask new:${adapter.id} --headless --read-only\` or \`rex-agents fanout --headless ...\`).`
-      : "";
+  const quote = (arg: string) => /^[a-zA-Z0-9:_.-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'";
+  const host = rex.server ? " --host " + quote(rex.server) : "";
+  const cleanup = " To close this lease, run rex-agents close " + quote(blockId) + " --include-needs-human" + host + ".";
+  const dialogHint = cleanup + (adapter.buildHeadlessExec && !isEffectivelyRemote
+    ? " For a separate unattended read-only question, try rex-agents ask new:" + adapter.id +
+      " --headless --read-only 'Summarize the project structure'."
+    : "");
   while (Date.now() < bootDeadline) {
     await new Promise((r) => setTimeout(r, 450));
     const proc = rex.getBlockProcess(blockId);

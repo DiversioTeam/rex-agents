@@ -174,7 +174,7 @@ Usage:
                    [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
   rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] [--cwd <dir>]
                     [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
-  rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--json]
+  rex-agents close [<@alias|block_id...> | --mine] [--include-needs-human] [--host <label>] [--json]
   rex-agents leases [--host <label>] [--json]
   rex-agents mcp [--print-config]
   rex-agents adapters [--json]

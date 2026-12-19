@@ -49,3 +49,18 @@ test("PEER-3 peek distinguishes an exact pending session from missing evidence",
   assert.deepEqual(out.turns, []);
   assert.match(out.framedOutput, /no conversation yet/i);
 });
+
+test("PEER-4 blocked startup gives targeted cleanup and local read-only recovery", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "dialog-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "rex");
+  writeFileSync(bin, readFileSync("tests/fixtures/rex.cjs"), { mode: 0o755 });
+  const env = { ...process.env, REX_AGENTS_STATE_DIR: dir, REX_CLI_PATH: bin, AGY_CLI_PATH: bin,
+    LOG: join(dir, "log"), FAULT: "trust" };
+  for (const json of [true,false]) {
+    const res = spawnSync(process.execPath, ["dist/src/cli.js", "spawn", "agy", "--read-only", ...(json ? ["--json"] : [])], {env,encoding:"utf8"});
+    const message = json ? JSON.parse(res.stdout).error : res.stderr;
+    assert.match(message, /close block:target --include-needs-human/);
+    assert.match(message, /ask new:agy .*--headless .*--read-only/);
+  }
+});
