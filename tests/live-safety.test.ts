@@ -1,3 +1,4 @@
+import { cleanupLiveSession, newAnswer } from "./live-cleanup.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { confirmPaste, readComposer } from "../src/core/paste.js";
@@ -19,4 +20,35 @@ test("LIVE-1 refuse unverifiable trailing whitespace lost in Rex text capture", 
   const text = "first line  \n \n   indented\nlast line";
   const capture = () => "──────────\nfirst line\n\n   indented\nlast line\n──────────";
   await assert.rejects(confirmPaste({ harness: "pi", text, capture, recheck: capture, before: "", timeoutMs: 0 }), /Could not verify/);
+});
+
+
+test("LIVE-2 clean lingering leases, preserve foreign panes and retain recovery state offline", () => {
+  for (const mode of ["normal", "foreign", "offline", "close-failed"]) {
+    const events: string[] = [];
+    const attempt = () => cleanupLiveSession({
+      anchor: "own",
+      blocks: () => {
+        if (mode === "offline") throw new Error("offline");
+        return mode === "foreign" ? ["own", "unrelated"] : ["own"];
+      },
+      closeOwned: () => {
+        events.push("close leases");
+        if (mode === "close-failed") throw new Error("close failed");
+      },
+      killSession: () => events.push("kill"),
+      stopAnchor: () => events.push("stop anchor"),
+      removeState: () => events.push("remove"),
+    });
+    if (mode === "normal") attempt();
+    else assert.throws(attempt);
+    assert.deepEqual(events, mode === "normal" ? ["close leases", "kill", "remove"] :
+      mode === "foreign" ? ["close leases", "stop anchor", "remove"] : ["close leases", "stop anchor"]);
+  }
+});
+
+test("LIVE-3 screen evidence excludes the question and old answers", () => {
+  assert.equal(newAnswer("", "Join AM and BER", "AMBER"), false);
+  assert.equal(newAnswer("AMBER", "AMBER", "AMBER"), false);
+  assert.equal(newAnswer("waiting", "• AMBER", "AMBER"), true);
 });

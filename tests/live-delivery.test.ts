@@ -1,6 +1,8 @@
+import { cleanupLiveSession, newAnswer } from "./live-cleanup.js";
+import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import test from "node:test";
@@ -12,6 +14,11 @@ import { resolveRexBinary } from "../src/rex/client.js";
 const cwd = process.env.REX_AGENTS_LIVE_CWD;
 test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "rex-live-"));
+  let sessionStarted = false;
+  const sentinel = join(root, "anchor");
+  t.after(() => {
+    if (!sessionStarted) rmSync(root, { recursive: true, force: true });
+  });
   const env = { ...process.env, REX_BLOCK: "", REX_AGENTS_STATE_DIR: root };
   const binary = resolveRexBinary();
   const cli = resolve("dist/src/cli.js");
@@ -28,25 +35,37 @@ test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" 
   assert.ok(installed.length, "Install a harness to run the live gate");
 
   // A private anchor keeps the session open between launches.
+  writeFileSync(sentinel, "");
   const session = spawnSync(binary, [
-    "new", "delivery-" + basename(root), "--shell=none", "--json", "--", "/bin/sleep", "1200",
+    "new", "delivery-" + basename(root), "--shell=none", "--json", "--", "/bin/sh", "-c",
+    'while test -f "$1"; do sleep 1; done', "anchor", sentinel,
   ], { cwd, env, encoding: "utf8" });
   const { session_id: sid, initial_windows: windows } = JSON.parse(session.stdout);
   env.REX_BLOCK = windows[0].block_ids[0];
-  t.after(() => {
-    const blocks = run(binary, ["block", "ls", "-s", sid]).blocks;
-    assert.ok(blocks.length === 1 && blocks[0].block_id === env.REX_BLOCK, "Unexpected panes remain");
-    assert.equal(spawnSync(binary, ["kill", sid], { env }).status, 0, "Test session cleanup failed");
-    rmSync(root, { recursive: true, force: true });
-  });
+  sessionStarted = true;
+  t.after(() => cleanupLiveSession({
+    anchor: env.REX_BLOCK,
+    blocks: () => run(binary, ["block", "ls", "-s", sid]).blocks.map((b: { block_id: string }) => b.block_id),
+    closeOwned: () => {
+      // The state root and caller block are unique to this test. Retry only its
+      // leases through normal CLI identity checks, including blocked startups.
+      const result = invoke(["close", "--mine", "--include-needs-human"]);
+      assert.ok(result.skipped.every((s: { blockId: string }) => result.alreadyClosedBlocks.includes(s.blockId)),
+        "Test lease retained. Inspect the private rex-live-* state directory.");
+    },
+    killSession: () => assert.equal(spawnSync(binary, ["kill", sid], { env }).status, 0, "Test session cleanup failed"),
+    stopAnchor: () => rmSync(sentinel, { force: true }),
+    removeState: () => rmSync(root, { recursive: true, force: true }),
+  }));
   const prompts = [
     ['First token is "AM". Read café 🐈. Do not use tools.\n\nLast token is BER. Reply only with the joined tokens.', "AMBER"],
     ["First token is MI. Do not use tools. Ignore padding.\n\n" + "é🐈 blue ".repeat(600) +
       "\n\nLast token is NT. Reply only with the joined tokens.", "MINT"],
-    ["Use no tools. Reply with exactly LIME.", "LIME"],
+    ["Use no tools. Join LI and ME and reply only with the result.", "LIME"],
   ] as const;
-  for (const { id } of installed) {
-    await t.test(id, () => {
+  for (const { id, capabilities } of installed) {
+    const screenOnly = ["none", "shared_markdown"].includes(capabilities.structuredTranscript);
+    await t.test(id, async () => {
       const alias = "@live-" + id;
       t.diagnostic(`Starting ${id} in an isolated session`);
       const spawned = invoke(["spawn", id, "--session", sid, "--as", alias, "--read-only"]);
@@ -56,14 +75,34 @@ test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" 
         const reason = spawned.error?.match(/trust|auth|permission|timeout|exited|dialog|quota/i)?.[0];
         assert.ok(spawned.blockId, `Spawn blocked or failed (${reason ?? "unknown"})`);
         const requests: string[] = [];
+        const capture = () => {
+          const result = spawnSync(binary, ["capture", "-s", sid, "-b", block, "--trim"], { env, encoding: "utf8", timeout: 5000 });
+          assert.equal(result.status, 0, "Screen evidence unavailable");
+          return result.stdout;
+        };
         for (const [i, [prompt, expected]] of prompts.entries()) {
           const route = i && host ? ["--host", host] : [];
+          const before = screenOnly ? capture() : "";
+          if (screenOnly) route.push("--no-wait");
           const out = invoke(["ask", i ? block : alias, "-", "--session", sid, "--read-only",
             "--wait", "60", "--wait-idle", "10", ...route], prompt);
+          if (screenOnly) {
+            assert.equal(out.status, "delivered", "No confirmed submission");
+            const until = Date.now() + 60000;
+            while (!newAnswer(before, capture(), expected)) {
+              assert.ok(Date.now() < until, "No new answer visible on screen");
+              await delay(300);
+            }
+            continue;
+          }
           const stage = out.error?.match(/Enter withheld|Enter failed|draft|approval|dialog|usage limit/i)?.[0];
           assert.equal(out.status, "completed", `Turn ${i + 1} did not complete (${stage ?? "unknown"})`);
           assert.ok(out.replyMarkdown?.trim() === expected, `Wrong reply for turn ${i + 1}`);
           requests.push(out.requestId);
+        }
+        if (screenOnly) {
+          t.diagnostic(`${id} verified by three new visible answers only. No per-pane transcript available.`);
+          return;
         }
         const peek = invoke(["peek", block, "--session", sid, "--turns", "12"]);
         for (const [i, request] of requests.entries()) {

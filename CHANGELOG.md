@@ -2,6 +2,10 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
+## Unreleased
+
+- Pi draft detection now recognizes scrolled editors in tall panes and ignores narrower lookalike borders.
+
 ## 0.4.0 - 2026-12-19
 
 ### Fixed
