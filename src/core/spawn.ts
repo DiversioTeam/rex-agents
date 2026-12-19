@@ -708,7 +708,7 @@ export async function runHeadlessPeer(
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
   assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "run headless");
 
-  const effectiveProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
+  const effectiveProfile: PermissionProfile = opts.permissionProfile ?? (opts.writeDir !== undefined ? "default" : "read-only");
   if (effectiveProfile === "dangerous" && !adapter.capabilities.dangerousMode?.supported) {
     throw new Error(
       `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,

@@ -103,7 +103,7 @@ export async function fanoutPeers(
   } else {
     targetCwd = safeRealpath(opts.cwd || process.cwd());
   }
-  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
+  const permissionProfile: PermissionProfile = opts.permissionProfile ?? (opts.writeDir !== undefined ? "default" : "read-only");
   const subagents: SubagentPolicy = opts.subagents ?? "allow";
   const timeoutMs = opts.timeoutMs ?? 240_000;
   const emitProgress = (msg: string): void => {

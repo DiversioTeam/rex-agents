@@ -136,3 +136,21 @@ test("CLI-3 scoped output rejects a directory symlink with trailing separators",
     assert.throws(() => checkedWriteDir(piAdapter, { permissionProfile: "default", writeDir: link + suffix }), /symlink/);
   }
 });
+
+test("CLI-3 explicit writeDir selects scoped permissions in headless SDK and fanout", async (t) => {
+  const { AdapterRegistry } = await import("../src/adapters/registry.js");
+  const { runHeadlessPeer } = await import("../src/core/spawn.js");
+  const { fanoutPeers } = await import("../src/core/fanout.js");
+  const dir = mkdtempSync(join(tmpdir(), "pi-probe-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "pi");
+  writeFileSync(bin, '#!/bin/sh\ncase "$*" in *--help*) echo "--no-mcp --no-extensions --rex-output-scope --tools --exclude-tools";; *--rex-output-scope*) echo ready;; *) exit 1;; esac\n', { mode: 0o755 });
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  const opts = { writeDir: process.cwd(), prompt: "test", cwd: process.cwd(), env: { ...process.env, PI_CLI_PATH: bin } };
+  const result = await runHeadlessPeer(registry, { ...opts, harness: "pi" });
+  assert.equal(result.ok, true);
+  assert.equal(result.writeDir, process.cwd());
+  const group = await fanoutPeers(null as never, registry, { ...opts, harnesses: ["pi"], mode: "headless" });
+  assert.equal(group.results[0]?.ok, true);
+  assert.equal(group.writeDir, process.cwd());
+});
