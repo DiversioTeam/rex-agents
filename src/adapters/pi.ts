@@ -12,6 +12,7 @@ import {
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
+  piEditorFrame,
   screenTail,
 } from "./helpers.js";
 import type {
@@ -430,7 +431,9 @@ export const piAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenTail(screenText, 18);
+    const lines = screenText.split(/\r?\n/);
+    const frame = piEditorFrame(lines);
+    const tail = screenTail(screenText, 18, frame?.top);
     if (/Approve tool|Allow command|\[y\/n\]/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false, reason: "approval_prompt" };
     }
@@ -438,9 +441,8 @@ export const piAdapter: HarnessAdapter = {
       return { state: "working", hasUnsentDraft: false };
     }
     if (tail.trim().length > 0) {
-      if (/^─+ ↑ \d+ more ─+$/m.test(tail)) return { state: "ready", hasUnsentDraft: true };
-      const sections = screenText.split(/^\s*─{5,}\s*$/m);
-      return { state: "ready", hasUnsentDraft: sections.length >= 3 && Boolean(sections.at(-2)?.trim()) };
+      const draft = frame && (frame.piScroll || lines.slice(frame.top + 1, frame.bottom).join("").trim());
+      return { state: "ready", hasUnsentDraft: Boolean(draft) };
     }
     return { state: "unknown", hasUnsentDraft: false };
   },

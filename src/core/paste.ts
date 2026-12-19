@@ -1,3 +1,4 @@
+import { piEditorFrame } from "../adapters/helpers.js";
 import { setTimeout as delay } from "node:timers/promises";
 
 // Use only the current editor. A previous turn or a paste badge in scrollback
@@ -9,18 +10,22 @@ export function readComposer(screen: string, harness: string): { text: string; o
   const stripPrompt = (line: string) => line.replace(glyph, "").replace(/^[ \u00a0]/, "");
   // Use the actual frame width and prompt column. Quoted Markdown and
   // horizontal rules in the text can look like a new prompt or a border.
+  if (harness === "pi") {
+    const frame = piEditorFrame(lines);
+    if (!frame) return { text: screen.trim(), outside: screen };
+    const { top, bottom, piScroll } = frame;
+    return {
+      text: lines.slice(top + 1, bottom).join("\n"), piScroll,
+      outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
+    };
+  }
   const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
   for (let top = bottom - 2; top >= 0; top--) {
-    const piScroll = harness === "pi" ? lines[top]!.match(/^─+ ↑ \d+ more ─+$/)?.[0] : undefined;
-    if (!piScroll && lines[top] !== lines[bottom]) continue;
+    if (lines[top] !== lines[bottom] || !glyph.test(lines[top + 1]!)) continue;
     const rows = lines.slice(top + 1, bottom);
-    if (harness !== "pi") {
-      if (!glyph.test(rows[0]!)) continue;
-      rows[0] = stripPrompt(rows[0]!);
-    }
+    rows[0] = stripPrompt(rows[0]!);
     return {
       text: rows.join("\n"),
-      piScroll,
       outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
     };
   }
