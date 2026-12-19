@@ -52,6 +52,7 @@ export const agyAdapter: HarnessAdapter = {
   aliases: ["antigravity", "antigravity-cli"],
   testedVersions: "1.5.x - 1.6.x",
   capabilities: {
+    effortLevels: ["none", "low", "medium", "high", "xhigh", "max"],
     interactiveTui: true,
     headlessExec: true,
     structuredTranscript: "dual_jsonl",
@@ -358,6 +359,7 @@ export const agyAdapter: HarnessAdapter = {
     if (!bin) throw new Error("Antigravity CLI (`agy`) binary not found");
     const args: string[] = [...bin.prefixArgs];
     if (opts.sessionUuid) args.push(`--conversation=${opts.sessionUuid}`);
+    if (opts.effort) args.push("--effort", opts.effort);
     if (opts.model) args.push("--model", opts.model);
     let readOnlyEnforced = false;
     let dangerousModeApplied = false;
@@ -390,6 +392,7 @@ export const agyAdapter: HarnessAdapter = {
     if (!bin) throw new Error("Antigravity CLI (`agy`) binary not found");
     const args: string[] = [...bin.prefixArgs, "--output-format", "json", "--input-format", "text"];
     if (opts.sessionUuid) args.push("--conversation", opts.sessionUuid);
+    if (opts.effort) args.push("--effort", opts.effort);
     if (opts.model) args.push("--model", opts.model);
     let readOnlyEnforced = false;
     let dangerousModeApplied = false;

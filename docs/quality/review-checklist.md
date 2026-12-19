@@ -6,3 +6,6 @@
 - Inspect normal, scrolled and collapsed editors. Check that a draft, dialog, interrupted paste and failed Enter cannot cause a retry. Inspect the failed request through result and wait.
 - Exercise fresh panes, concurrent fanout, MCP, cleanup and host selection. Check text, JSON, progress and error output for prompts and private paths before sharing results.
 - Close only recorded test leases, including blocked startup leases by exact ID. Verify the test session has no remaining panes and the source tree matches the gate.
+
+- Run command help with an unavailable server. Select launch-only flags from the displayed help, then test a read-only group across the installed harnesses.
+- For output testing use disposable folders only. Verify distinct results, check that an outside sentinel is unchanged and inspect effective tool names. Never enable permission bypass to make the test succeed.

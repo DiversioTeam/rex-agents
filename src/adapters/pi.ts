@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
@@ -27,6 +29,24 @@ import type {
   TranscriptReadResult,
   TranscriptRef,
 } from "./types.js";
+
+function outputArgs(bin: { executable: string; prefixArgs: string[] }, root: string, env?: NodeJS.ProcessEnv): string[] {
+  const file = fileURLToPath(new URL("../pi-extension/output.js", import.meta.url));
+  const isolation = ["--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--extension", file];
+  // Probe the selected local binary with extension discovery disabled. An older
+  // build that cannot load our tool must never fall back to unrestricted Pi.
+  const probe = spawnSync(bin.executable, [...bin.prefixArgs, ...isolation, "--help"], {
+    env, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (probe.status !== 0 || !["--no-mcp","--no-extensions","--rex-output-scope","--tools","--exclude-tools"]
+    .every((flag) => probe.stdout?.includes(flag))) {
+    throw new Error("--write-dir requires local Pi with extension isolation, tool filtering and --no-mcp.");
+  }
+  const st = lstatSync(root, { bigint: true });
+  if (!st.isDirectory()) throw new Error("--write-dir no longer identifies a directory.");
+  const scope = JSON.stringify({ root, dev: String(st.dev), ino: String(st.ino) });
+  return [...isolation, "--rex-output-scope", scope, "--tools", "read,ls,grep,find,write_output"];
+}
 
 const SKILL_TAG_RE = /^<skill\s+name="[^"]+"[\s\S]*?<\/skill>\s*/m;
 
@@ -103,6 +123,8 @@ export const piAdapter: HarnessAdapter = {
   aliases: ["pi-coding-agent", "earendil-pi"],
   testedVersions: "1.7.0 - 1.10.x",
   capabilities: {
+    writeDirectory: true,
+    effortLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
     interactiveTui: true,
     headlessExec: true,
     structuredTranscript: "tree_jsonl",
@@ -450,6 +472,7 @@ export const piAdapter: HarnessAdapter = {
     if (!bin) throw new Error("Pi (`pi`) binary not found");
     const sessionUuid = opts.sessionUuid ?? randomUUID();
     const args: string[] = [...bin.prefixArgs, "--session-id", sessionUuid];
+    if (opts.effort) args.push("--thinking", opts.effort);
     if (opts.model) args.push("--model", opts.model);
 
     let readOnlyEnforced = false;
@@ -458,7 +481,11 @@ export const piAdapter: HarnessAdapter = {
     let dangerousFlagsUsed: string[] = [];
     const excluded: string[] = [];
 
-    if (opts.permissionProfile === "read-only") {
+    if (opts.writeDir) {
+      args.push(...outputArgs(bin, opts.writeDir, opts.env));
+      excluded.push("bash", "edit", "write", "subagent");
+      subagentPolicyEnforced = true;
+    } else if (opts.permissionProfile === "read-only") {
       args.push("--tools", "read,grep,find,ls");
       excluded.push("edit", "write", "bash");
       readOnlyEnforced = true;
@@ -494,6 +521,7 @@ export const piAdapter: HarnessAdapter = {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("Pi (`pi`) binary not found");
     const args: string[] = [...bin.prefixArgs, "-p", "--no-session"];
+    if (opts.effort) args.push("--thinking", opts.effort);
     if (opts.model) args.push("--model", opts.model);
 
     let readOnlyEnforced = false;
@@ -502,7 +530,11 @@ export const piAdapter: HarnessAdapter = {
     let dangerousFlagsUsed: string[] = [];
     const excluded: string[] = [];
 
-    if (opts.permissionProfile === "read-only") {
+    if (opts.writeDir) {
+      args.push(...outputArgs(bin, opts.writeDir, opts.env));
+      excluded.push("bash", "edit", "write", "subagent");
+      subagentPolicyEnforced = true;
+    } else if (opts.permissionProfile === "read-only") {
       args.push("--tools", "read,grep,find,ls");
       excluded.push("edit", "write", "bash");
       readOnlyEnforced = true;

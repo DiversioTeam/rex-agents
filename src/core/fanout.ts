@@ -1,3 +1,4 @@
+import { checkEffort } from "../adapters/helpers.js";
 import { randomBytes } from "node:crypto";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
@@ -6,6 +7,7 @@ import { safeRealpath } from "../security/policy.js";
 import { askPeer } from "./ask.js";
 import {
   assertWithinLaunchScope,
+  checkedWriteDir,
   closeLeasedPanes,
   formatSanitizedError,
   openPeerPaneInRex,
@@ -19,6 +21,8 @@ function formatWorkerError(err: unknown, doRedact: boolean): string {
 }
 
 export interface FanoutOptions {
+  effort?: string;
+  writeDir?: string;
   harnesses: readonly string[];
   prompt: string;
   mode?: "pane" | "headless";
@@ -51,6 +55,8 @@ export interface FanoutPeerOutcome {
 }
 
 export interface FanoutResult {
+  effort?: string;
+  writeDir?: string;
   fanoutId: string;
   mode: "pane" | "headless";
   permissionProfile: PermissionProfile;
@@ -97,7 +103,7 @@ export async function fanoutPeers(
   } else {
     targetCwd = safeRealpath(opts.cwd || process.cwd());
   }
-  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "read-only";
+  const permissionProfile: PermissionProfile = opts.permissionProfile ?? (opts.writeDir !== undefined ? "default" : "read-only");
   const subagents: SubagentPolicy = opts.subagents ?? "allow";
   const timeoutMs = opts.timeoutMs ?? 240_000;
   const emitProgress = (msg: string): void => {
@@ -111,11 +117,17 @@ export async function fanoutPeers(
   if (opts.harnesses.length === 0) {
     throw new Error("fanout requires at least one harness (e.g. --harnesses claude,codex,agy)");
   }
+  if (opts.writeDir !== undefined && opts.harnesses.length !== 1) {
+    throw new Error("--write-dir requires one local Pi launch per output directory.");
+  }
+  let writeDir: string | undefined;
   for (const h of opts.harnesses) {
     const ad = registry.get(h);
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
     }
+    writeDir = checkedWriteDir(ad, { ...opts, permissionProfile, subagentPolicy: subagents }, isRemoteServer);
+    checkEffort(ad, opts.effort);
     if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);
       if (!bin) {
@@ -149,6 +161,8 @@ export async function fanoutPeers(
           const res = await runHeadlessPeer(registry, {
             harness: h,
             cwd: targetCwd,
+            effort: opts.effort,
+            writeDir,
             prompt: opts.prompt,
             permissionProfile,
             subagentPolicy: subagents,
@@ -199,6 +213,8 @@ export async function fanoutPeers(
 
     return {
       fanoutId,
+      effort: opts.effort,
+      writeDir,
       mode: "headless",
       permissionProfile,
       keptPanes: [],
@@ -267,6 +283,8 @@ export async function fanoutPeers(
         harness: h,
         cwd: targetCwd,
         placement,
+        effort: opts.effort,
+        writeDir,
         permissionProfile,
         subagentPolicy: subagents,
         ephemeral: !opts.keepPanes,
@@ -461,6 +479,8 @@ export async function fanoutPeers(
 
   return {
     fanoutId,
+    effort: opts.effort,
+    writeDir,
     mode: "pane",
     permissionProfile,
     windowId: sharedWindowId,

@@ -274,6 +274,24 @@ Need another CLI harness (such as **Goose**, **Gemini CLI**, **Crush**, **Copilo
 
 ---
 
+## Working from the installed CLI
+
+Use `rex-agents help ask` or `rex-agents fanout --help` before starting a job. `rex-agents manual | less` opens the offline guide. Use `--` before literal question text that starts with a dash. Unknown options fail before a peer receives input.
+
+Select reasoning effort independently from permissions with `--effort` on `spawn`, `ask new:<harness>` or `fanout`. Inspect `adapters --json` for supported levels and choose a level every worker supports. Results report the configured level. The selected model may further restrict it.
+
+### Writing output in one folder
+
+Use one local Pi launch per existing output directory. For example, from your checkout run
+
+```sh
+mkdir -p out
+rex-agents ask new:pi --headless --write-dir ./out --effort high \
+  "Use write_output to save a short summary in report.md"
+```
+
+The Pi profile enables read, find, grep, ls and a dedicated `write_output` tool. The tool creates or replaces visible, direct text files in that directory. It refuses paths, symlink targets and a changed directory identity. Standard write, edit, shell, MCP and other extensions are disabled. This limits model tool writes. Pi can still store its own session data and read files. The profile is available for local Pi builds with the required isolation flags. Other harnesses, remote targets, conflicting permission options and unsupported builds are refused. Existing panes cannot change their launch settings.
+
 ## Command Reference
 
 Every command supports `--json` for structured machine output.
@@ -293,19 +311,19 @@ rex-agents peek <@alias|target> [--host <label>] [--turns <n>] [--search <regex>
 # --model selects a new peer's model. --cwd filters existing panes or sets a new peer's directory.
 rex-agents ask <@alias|target|new:harness> <prompt|--prompt-file <path>|-> [--host <label>] \
   [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] \
-  [--cwd <dir>] [--model <model>] [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
+  [--cwd <dir>] [--model <model>] [--effort <level>] [--write-dir <dir>] [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
 
 # Resume waiting or fetch results for long-running requests
 rex-agents wait <request_id> [--host <label>] [--for <sec>] [--json]
 rex-agents result <request_id> [--json]
 
 # Consult multiple harnesses concurrently
-rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] \
+rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] [--effort <level>] [--write-dir <dir>] \
   [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
 
 # Spawn persistent leased panes & safely close them
 rex-agents spawn <harness> [--as <@alias>] [--host <label>] [--window <name> | --split right|below|left|above] \
-  [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
+  [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--effort <level>] [--write-dir <dir>] [--json]
 rex-agents leases [--host <label>] [--json]
 rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--include-needs-human] [--json]
 
