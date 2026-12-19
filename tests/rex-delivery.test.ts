@@ -209,3 +209,11 @@ test("PASTE-1 ask verifies a long expanded editor before Enter", (t) => {
   assert.equal(result.status, "delivered", result.error);
   assert.equal(calls().filter((c) => c.args[0] === "send-key").length, 1);
 });
+
+test("PASTE-2 normalize CRLF and CR before sending and measuring a paste", (t) => {
+  const { cli, calls } = stubRex(t, "", "First\r\n\r\nSecond\rThird");
+  const result = JSON.parse(cli("ask", blockId, "-", "--no-wait", "--json").stdout);
+  const input = calls().find((c) => c.args[0] === "api")!.input;
+  assert.ok(JSON.parse(input).event.payload.text.includes("First\n\nSecond\nThird"));
+  assert.equal(result.status, "delivered", result.error);
+});

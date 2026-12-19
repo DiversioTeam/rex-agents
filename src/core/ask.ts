@@ -158,7 +158,7 @@ export function buildPeerRequestEnvelope(opts: {
     ...directives.map((d) => `- ${d}`),
     "",
     "--- PEER QUESTION ---",
-    opts.prompt.trim(),
+    opts.prompt.replace(/\r\n?/g, "\n").trim(),
     buildQuestionEndMarker(opts.requestId),
   ].join("\n");
 }
