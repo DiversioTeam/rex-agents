@@ -24,6 +24,7 @@ export interface PeekResult {
   windowLabel: string;
   cwd: string;
   state: string;
+  transcriptStatus?: "pending_first_turn" | "ready";
   transcriptConfidence: "exact" | "inferred" | "none";
   fidelity: "structured_transcript" | "screen_advisory";
   verified: boolean;
@@ -65,9 +66,10 @@ export function peekPeer(
   const doRedact = opts.redact !== false;
   const searchRe = opts.searchRegex ? new RegExp(opts.searchRegex, "i") : null;
 
-  if (peer.transcript.status === "ready" && peer.transcript.confidence !== "none") {
-    const readRes = adapter.readTranscript(peer.transcript, { maxTurns: searchRe ? 200 : maxTurns });
-    let turns = readRes.turns;
+  const pending = peer.transcript.status === "pending_first_turn" &&
+    peer.transcript.confidence === "exact" && Boolean(peer.transcript.sessionId);
+  if (pending || (peer.transcript.status === "ready" && peer.transcript.confidence !== "none")) {
+    let turns = pending ? [] : adapter.readTranscript(peer.transcript, { maxTurns: searchRe ? 200 : maxTurns }).turns;
     if (searchRe) {
       turns = turns.filter((t) => searchRe.test(t.text)).slice(-maxTurns);
     }
@@ -92,6 +94,7 @@ export function peekPeer(
       windowLabel: peer.windowLabel,
       cwd: peer.cwd,
       state: peer.state,
+      transcriptStatus: pending ? "pending_first_turn" : "ready",
       transcriptConfidence: peer.transcript.confidence,
       fidelity: "structured_transcript",
       verified: peer.transcript.confidence === "exact",
@@ -101,7 +104,7 @@ export function peekPeer(
         blockId: peer.blockId,
         cwd: peer.cwd,
         fidelity: "structured_transcript",
-        content: formatted || "(no matching turns)",
+        content: pending ? "No conversation yet. Waiting for the first turn." : formatted || "(no matching turns)",
         redact: doRedact,
       }),
     };

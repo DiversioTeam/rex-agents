@@ -8,6 +8,8 @@ import {
   getProcessStartSignature,
   getReplyFilePath,
   isRequestRecordDelivered,
+  listActiveLeases,
+  listPaneAliases,
   newRequestId,
   readPaneRegistration,
   readRequestRecord,
@@ -199,7 +201,7 @@ function verifySendableNow(
     isForeignHost?: boolean;
     cwdFilter?: string;
     allowCrossRepo?: boolean;
-    allowSiblingWorktrees?: boolean;
+    sibling?: { alias: string; instanceId: string };
     callerRepo?: RepoScopeIdentity;
     env?: NodeJS.ProcessEnv;
   },
@@ -287,12 +289,26 @@ function verifySendableNow(
       }
     } else {
       const targetRepo = resolveRepoScope(currentCwd);
+      if (opts.sibling) {
+        // Re-read the alias and original lease on every queue and delivery check.
+        const { alias, instanceId } = opts.sibling;
+        const filter = { serverInstanceId: instanceId, blockId: peer.blockId };
+        const lease = listActiveLeases(filter, opts.env).find((l) => l.leaseId === peer.lease?.leaseId);
+        const bound = listPaneAliases(filter, opts.env).some((a) => a.alias === alias && a.hostId === peer.hostId);
+        if (!bound || !lease || lease.status !== "active" || lease.hostId !== peer.hostId ||
+            lease.sessionId !== peer.sessionId || lease.harness !== peer.harness ||
+            lease.spawnedPid !== detected.harnessPid || !lease.spawnedStartSig || lease.spawnedStartSig === "alive" ||
+            getProcessStartSignature(detected.harnessPid) !== lease.spawnedStartSig ||
+            targetRepo.canonicalCwd !== safeRealpath(lease.cwd) || rex.whoami().instance_id !== instanceId) {
+          return { ok: false, permanent: true, reason: "Sibling worktree alias no longer matches its live pane lease." };
+        }
+      }
       if (
         !opts.allowCrossRepo &&
         opts.callerRepo &&
         !isWithinRepoScope(opts.callerRepo, targetRepo, {
           allowCrossRepo: false,
-          allowSiblingWorktrees: opts.allowSiblingWorktrees ?? false,
+          allowSiblingWorktrees: Boolean(opts.sibling),
         })
       ) {
         return {
@@ -419,11 +435,13 @@ export async function askPeer(
     );
   }
 
+  const alias = opts.target.trim().replace(/^@/, "").toLowerCase();
   const discovery = discoverAgents(rex, registry, {
     sessionId: opts.sessionId ?? "all",
     cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,
-    allowSiblingWorktrees: opts.allowCrossRepo ?? false,
+    allowSiblingWorktrees: false,
+    siblingAlias: alias,
     includeSelf: true,
     resolveScreenUuid: true,
     env,
@@ -505,7 +523,8 @@ export async function askPeer(
       isForeignHost: isEffectivelyRemote,
       cwdFilter: opts.cwdFilter,
       allowCrossRepo: opts.allowCrossRepo,
-      allowSiblingWorktrees: opts.allowCrossRepo ?? false,
+      sibling: !opts.allowCrossRepo && !isEffectivelyRemote && !peer.withinCallerRepo && peer.withinCallerWorktrees
+        ? { alias, instanceId: discovery.serverInstanceId } : undefined,
       callerRepo: discovery.callerRepo,
       env,
     });

@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
+  compareSemverDesc,
   isSshForeground,
   matchesActiveBinaryOverride,
   matchProcessInHierarchy,
@@ -43,7 +45,7 @@ export const opencodeAdapter: HarnessAdapter = {
       interactiveFlags: [],
       headlessFlags: [],
       summary:
-        "No universal CLI bypass flag; uses OpenCode permission config or user override (`REX_AGENTS_DANGEROUS_ARGS_OPENCODE`).",
+        "Headless OpenCode 1.4.0+ uses --dangerously-skip-permissions. Older or unknown versions and interactive panes use config or an override.",
       envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_OPENCODE",
     },
     subagents: {
@@ -154,6 +156,15 @@ export const opencodeAdapter: HarnessAdapter = {
     };
   },
 
+  defaultHeadlessDangerousFlags(bin, env) {
+    const probe = spawnSync(bin.executable, [...bin.prefixArgs, "--version"], {
+      env, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const version = probe.stdout?.trim().match(/^v?(\d+\.\d+\.\d+)$/)?.[1];
+    return probe.status === 0 && version && compareSemverDesc(version, "1.4.0") <= 0
+      ? ["--dangerously-skip-permissions"] : [];
+  },
+
   buildHeadlessExec(opts: HeadlessExecOptions): HeadlessExecPlan {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("OpenCode (`opencode`) binary not found");
@@ -164,12 +175,12 @@ export const opencodeAdapter: HarnessAdapter = {
     if (opts.permissionProfile === "dangerous") {
       const resolved = resolveDangerousModeFlags({
         adapterId: "opencode",
-        defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
+        defaultFlags: () => this.defaultHeadlessDangerousFlags!(bin, opts.env),
         env: opts.env,
       });
-      args.push(...resolved.flags);
       dangerousFlagsUsed = resolved.flags;
-      dangerousModeApplied = resolved.flags.length > 0;
+      args.push(...dangerousFlagsUsed);
+      dangerousModeApplied = dangerousFlagsUsed.length > 0;
     }
     const deliveredPrompt =
       opts.permissionProfile === "read-only"

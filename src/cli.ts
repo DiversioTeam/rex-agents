@@ -174,7 +174,7 @@ Usage:
                    [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
   rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] [--cwd <dir>]
                     [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
-  rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--json]
+  rex-agents close [<@alias|block_id...> | --mine] [--include-needs-human] [--host <label>] [--json]
   rex-agents leases [--host <label>] [--json]
   rex-agents mcp [--print-config]
   rex-agents adapters [--json]
@@ -219,7 +219,7 @@ async function main(): Promise<void> {
               });
               const resolvedHeadless = resolveDangerousModeFlags({
                 adapterId: a.id,
-                defaultFlags: declaredDangerous.headlessFlags,
+                defaultFlags: () => (bin && a.defaultHeadlessDangerousFlags?.(bin, process.env)) ?? declaredDangerous.headlessFlags,
               });
               return {
                 ...declaredDangerous,
@@ -904,6 +904,7 @@ async function main(): Promise<void> {
         defaultProfile: "read-only",
       });
 
+      const progress = new Set<string>();
       const res = await fanoutPeers(mode === "headless" ? (null as unknown as CliRexClient) : getRex(), registry, {
         harnesses,
         prompt,
@@ -916,6 +917,7 @@ async function main(): Promise<void> {
         timeoutMs: parseSecondsToMs(flags.values.get("--wait"), 240_000),
         redact: !flags.booleans.has("--raw-unredacted"),
         onProgress: (line) => {
+          progress.add(line);
           process.stderr.write(`[rex-agents fanout] ${line}\n`);
         },
       });
@@ -923,7 +925,7 @@ async function main(): Promise<void> {
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
       } else {
-        if (res.advisory) {
+        if (res.advisory && !progress.has(res.advisory)) {
           console.error(`Note: ${res.advisory}`);
         }
         for (const r of res.results) {

@@ -472,7 +472,7 @@ function readUserConfigDangerousArgs(
  */
 export function resolveDangerousModeFlags(opts: {
   adapterId: string;
-  defaultFlags: readonly string[];
+  defaultFlags: readonly string[] | (() => readonly string[]);
   env?: NodeJS.ProcessEnv;
 }): {
   flags: string[];
@@ -498,7 +498,7 @@ export function resolveDangerousModeFlags(opts: {
     };
   }
   return {
-    flags: [...opts.defaultFlags],
+    flags: [...(typeof opts.defaultFlags === "function" ? opts.defaultFlags() : opts.defaultFlags)],
     source: "default",
     envOverrideVar: opts.adapterId ? envOverrideVar : envOverrideVar,
   };
