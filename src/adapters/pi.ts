@@ -437,7 +437,8 @@ export const piAdapter: HarnessAdapter = {
       return { state: "working", hasUnsentDraft: false };
     }
     if (tail.trim().length > 0) {
-      return { state: "ready", hasUnsentDraft: false };
+      const sections = screenText.split(/^\s*─{5,}\s*$/m);
+      return { state: "ready", hasUnsentDraft: sections.length >= 3 && Boolean(sections.at(-2)?.trim()) };
     }
     return { state: "unknown", hasUnsentDraft: false };
   },

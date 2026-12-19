@@ -451,6 +451,7 @@ export const codexAdapter: HarnessAdapter = {
     }
     const promptLine = tail
       .split(/\r?\n/)
+      .reverse()
       .find((ln) => /^\s*›(?:\s|$)/.test(ln) && !/^\s*›\s*\d+\.\s+/.test(ln));
     if (promptLine !== undefined) {
       const after = promptLine.replace(/^\s*›\s*/, "").trim();

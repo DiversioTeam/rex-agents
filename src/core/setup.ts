@@ -286,6 +286,7 @@ export interface DoctorReport {
     found: boolean;
     binaryPath?: string;
     serverConnected: boolean;
+    deliverySupported: boolean;
     rexVersion?: string;
     apiRevision?: number;
     currentBlockId?: string | null;
@@ -314,23 +315,31 @@ export interface DoctorReport {
 export function runDoctor(
   registry: AdapterRegistry,
   env: NodeJS.ProcessEnv = process.env,
+  server?: string,
 ): DoctorReport {
   const warnings: string[] = [...registry.warnings];
   let rexInfo: DoctorReport["rex"] = {
     found: false,
     serverConnected: false,
+    deliverySupported: false,
   };
 
   try {
     const bin = resolveRexBinary(env);
     rexInfo.found = true;
     rexInfo.binaryPath = bin;
-    const client = new CliRexClient({ binaryPath: bin, env });
+    const client = new CliRexClient({ binaryPath: bin, env, server });
     const who = client.whoami();
     rexInfo.serverConnected = true;
     rexInfo.rexVersion = who.rex_version;
     rexInfo.apiRevision = who.api_revision;
-    rexInfo.currentBlockId = env.REX_BLOCK?.trim() || who.block_id || null;
+    rexInfo.currentBlockId = (client.server ? undefined : env.REX_BLOCK?.trim()) || who.block_id || null;
+    try {
+      client.checkDeliverySupport();
+      rexInfo.deliverySupported = true;
+    } catch (err) {
+      rexInfo.error = `Pane delivery requires Rex block.event paste via stdin and send-key. ${(err as Error).message}`;
+    }
 
     const sk = spawnSync(bin, ["skill", "status"], { encoding: "utf8", timeout: 4000 });
     rexInfo.rexBaseSkillInstalled = sk.status === 0 && /current/i.test(sk.stdout || "");
@@ -366,7 +375,7 @@ export function runDoctor(
   }
 
   return {
-    ok: rexInfo.found && rexInfo.serverConnected,
+    ok: rexInfo.found && rexInfo.serverConnected && rexInfo.deliverySupported,
     rex: rexInfo,
     stateDir: { path: statePath, modeOctal },
     harnesses,

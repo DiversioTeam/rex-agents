@@ -90,7 +90,7 @@ export interface RexResumeRecord {
 
 export interface RexBlockModes {
   screen?: "primary" | "alternate" | string;
-  modes?: Array<{ name?: string; number?: number; enabled?: boolean }>;
+  modes?: Array<{ name?: string; number?: number; set?: boolean; enabled?: boolean }>;
 }
 
 export interface RexHostEntry {
@@ -113,6 +113,11 @@ export interface NewPaneResult {
   block_ids: string[];
 }
 
+export interface PaneDelivery {
+  sessionId: string;
+  confirmPaste: () => Promise<void>;
+}
+
 export interface RexClient {
   readonly binaryPath: string;
   readonly server?: string;
@@ -129,7 +134,7 @@ export interface RexClient {
   getBlockTitle(blockId: string): string;
   getBlockModes(blockId: string): RexBlockModes;
   captureBlock(blockId: string, opts?: { trim?: boolean; maxChars?: number }): string;
-  submitText(blockId: string, text: string): void;
+  submitText(blockId: string, text: string, delivery: PaneDelivery): void | Promise<void>;
   openWindow(opts: {
     sessionId?: string;
     name: string;
@@ -418,12 +423,44 @@ export class CliRexClient implements RexClient {
     return out.length > cap ? out.slice(-cap) : out;
   }
 
-  /**
-   * Deliver text + Return atomically via stdin (`rex send --submit -b <block>`)
-   * so prompt payloads never appear in process argv (`ps`).
-   */
-  submitText(blockId: string, text: string): void {
-    this.runRaw(["send", "--submit", "-b", blockId], text);
+  /** Probe the selected server and CLI without sending input to any pane. */
+  checkDeliverySupport(): void {
+    const method = this.runJson<{ name?: string; input_schema?: unknown }>([
+      "api", "describe", "block.event", "--json",
+    ]);
+    if (method.name !== "block.event" || !/\bpaste\b/i.test(JSON.stringify(method))) {
+      throw new Error("Rex does not advertise block.event paste support");
+    }
+    if (!/stdin|standard input/i.test(this.runRaw(["api", "call", "--help"]))) {
+      throw new Error("rex api call lacks JSON input over stdin");
+    }
+    const keys = this.runRaw(["send-key", "--help"]);
+    if (!keys.includes("--block") || !keys.includes("--session")) {
+      throw new Error("rex send-key lacks block or session targeting");
+    }
+  }
+
+  // The paste acknowledgement means queued, not rendered. Never retry either
+  // operation automatically, even on timeout. Only the JSON stdin carries text.
+  async submitText(blockId: string, text: string, delivery: PaneDelivery): Promise<void> {
+    const { sessionId, confirmPaste } = delivery;
+    this.runRaw(["api", "call", "block.event", "-"], JSON.stringify({
+      session_id: sessionId,
+      block_id: blockId,
+      event: { type: "paste", payload: { text } },
+    }));
+    let attemptedEnter = false;
+    try {
+      await confirmPaste();
+      attemptedEnter = true;
+      this.runRaw(["send-key", "-s", sessionId, "-b", blockId, "enter"]);
+    } catch (err) {
+      const reason = attemptedEnter ? "Enter failed" : "Enter withheld";
+      throw new Error(
+        `Paste succeeded in ${blockId} but ${reason}. A draft may remain. Inspect the pane before retrying. ` +
+          extractRexErrorDetail(err),
+      );
+    }
   }
 
   openWindow(opts: {

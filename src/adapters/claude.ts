@@ -356,6 +356,7 @@ export const claudeAdapter: HarnessAdapter = {
     }
     const promptLine = tail
       .split(/\r?\n/)
+      .reverse()
       .find((ln) => /^\s*❯(?:\s|\u00a0|$)/.test(ln) && !/^\s*❯[\s\u00a0]*(?:\d+\.\s+|✔)/.test(ln));
     if (promptLine !== undefined) {
       const afterPrompt = promptLine.replace(/^\s*❯[\s\u00a0]*/, "").trim();

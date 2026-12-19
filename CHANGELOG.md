@@ -2,6 +2,13 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- Restored pane delivery on Rex 1.0.1 for ask, spawn with a prompt, fanout and MCP. A single stdin paste is checked in the editor before Enter. Partial submissions report a possible draft and never replay automatically.
+- Added a read-only pane delivery capability check to `doctor`, including `--host`.
+
 ## 0.3.1 - 2026-12-18
 
 ### Fixed

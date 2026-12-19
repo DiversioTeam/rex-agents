@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HarnessAdapter, SubagentPolicy } from "../adapters/types.js";
 import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { confirmPaste } from "./paste.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
@@ -39,6 +40,7 @@ export interface AskOptions {
   subagents?: SubagentPolicy;
   allowCrossRepo?: boolean;
   allowPrivilegedTarget?: boolean;
+  /** @deprecated Existing drafts always block delivery. */
   forceSend?: boolean;
   waitIdleMs?: number;
   waitReplyMs?: number;
@@ -192,7 +194,7 @@ function verifySendableNow(
   registry: AdapterRegistry,
   peer: DiscoveredAgentPane,
   opts: {
-    forceSend?: boolean;
+    afterPaste?: boolean;
     serverHostId: string;
     isForeignHost?: boolean;
     cwdFilter?: string;
@@ -202,7 +204,7 @@ function verifySendableNow(
     env?: NodeJS.ProcessEnv;
   },
 ):
-  | { ok: true; statusTree: ReturnType<typeof evaluateProgramStatusTree> }
+  | { ok: true; screen: string; statusTree: ReturnType<typeof evaluateProgramStatusTree> }
   | { ok: false; permanent: boolean; reason: string; blockedKind?: string | null } {
   if (peer.isRemoteSsh) {
     return {
@@ -335,8 +337,12 @@ function verifySendableNow(
     };
   }
 
-  const screen = rex.captureBlock(peer.blockId, { trim: true, maxChars: 6000 });
   const modes = rex.getBlockModes(peer.blockId);
+  const pasteMode = modes.modes?.find((m) => m.number === 2004 || m.name === "bracketed_paste");
+  if ((pasteMode?.set ?? pasteMode?.enabled) === false) {
+    return { ok: false, permanent: true, reason: "Bracketed paste is disabled. Refusing to type raw newlines." };
+  }
+  const screen = rex.captureBlock(peer.blockId, { trim: true, maxChars: 6000 });
   const classified = adapter.classifyScreen(screen, modes);
 
   if (classified.state === "dialog_blocked") {
@@ -355,18 +361,17 @@ function verifySendableNow(
     };
   }
 
-  // Protect human-owned (unleased) panes from draft clobbering!
-  if (!peer.lease && !opts.forceSend) {
-    if (classified.hasUnsentDraft) {
-      return {
-        ok: false,
-        permanent: true,
-        reason: `Refusing to clobber unsent draft text in human-owned pane ${peer.blockId}. Clear the composer or pass --force-send.`,
-      };
-    }
+  // Even a leased pane can contain a human draft or an earlier partial delivery.
+  // After paste, confirmPaste checks the complete editor against our own input.
+  if (!opts.afterPaste && classified.hasUnsentDraft) {
+    return {
+      ok: false,
+      permanent: true,
+      reason: `Refusing to clobber unsent draft text in ${peer.blockId}. Inspect and clear the composer first.`,
+    };
   }
 
-  return { ok: true, statusTree: st };
+  return { ok: true, screen, statusTree: st };
 }
 
 function checkReplyDropFile(
@@ -490,18 +495,21 @@ export async function askPeer(
     // 2. Wait for the 4-part Sendable Predicate to pass.
     const idleDeadline = Date.now() + waitIdleMs;
     let preSendStatus: PeerRequestRecord["preSendStatus"] = null;
+    let readyScreen: string;
+    const checkPane = (afterPaste = false) => verifySendableNow(rex, registry, peer, {
+      afterPaste,
+      serverHostId: discovery.callerHostId,
+      isForeignHost: isEffectivelyRemote,
+      cwdFilter: opts.cwdFilter,
+      allowCrossRepo: opts.allowCrossRepo,
+      allowSiblingWorktrees: opts.allowCrossRepo ?? false,
+      callerRepo: discovery.callerRepo,
+      env,
+    });
     while (true) {
-      const check = verifySendableNow(rex, registry, peer, {
-        forceSend: opts.forceSend,
-        serverHostId: discovery.callerHostId,
-        isForeignHost: isEffectivelyRemote,
-        cwdFilter: opts.cwdFilter,
-        allowCrossRepo: opts.allowCrossRepo,
-        allowSiblingWorktrees: opts.allowCrossRepo ?? false,
-        callerRepo: discovery.callerRepo,
-        env,
-      });
+      const check = checkPane();
       if (check.ok) {
+        readyScreen = check.screen;
         preSendStatus = {
           rootState: check.statusTree.rootState,
           rootMessage: check.statusTree.rootMessage,
@@ -588,8 +596,34 @@ export async function askPeer(
       prompt: opts.prompt,
     });
 
-    // 4. Atomic paste + Enter via stdin.
-    rex.submitText(peer.blockId, envelope);
+    // 4. Recheck after transcript I/O and again after the TUI consumes the
+    // paste. Retain the queue reservation throughout both delivery steps.
+    const checkedScreen = (afterPaste: boolean) => {
+      const check = checkPane(afterPaste);
+      if (!check.ok) throw new Error(check.reason);
+      return check.screen;
+    };
+    try {
+      const before = preRead ? checkedScreen(false) : readyScreen;
+      await rex.submitText(peer.blockId, envelope, {
+        sessionId: peer.sessionId,
+        confirmPaste: () => confirmPaste({
+          harness: peer.harness,
+          text: envelope,
+          before,
+          capture: () => rex.captureBlock(peer.blockId, { trim: true, maxChars: 6000 }),
+          recheck: () => checkedScreen(true),
+        }),
+      });
+    } catch (err) {
+      record = await saveRequestRecordAtomic({
+        ...record,
+        status: "failed",
+        deliveredAt: null,
+        error: sanitizeDiagnostic(err instanceof Error ? err.message : String(err), opts.redact),
+      }, env);
+      return formatStoredOutcome(record, readOnlyMode, opts.redact);
+    }
 
     record = {
       ...record,
