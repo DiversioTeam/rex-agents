@@ -201,3 +201,11 @@ test("PASTE-2 Markdown quotations and dividers are part of the paste", async () 
   const capture = () => "› " + text;
   await confirmPaste({ harness: "codex", text, before: "", capture, recheck: capture, timeoutMs: 0 });
 });
+
+test("PASTE-1 ask verifies a long expanded editor before Enter", (t) => {
+  const text = "A long uncollapsed line. ".repeat(600) + "\n\nEnd";
+  const { cli, calls } = stubRex(t, "", text);
+  const result = JSON.parse(cli("ask", blockId, "-", "--no-wait", "--json").stdout);
+  assert.equal(result.status, "delivered", result.error);
+  assert.equal(calls().filter((c) => c.args[0] === "send-key").length, 1);
+});

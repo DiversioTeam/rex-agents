@@ -194,7 +194,7 @@ function verifySendableNow(
   registry: AdapterRegistry,
   peer: DiscoveredAgentPane,
   opts: {
-    afterPaste?: boolean;
+    pastedCaptureLimit?: number;
     serverHostId: string;
     isForeignHost?: boolean;
     cwdFilter?: string;
@@ -342,10 +342,10 @@ function verifySendableNow(
   if ((pasteMode?.set ?? pasteMode?.enabled) === false) {
     return { ok: false, permanent: true, reason: "Bracketed paste is disabled. Refusing to type raw newlines." };
   }
-  const screen = rex.captureBlock(peer.blockId, { trim: true, maxChars: 6000 });
+  const screen = rex.captureBlock(peer.blockId, { trim: true, maxChars: opts.pastedCaptureLimit ?? 6000 });
   // A quoted approval label inside our paste is input. Keep checking for
   // actual dialogs outside it. confirmPaste separately verifies the editor.
-  const ui = opts.afterPaste ? readComposer(screen, peer.harness).outside : screen;
+  const ui = opts.pastedCaptureLimit ? readComposer(screen, peer.harness).outside : screen;
   const classified = adapter.classifyScreen(ui, modes);
 
   if (classified.state === "dialog_blocked") {
@@ -366,7 +366,7 @@ function verifySendableNow(
 
   // Even a leased pane can contain a human draft or an earlier partial delivery.
   // After paste, confirmPaste checks the complete editor against our own input.
-  if (!opts.afterPaste && classified.hasUnsentDraft) {
+  if (!opts.pastedCaptureLimit && classified.hasUnsentDraft) {
     return {
       ok: false,
       permanent: true,
@@ -499,8 +499,8 @@ export async function askPeer(
     const idleDeadline = Date.now() + waitIdleMs;
     let preSendStatus: PeerRequestRecord["preSendStatus"] = null;
     let readyScreen: string;
-    const checkPane = (afterPaste = false) => verifySendableNow(rex, registry, peer, {
-      afterPaste,
+    const checkPane = (pastedCaptureLimit?: number) => verifySendableNow(rex, registry, peer, {
+      pastedCaptureLimit,
       serverHostId: discovery.callerHostId,
       isForeignHost: isEffectivelyRemote,
       cwdFilter: opts.cwdFilter,
@@ -601,8 +601,10 @@ export async function askPeer(
 
     // 4. Recheck after transcript I/O and again after the TUI consumes the
     // paste. Retain the queue reservation throughout both delivery steps.
+    // Include the expanded text, row gutters and footer in both post-paste samples.
+    const captureLimit = Math.min(262_144, Math.max(6000, envelope.length * 2 + 4096));
     const checkedScreen = (afterPaste: boolean) => {
-      const check = checkPane(afterPaste);
+      const check = checkPane(afterPaste ? captureLimit : undefined);
       if (!check.ok) throw new Error(check.reason);
       return check.screen;
     };
@@ -614,7 +616,7 @@ export async function askPeer(
           harness: peer.harness,
           text: envelope,
           before,
-          capture: () => rex.captureBlock(peer.blockId, { trim: true, maxChars: 6000 }),
+          capture: () => rex.captureBlock(peer.blockId, { trim: true, maxChars: captureLimit }),
           recheck: () => checkedScreen(true),
         }),
       });
