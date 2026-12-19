@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { agyAdapter } from "../src/adapters/agy.js";
 
 test("PEER-1 an empty Antigravity answer cannot complete a headless request", (t) => {
@@ -31,4 +31,21 @@ test("PEER-1 an empty Antigravity answer cannot complete a headless request", (t
     assert.equal((out.results?.[0] ?? out).ok, false);
     assert.match((out.results?.[0] ?? out).error, /empty|no (?:usable )?reply/i);
   }
+});
+
+test("PEER-3 peek distinguishes an exact pending session from missing evidence", async (t) => {
+  const { registerPaneSession } = await import("../src/rex/state.js");
+  const dir = mkdtempSync(join(tmpdir(), "peek-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "rex");
+  writeFileSync(bin, readFileSync("tests/fixtures/rex.cjs"), { mode: 0o755 });
+  const env = { ...process.env, REX_AGENTS_STATE_DIR: dir, REX_CLI_PATH: bin, REX_BLOCK: "block:caller",
+    LOG: join(dir, "log"), FAKE_PID: String(process.pid), ANTIGRAVITY_APP_DATA_DIR: dir };
+  const peek = () => JSON.parse(spawnSync(process.execPath, ["dist/src/cli.js", "peek", "block:target", "--json"], { env, encoding: "utf8" }).stdout);
+  assert.match(peek().error, /unavailable/);
+  registerPaneSession({ pid: process.pid, blockId: "block:target", sessionId: "11111111-1111-1111-1111-111111111111", harness: "agy", cwd: process.cwd() }, env);
+  const out = peek();
+  assert.equal(out.transcriptStatus, "pending_first_turn");
+  assert.deepEqual(out.turns, []);
+  assert.match(out.framedOutput, /no conversation yet/i);
 });
