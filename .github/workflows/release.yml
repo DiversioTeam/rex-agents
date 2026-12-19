@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
         with:
           run_install: false
 
@@ -143,25 +143,4 @@ jobs:
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${TAP_TOKEN:-}" ]]; then
-            echo "Homebrew tap automation token not configured; skipping automatic tap update"
-            exit 0
-          fi
-          VERSION="${TAG#v}"
-          bash scripts/write-homebrew-formula.sh "$VERSION" release-dist /tmp/rex-agents.rb
-          rm -rf /tmp/tap-repo
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/DiversioTeam/homebrew-tap.git" /tmp/tap-repo
-          mkdir -p /tmp/tap-repo/Formula
-          cp /tmp/rex-agents.rb /tmp/tap-repo/Formula/rex-agents.rb
-          cd /tmp/tap-repo
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Formula/rex-agents.rb
-          if git diff --cached --quiet -- Formula/rex-agents.rb; then
-            echo "Formula/rex-agents.rb already up to date"
-            exit 0
-          fi
-          git commit -m "Update rex-agents to ${TAG}"
-          git push origin HEAD
+        run: bash scripts/update-tap.sh "$TAG"
