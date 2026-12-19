@@ -4,19 +4,32 @@ import { setTimeout as delay } from "node:timers/promises";
 // must never authorize Enter. Pi has a ruled editor without a prompt glyph.
 export function readComposer(screen: string, harness: string): { text: string; outside: string } {
   const lines = screen.trimEnd().split(/\r?\n/);
-  const rules = lines.flatMap((line, i) => /^\s*─{5,}\s*$/.test(line) ? [i] : []);
-  const top = rules.at(-2);
-  const bottom = rules.at(-1);
-  if (top !== undefined && bottom !== undefined) {
-    const editor = lines.slice(top + 1, bottom).join("\n").trim();
-    const outside = [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n");
-    if (harness === "pi") return { text: editor, outside };
-    if (/^[❯›>]/.test(editor)) return { text: editor.replace(/^[❯›>][ \u00a0]?/, ""), outside };
+  const glyph = harness === "claude" ? /^❯/ : harness === "codex" ? /^›/
+    : harness === "agy" ? /^>/ : /^(?:ask|architect|code)?>/i;
+  const stripPrompt = (line: string) => line.replace(glyph, "").replace(/^[ \u00a0]/, "");
+  // Use the actual frame width and prompt column. Quoted Markdown and
+  // horizontal rules in the text can look like a new prompt or a border.
+  const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
+  for (let top = bottom - 2; top >= 0; top--) {
+    if (lines[top] !== lines[bottom]) continue;
+    const rows = lines.slice(top + 1, bottom);
+    if (harness !== "pi") {
+      if (!glyph.test(rows[0]!)) continue;
+      rows[0] = stripPrompt(rows[0]!);
+    }
+    return {
+      text: rows.join("\n"),
+      outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
+    };
   }
-  const offset = [...lines].reverse().findIndex((line) => /^\s*(?:❯|›|(?:ask|architect|code)?>)(?:\s|$)/i.test(line));
-  if (offset < 0) return { text: screen.trim(), outside: screen };
-  const text = lines.slice(-1 - offset).join("\n").trim().replace(/^(?:❯|›|(?:ask|architect|code)?>)[ \u00a0]?/i, "");
-  return { text, outside: screen };
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (glyph.test(lines[i]!)) {
+      const rows = lines.slice(i);
+      rows[0] = stripPrompt(rows[0]!);
+      return { text: rows.join("\n"), outside: screen };
+    }
+  }
+  return { text: screen.trim(), outside: screen };
 }
 
 function matchesPaste(editor: string, text: string, harness: string): boolean {

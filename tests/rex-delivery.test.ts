@@ -37,7 +37,7 @@ test("Rex 1.0.1 receives a single multiline paste over stdin before Enter", asyn
   const capture = () => client.captureBlock(blockId);
   await client.submitText(blockId, prompt, {
     sessionId,
-    confirmPaste: () => confirmPaste({ harness: "claude", text: prompt, before: "❯ ", capture, recheck: capture }),
+    confirmPaste: () => confirmPaste({ harness: "agy", text: prompt, before: "> ", capture, recheck: capture }),
   });
   const sent = calls();
   assert.deepEqual(sent[0]?.args, ["api", "call", "block.event", "-"]);
@@ -180,4 +180,24 @@ test("PASTE-2 preserves indentation after removing the editor gutter and joining
     if (actual === screen) await result;
     else await assert.rejects(result, /Could not verify/);
   }
+});
+
+test("PASTE-2 literal arrows in a truncated question do not prove scrolling", async () => {
+  const tail = "Check ↑/↓ Navigate\n--- END PEER QUESTION | request_id=fa01 ---";
+  for (const harness of ["agy", "codex"]) {
+    const capture = () => (harness === "agy" ? "> " : "› ") + tail.replace("\n", "\n  ");
+    await assert.rejects(confirmPaste({
+      harness, text: "Missing\n" + tail, before: "", capture, recheck: capture, timeoutMs: 0,
+    }), /Could not verify/);
+  }
+});
+
+test("PASTE-2 Markdown quotations and dividers are part of the paste", async () => {
+  const text = "First paragraph\n──────────\n> blockquote\nLast paragraph";
+  for (const [harness, prefix] of [["codex", "› "], ["agy", "> "], ["claude", "❯ "], ["pi", ""]] as const) {
+    const capture = () => "────────────────\n" + prefix + text + "\n────────────────\nfooter";
+    await confirmPaste({ harness, text, before: "", capture, recheck: capture, timeoutMs: 0 });
+  }
+  const capture = () => "› " + text;
+  await confirmPaste({ harness: "codex", text, before: "", capture, recheck: capture, timeoutMs: 0 });
 });
