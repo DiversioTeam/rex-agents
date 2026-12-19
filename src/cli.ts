@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { help, validateFlags } from "./help.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/helpers.js";
@@ -157,34 +158,6 @@ function resolveLaunchPermissionProfile(opts: {
   return opts.defaultProfile;
 }
 
-function printHelp(): void {
-  console.log(`rex-agents — Cross-harness peer discovery, messaging, spawning, MCP & fan-out for Rex
-
-Usage:
-  rex-agents list [--host <label|all>] [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
-  rex-agents hosts [--json]
-  rex-agents alias <set <@name> [target|self] | list | rm <@name>> [--host <label>] [--json]
-  rex-agents peek <@alias|target> [--host <label>] [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
-  rex-agents ask <@alias|target|new:harness> <prompt|--prompt-file <path>|-> [--host <label>]
-                 [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid]
-                 [--wait <sec>] [--no-wait] [--keep] [--headless] [--json]
-  rex-agents wait <request_id> [--host <label>] [--for <sec>] [--json]
-  rex-agents result <request_id> [--json]
-  rex-agents spawn <harness> [--as <@alias>] [--host <label>] [--window <name> | --split right|below|left|above]
-                   [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
-  rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] [--cwd <dir>]
-                    [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
-  rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--json]
-  rex-agents leases [--host <label>] [--json]
-  rex-agents mcp [--print-config]
-  rex-agents adapters [--json]
-  rex-agents setup [--dry-run] [--force] [--json]
-  rex-agents status [--json]
-  rex-agents doctor [--host <label>] [--json]
-  rex-agents remove [--dry-run] [--json]
-`);
-}
-
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
@@ -195,18 +168,41 @@ async function main(): Promise<void> {
     console.log(pkg.version ?? "0.0.0");
     return;
   }
-  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
-    printHelp();
-    return;
-  }
-
   const subArgv = argv.slice(1);
   let jsonOut = hasPreSeparatorJsonFlag(subArgv);
-  const registry = new AdapterRegistry();
-
   try {
+    if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help" || cmd === "manual") {
+      console.log(help(subArgv[0], cmd === "manual"));
+      return;
+    }
     const flags = parseArgs(subArgv);
     jsonOut = flags.booleans.has("--json");
+    if (flags.booleans.has("-h") || flags.booleans.has("--help")) {
+      console.log(help(cmd));
+      return;
+    }
+    validateFlags(cmd, flags.values, flags.booleans, VALUE_FLAGS);
+    const has = (flag: string) => flags.booleans.has(flag) || flags.values.has(flag);
+    const mode = flags.values.get("--mode");
+    if (mode && (!["pane", "headless"].includes(mode) || (mode === "pane" && has("--headless")))) {
+      throw new Error("Use --mode pane or --mode headless. --headless conflicts with --mode pane.");
+    }
+    const headless = mode === "headless" || has("--headless");
+    if (headless && has("--keep")) throw new Error("--keep requires pane mode.");
+    if (["--allow-actions", "--dangerous", "--read-only"].filter(has).length > 1) {
+      throw new Error("Cannot combine --dangerous with --read-only or --allow-actions. Choose one permission option.");
+    }
+    if (cmd === "ask" && flags.positionals[0]) {
+      const fresh = flags.positionals[0].startsWith("new:");
+      const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--allow-privileged-target"]
+        : ["--model", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
+      if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
+    }
+    if (cmd === "spawn" && has("--split") && (has("--session") || has("--window"))) {
+      throw new Error("--split targets the caller and conflicts with --session and --window.");
+    }
+    if (has("--ratio") && !has("--split")) throw new Error("--ratio requires --split.");
+    const registry = new AdapterRegistry();
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
         const bin = a.resolveBinary();
@@ -380,11 +376,6 @@ async function main(): Promise<void> {
         console.log(`Request ${out.requestId}: status=${out.status}${out.error ? ` (${out.error})` : ""}`);
       }
       return;
-    }
-
-    const allowReadOnlyConflict = flags.booleans.has("--dangerous") && flags.booleans.has("--read-only");
-    if (allowReadOnlyConflict) {
-      throw new Error("Cannot combine --dangerous with --read-only.");
     }
 
     const rexCache = new Map<string | undefined, CliRexClient>();
@@ -942,20 +933,6 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "close") {
-      const allowedCloseValueFlags = new Set(["--host", "--server", "-H"]);
-      const allowedCloseBoolFlags = new Set(["--json", "--mine", "--include-needs-human"]);
-      for (const k of flags.values.keys()) {
-        if (!allowedCloseValueFlags.has(k)) {
-          throw new Error(
-            `Flag ${k} is not supported by \`close\`. Pass targets positionally (e.g. \`rex-agents close @reviewer\`) or use \`--mine\`.`,
-          );
-        }
-      }
-      for (const k of flags.booleans) {
-        if (!allowedCloseBoolFlags.has(k)) {
-          throw new Error(`Unknown flag ${k} for \`close\`.`);
-        }
-      }
       if (flags.positionals.length === 0 && !flags.booleans.has("--mine")) {
         throw new Error(
           "`close` requires one or more target block IDs / @aliases or `--mine` (e.g. `rex-agents close @reviewer` or `rex-agents close --mine`).",
