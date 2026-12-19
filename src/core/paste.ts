@@ -16,7 +16,7 @@ export function readComposer(screen: string, harness: string): { text: string; o
     const { top, bottom, piScroll } = frame;
     return {
       text: lines.slice(top + 1, bottom).join("\n"), piScroll,
-      outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
+      outside: [...lines.slice(0, top + 1), "", ...lines.slice(bottom)].join("\n"),
     };
   }
   const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);

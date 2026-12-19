@@ -52,3 +52,15 @@ test("LIVE-3 screen evidence excludes the question and old answers", () => {
   assert.equal(newAnswer("AMBER", "AMBER", "AMBER"), false);
   assert.equal(newAnswer("waiting", "• AMBER", "AMBER"), true);
 });
+
+test("LIVE-1 post-paste rechecks ignore history above the masked editor", () => {
+  const rule = "─".repeat(40);
+  const top = "─".repeat(15) + " ↑ 6 more " + "─".repeat(15);
+  for (const border of [top, rule]) {
+    const screen = [rule, "Approve tool", "--- END PEER QUESTION | request_id=" + "a".repeat(32) + " ---",
+      border, "pasted content", rule, "footer"].join("\n");
+    const masked = readComposer(screen, "pi").outside;
+    assert.equal(piAdapter.classifyScreen(masked).state, "ready");
+    assert.equal(piAdapter.classifyScreen(masked + "\nApprove tool").state, "dialog_blocked");
+  }
+});
