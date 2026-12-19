@@ -1,6 +1,6 @@
 # Built-In Harness Adapters & Capabilities (`rex-agents`)
 
-Run `rex-agents adapters` to see installed harnesses and effective interactive `--dangerous` flags, or `rex-agents adapters --json` to inspect full capabilities and both interactive and headless `--dangerous` flags on the current machine. Run `rex-agents doctor` to check Rex connectivity and binary/skill installation status.
+Run `rex-agents adapters` to see installed harnesses and effective interactive `--dangerous` flags, or `rex-agents adapters --json` to inspect full capabilities and both interactive and headless `--dangerous` flags on the current machine. Run `rex-agents doctor` to check connectivity, pane delivery and local binary and skill installation. With `--host <label>`, the delivery probe targets the selected Rex server. Check `rex.deliverySupported` in JSON. A healthy server still requires a ready harness editor.
 
 | Adapter ID | Display Name | OSC 7501 Status | Structured Transcript | Headless Mode | Enforced `--read-only` | Autonomous `--dangerous` (Opt-In) | Subagents |
 | --- | --- | --- | --- | --- | --- | --- | --- |

@@ -65,7 +65,7 @@ brew install rex-agents
 rex-agents setup
 ```
 
-Upgrade later with `brew update && brew upgrade rex-agents`.
+To upgrade the CLI and refresh the managed skill copies, run `brew update && brew upgrade rex-agents`, then `rex-agents setup` and `rex-agents doctor`.
 
 ### 2. npm / npx / pnpm
 
@@ -129,7 +129,7 @@ This exposes 11 typed tools (`list_agents`, `peek_agent`, `ask_agent`, `wait_req
 
 ### Verify your setup
 
-`doctor` probes the selected Rex server for paste support and checks the CLI commands for stdin and targeted Enter without touching a pane. Use `--host <label>` to check a configured host. The harness must also have a ready editor with bracketed paste enabled. If delivery reports a possible draft, inspect that pane before retrying. Clear the draft before issuing another ask. The CLI never resends it automatically.
+`doctor` probes the selected Rex server for paste support and checks the CLI commands for stdin and targeted Enter without touching a pane. Use `--host <label>` to check a configured host. The harness must also have a ready editor with bracketed paste enabled. If delivery reports a possible draft, inspect that pane before retrying. Check whether the request was sent before deciding whether to clear a draft or issue another ask. The CLI never resends it automatically.
 
 ```bash
 rex-agents doctor
@@ -289,10 +289,11 @@ rex-agents alias <set <@name> [target|self] | list | rm <@name>> [--host <label>
 # Zero-interruption transcript peek (accepts @alias, block:<uuid>, harness, or window label)
 rex-agents peek <@alias|target> [--host <label>] [--turns <n>] [--search <regex>] [--allow-screen] [--allow-cross-repo] [--json]
 
-# Ask an existing peer pane or a fresh peer (`new:<harness>`)
+# Ask an existing peer pane or a fresh peer (`new:<harness>`).
+# --model selects a new peer's model. --cwd filters existing panes or sets a new peer's directory.
 rex-agents ask <@alias|target|new:harness> <prompt|--prompt-file <path>|-> [--host <label>] \
   [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] \
-  [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
+  [--cwd <dir>] [--model <model>] [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
 
 # Resume waiting or fetch results for long-running requests
 rex-agents wait <request_id> [--host <label>] [--for <sec>] [--json]
@@ -306,7 +307,7 @@ rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|hea
 rex-agents spawn <harness> [--as <@alias>] [--host <label>] [--window <name> | --split right|below|left|above] \
   [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--json]
 rex-agents leases [--host <label>] [--json]
-rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--json]
+rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--include-needs-human] [--json]
 
 # Optional zero-daemon stdio MCP server
 rex-agents mcp [--print-config]

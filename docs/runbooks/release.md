@@ -9,13 +9,24 @@
 ## Pre-Release Checklist (Requires Owner Approval)
 
 1. Move `## Unreleased` entries in `CHANGELOG.md` under `## X.Y.Z - YYYY-MM-DD` and bump `"version"` in `package.json`.
-2. Verify all gates pass on the release PR head (`pnpm run check`, `node scripts/check-tarball.mjs`, `bash scripts/check-constraints.sh`, and `local-ci run`) and merge to `main`.
-3. Obtain explicit repository owner approval before pushing the `v*` tag (pushing a tag triggers public distribution immediately):
+2. Run the [quality gates](../quality/gates.md) on the release PR head, including the opt-in real pane check for delivery changes. Record the passing head SHA and tree. Publish the local-ci checks, obtain approval on that head, resolve all review threads and merge the release PR normally.
+3. Obtain explicit owner approval for distribution before pushing the release tag. Fetch the merged branch and verify the PR merge commit, its tree and the package version. Run the following in Bash with `pr` set to the merged PR number and `verified_head` set to the full approved, tested SHA. Stop if any check fails.
+
    ```bash
-   git tag -a v0.1.0 -m "Release v0.1.0"
-   git push origin v0.1.0
+   set -euo pipefail
+   git fetch origin main --tags
+   merge_sha=$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid')
+   test "$merge_sha" = "$(git rev-parse origin/main)"
+   test "$verified_head" = "$(gh pr view "$pr" --json headRefOid --jq '.headRefOid')"
+   test "$(git rev-parse "$merge_sha^{tree}")" = "$(git rev-parse "$verified_head^{tree}")"
+   version=$(git show "$merge_sha:package.json" | jq -er .version)
+   git show "$merge_sha:CHANGELOG.md" | grep -F "## $version - "
+   git tag -a "v$version" "$merge_sha" -m "Release v$version"
+   git push origin "refs/tags/v$version"
    ```
-4. If the Homebrew formula is updated manually instead of via CI automation, generate and commit `Formula/rex-agents.rb` in `DiversioTeam/homebrew-tap` using `scripts/write-homebrew-formula.sh`.
+
+4. Watch the Release workflow through completion. Verify the npm version and provenance, GitHub archive checksum, and the tap formula version and checksum. A successful job can skip the tap update if its token is absent. For an authorized manual update, generate the formula with `scripts/write-homebrew-formula.sh` using the published checksums.
+5. To verify a Homebrew upgrade, refresh the tap, upgrade `diversioteam/tap/rex-agents`, and check `rex-agents --version`. Check for local edits to managed skills before running `rex-agents setup`. Verify `rex-agents doctor` and repeat the three-turn pane check using the installed launcher.
 
 ## Initial npm Bootstrap (First Public Release Only)
 
@@ -25,3 +36,5 @@ Because npm Trusted Publishing can only be linked after a package exists on `npm
 2. On the first release tag (before any non-placeholder version is live on npm), `release.yml` runs `npm stage publish` instead of publishing directly.
 3. A package maintainer reviews and approves the staged version with 2FA on `npmjs.com` so the initial release becomes publicly installable.
 4. Once the package page exists on `npmjs.com`, open its package access settings and add **Trusted Publishing** for GitHub Actions (`DiversioTeam/rex-agents`, workflow filename `release.yml`, allowing direct `npm publish`). All subsequent releases publish automatically via OIDC with provenance.
+
+Complete the staged approval and Trusted Publishing setup before tagging another version. If two versions overlapped, review and approve the outstanding staged version and verify its registry state before retrying the workflow. Never move an existing release tag.
