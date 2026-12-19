@@ -34,6 +34,7 @@ export interface FanoutOptions {
 }
 
 export interface FanoutPeerOutcome {
+  sessionId?: string;
   harness: string;
   mode: "pane" | "headless";
   ok: boolean;
@@ -162,6 +163,7 @@ export async function fanoutPeers(
           );
           return {
             harness: res.harness,
+            sessionId: res.sessionId,
             mode: "headless",
             ok: res.ok,
             status: res.ok ? "completed" : "failed",
@@ -204,6 +206,11 @@ export async function fanoutPeers(
       results: runs,
     };
   }
+
+  const launchAdvisory = permissionProfile === "default" && opts.harnesses.length >= 2
+    ? "Interactive write-capable fanout may pause on a permission prompt. Inspect the panes for pending requests."
+    : undefined;
+  if (launchAdvisory) emitProgress(launchAdvisory);
 
   // `mode === "pane"`: Open the dedicated unfocused window + tiled splits immediately,
   // then boot-wait and ask all peers concurrently so a slow or dialog-blocked sibling
@@ -450,9 +457,7 @@ export async function fanoutPeers(
       ? "One or more panes stopped on an interactive startup dialog. For unattended one-shot read-only consultations without TUI trust/update modals, pass --headless."
       : hadMidTurnBlock && permissionProfile === "default"
         ? "One or more panes paused mid-turn on a permission prompt. Inspect `rex-agents adapters --json`, ask the user once for confirmation naming exact flags, and re-run with --dangerous for unattended parallel work."
-        : permissionProfile === "default" && opts.harnesses.length >= 2
-          ? "Interactive write-capable fanout without --dangerous may pause on per-tool permission prompts. With explicit user consent, pass --dangerous (run `rex-agents adapters` to inspect per-harness flags)."
-          : undefined;
+        : launchAdvisory;
 
   return {
     fanoutId,

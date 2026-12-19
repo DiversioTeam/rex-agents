@@ -8,7 +8,7 @@ Run `rex-agents adapters` to see installed harnesses and effective interactive `
 | `codex` | Codex | Native | JSONL (`~/.codex/sessions/.../rollout-*.jsonl`, root-thread filtered) | `codex exec --json -` | Yes (`-s read-only` / `--sandbox read-only`) | `--dangerously-bypass-approvals-and-sandbox` | Yes |
 | `agy` | Antigravity CLI | Native | Dual JSONL (`transcript.jsonl` + `transcript_full.jsonl` dereferencing) | `agy --output-format json -p` | Yes (`--mode plan`) | `--dangerously-skip-permissions` | Yes (`invoke_subagent`) |
 | `pi` | Pi (`@earendil-works/pi-coding-agent`) | Native (`1.7+`) | Tree JSONL (`parentId` active-leaf walk) + optional Pi registry extension | `pi -p --no-session` | Yes (`--tools read,grep,find,ls --exclude-tools edit,write,bash`) | `--approve` (built-in tools already run without per-call prompts) | Yes (`pi-subagents`) |
-| `opencode` | OpenCode | Native | Uses reply-file drop contract | `opencode run --format json` | Advisory | Config / `REX_AGENTS_DANGEROUS_ARGS_OPENCODE` | Yes |
+| `opencode` | OpenCode | Native | Uses reply-file drop contract | `opencode run --format json` | Advisory | Headless 1.4.0+ uses `--dangerously-skip-permissions`, otherwise config or `REX_AGENTS_DANGEROUS_ARGS_OPENCODE` | Yes |
 | `aider` | Aider | None (screen classifier) | Shared markdown (uses reply-file drop contract) | `aider --no-auto-commits --message` | Advisory (`--chat-mode ask --no-auto-commits`) | `--yes-always` | No |
 
 ## Overriding `--dangerous` Flags (Future-Proofing)

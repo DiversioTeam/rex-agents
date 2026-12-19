@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { stripTerminalControls } from "../security/redact.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   isSshForeground,
@@ -417,7 +418,7 @@ export const agyAdapter: HarnessAdapter = {
       dangerousModeApplied,
       dangerousFlagsUsed,
       parseOutput(stdout, stderr, exitCode) {
-        const trimmed = stdout.trim();
+        const trimmed = stripTerminalControls(stdout).trim();
         try {
           const parsed = JSON.parse(trimmed) as {
             status?: string;
@@ -426,12 +427,12 @@ export const agyAdapter: HarnessAdapter = {
             error?: string;
           };
           if (parsed && typeof parsed.status === "string") {
-            return {
-              ok: exitCode === 0 && parsed.status === "SUCCESS",
-              replyMarkdown: (parsed.response ?? "").trim(),
-              sessionId: parsed.conversation_id,
-              error: parsed.status !== "SUCCESS" ? parsed.error || `agy status ${parsed.status}` : undefined,
-            };
+            const replyMarkdown = typeof parsed.response === "string"
+              ? stripTerminalControls(parsed.response).trim() : "";
+            const error = parsed.status !== "SUCCESS" ? parsed.error || `agy status ${parsed.status}`
+              : exitCode !== 0 ? `agy exited with ${exitCode}`
+              : !replyMarkdown ? "Antigravity returned an empty reply. Inspect the session before retrying." : undefined;
+            return { ok: !error, replyMarkdown, sessionId: parsed.conversation_id, error };
           }
         } catch {
           // Fall back to raw text.
@@ -439,7 +440,7 @@ export const agyAdapter: HarnessAdapter = {
         return {
           ok: exitCode === 0 && trimmed.length > 0,
           replyMarkdown: trimmed,
-          error: exitCode !== 0 ? stderr.trim() || `agy exited with ${exitCode}` : undefined,
+          error: exitCode !== 0 ? stderr.trim() || `agy exited with ${exitCode}` : !trimmed ? "Antigravity returned an empty reply." : undefined,
         };
       },
     };
