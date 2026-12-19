@@ -115,6 +115,13 @@ for (const fault of ["draft", "raw", "paste", "dialog", "enter"]) {
   });
 }
 
+test("PASTE-3 spawn with an initial prompt reports partial delivery", (t) => {
+  const { cli } = stubRex(t, "enter");
+  const res = cli("spawn", "agy", "-", "--read-only");
+  assert.match(res.stderr + res.stdout, /Paste succeeded.*Enter failed.*draft/);
+  assert.equal(res.status, 1);
+});
+
 test("PASTE-4 doctor probes the selected server without typing", (t) => {
   for (const fault of ["", "unsupported", "no-key"]) {
     const { cli, calls } = stubRex(t, fault);

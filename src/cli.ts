@@ -872,6 +872,11 @@ async function main(): Promise<void> {
           console.log(res.initialAskOutcome.framedReply);
         }
       }
+      const initial = res.initialAskOutcome;
+      if (initial && ["failed", "blocked", "timed_out"].includes(initial.status)) {
+        if (!jsonOut) console.error(`Initial request ${initial.requestId} ${initial.status}. ${initial.error ?? ""}`);
+        process.exitCode = 1;
+      }
       return;
     }
 
