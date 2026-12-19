@@ -2,14 +2,26 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
-## Unreleased
+## 0.5.0 - 2026-12-19
 
-- Pi draft detection now recognizes scrolled editors in tall panes and ignores narrower lookalike borders.
-- A live lease and exact alias can route a request to a sibling worktree. Fresh sessions show a first-turn message and blocked startup dialogs include targeted cleanup instructions.
-- Interactive fanout warns before launching multiple write-capable peers. Explicit dangerous headless mode on OpenCode 1.4.0+ now uses its native permission flag unless overridden.
-- Headless Antigravity requests now fail on an empty answer and preserve the session ID for inspection.
-- Read the built-in `manual`, inspect per-command help offline and catch unsupported flags before sending a question.
-- New launches accept validated `--effort` levels. Local Pi supports `--write-dir` for direct text output with shell and ordinary write tools disabled.
+### Added
+
+- Read the offline guide with `rex-agents manual` or get examples and defaults with `rex-agents help ask` and `rex-agents fanout --help`.
+- Set `--effort` independently of permissions on new Claude, Codex, Antigravity and Pi launches. Fanout checks every requested harness before starting workers.
+- Use `--write-dir` on one local Pi launch to create or replace text files directly inside an existing output directory. The profile disables shell, unrestricted writes, editing, MCP and other extensions. It limits model tools and leaves Pi's own session storage available.
+
+### Fixed
+
+- Ask a registered alias in a sibling Git worktree while its original lease, process and directory still match.
+- Distinguish an exact session awaiting its first turn from an unavailable transcript. Blocked startup dialogs now show a targeted cleanup command.
+- Fail headless Antigravity requests on empty answers and preserve the session ID in JSON, including fanout results.
+- Protect drafts in tall or scrolled Pi editors and ignore narrower lookalike borders inside pasted text.
+- Report skipped Homebrew updates and verify the published formula after an automated update.
+
+### Upgrade notes
+
+- Unknown or misplaced CLI options now fail before dispatch. Use `--` before literal question text that starts with a dash.
+- Interactive fanout warns before opening multiple write-capable peers. On stable OpenCode 1.4.0 and newer, explicit headless `--dangerous` mode now passes `--dangerously-skip-permissions` unless overridden. Check `rex-agents adapters --json` before opting in.
 
 ## 0.4.0 - 2026-12-19
 
