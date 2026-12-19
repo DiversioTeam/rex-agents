@@ -34,6 +34,7 @@ export interface FanoutOptions {
 }
 
 export interface FanoutPeerOutcome {
+  sessionId?: string;
   harness: string;
   mode: "pane" | "headless";
   ok: boolean;
@@ -162,6 +163,7 @@ export async function fanoutPeers(
           );
           return {
             harness: res.harness,
+            sessionId: res.sessionId,
             mode: "headless",
             ok: res.ok,
             status: res.ok ? "completed" : "failed",

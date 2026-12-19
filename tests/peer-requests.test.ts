@@ -10,7 +10,7 @@ test("PEER-1 an empty Antigravity answer cannot complete a headless request", (t
   const dir = mkdtempSync(join(tmpdir(), "empty-agy-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, "agy");
-  writeFileSync(bin, '#!/bin/sh\nprintf \'%s\\n\' \'{"status":"SUCCESS","response":" ","conversation_id":"test-session"}\'\n', { mode: 0o755 });
+  writeFileSync(bin, '#!/bin/sh\nprintf \'%s\n\' \'{"status":"SUCCESS","response":" ","conversation_id":"test-session"}\'\n', { mode: 0o755 });
   const env = { ...process.env, AGY_CLI_PATH: bin, REX_AGENTS_STATE_DIR: dir };
   const plan = agyAdapter.buildHeadlessExec!({ cwd: process.cwd(), env, prompt: "check", permissionProfile: "read-only", subagentPolicy: "allow" });
   const parse = (response: unknown, code = 0) => plan.parseOutput(JSON.stringify({
@@ -29,6 +29,7 @@ test("PEER-1 an empty Antigravity answer cannot complete a headless request", (t
     assert.equal(res.status, 1);
     const out = JSON.parse(res.stdout);
     assert.equal((out.results?.[0] ?? out).ok, false);
+    assert.equal((out.results?.[0] ?? out).sessionId, "test-session");
     assert.match((out.results?.[0] ?? out).error, /empty|no (?:usable )?reply/i);
   }
 });
