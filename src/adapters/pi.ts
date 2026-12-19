@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
@@ -42,7 +42,8 @@ function outputArgs(bin: { executable: string; prefixArgs: string[] }, root: str
     .every((flag) => probe.stdout?.includes(flag))) {
     throw new Error("--write-dir requires local Pi with extension isolation, tool filtering and --no-mcp.");
   }
-  const st = statSync(root, { bigint: true });
+  const st = lstatSync(root, { bigint: true });
+  if (!st.isDirectory()) throw new Error("--write-dir no longer identifies a directory.");
   const scope = JSON.stringify({ root, dev: String(st.dev), ino: String(st.ino) });
   return [...isolation, "--rex-output-scope", scope, "--tools", "read,ls,grep,find,write_output"];
 }

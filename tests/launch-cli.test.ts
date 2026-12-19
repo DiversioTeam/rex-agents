@@ -121,5 +121,18 @@ test("CLI-3 programmatic pane launches inherit the default profile before write 
   rex.whoami = () => { throw new Error("reached connection"); };
   const opts = { harness: "pi", writeDir: process.cwd() };
   await assert.rejects(openPeerPaneInRex(rex, registry, opts), /reached connection/);
-  await assert.rejects(runHeadlessPeer(registry, { ...opts, cwd: process.cwd(), prompt: "test" }), /conflicts/);
+  await assert.rejects(runHeadlessPeer(registry, { ...opts, permissionProfile: "read-only", cwd: process.cwd(), prompt: "test" }), /conflicts/);
+});
+
+test("CLI-3 scoped output rejects a directory symlink with trailing separators", async (t) => {
+  const { checkedWriteDir } = await import("../src/core/spawn.js");
+  const { piAdapter } = await import("../src/adapters/pi.js");
+  const { symlinkSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "write-link-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = join(dir, "out");
+  symlinkSync(process.cwd(), link);
+  for (const suffix of ["", "/", "//", "/."]) {
+    assert.throws(() => checkedWriteDir(piAdapter, { permissionProfile: "default", writeDir: link + suffix }), /symlink/);
+  }
 });

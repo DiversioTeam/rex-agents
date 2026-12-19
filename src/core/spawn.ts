@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { inspect } from "node:util";
 import { AdapterRegistry } from "../adapters/registry.js";
 import { checkEffort, getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
@@ -132,10 +132,11 @@ export function checkedWriteDir(adapter: HarnessAdapter, opts: {
   if (opts.permissionProfile !== "default" || opts.subagentPolicy === "encourage") {
     throw new Error("--write-dir conflicts with other permission profiles or encouraged subagents.");
   }
-  if (!opts.writeDir || !lstatSync(opts.writeDir, { throwIfNoEntry: false })?.isDirectory()) {
+  if (!opts.writeDir || !lstatSync(resolve(opts.writeDir), { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error("--write-dir requires an existing directory, not a symlink.");
   }
   const root = realpathSync(opts.writeDir);
+  if (realpathSync(resolve(opts.writeDir)) !== root) throw new Error("--write-dir cannot traverse a symlink before ..");
   if (dirname(root) === root) throw new Error("--write-dir cannot be the filesystem root.");
   assertWithinLaunchScope(root, adapter.id, opts.allowCrossRepo, "spawn");
   return root;
