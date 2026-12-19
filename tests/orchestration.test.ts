@@ -997,3 +997,94 @@ test("Pane fanout boots & asks peers concurrently while failing fast on dialog-b
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("PEER-2 only live leased aliases can cross sibling worktrees", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "peer-trees-"));
+  const prev = process.cwd();
+  t.after(() => { process.chdir(prev); rmSync(tmp, { recursive: true, force: true }); });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: tmp, stdio: "pipe" });
+  git("init", "root");
+  git("-C", "root", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base");
+  git("-C", "root", "worktree", "add", "--detach", "../sibling");
+  git("init", "unrelated");
+  process.chdir(join(tmp, "root"));
+  const env = { ...process.env, REX_AGENTS_STATE_DIR: join(tmp, "state"), REX_BLOCK: "block:caller" };
+  const rex = new FakeRexClient();
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  const blockId = "block:worker";
+  const cwd = join(tmp, "sibling");
+  rex.blocks = [{ block_id: blockId, window_id: "window:other", creator_name: "com.superlogical.terminal" }];
+  rex.processes.set(blockId, { foreground: { pid: process.pid, name: "claude", cwd } });
+  rex.statuses.set(blockId, [{ state: "idle", app: "claude-code", owner: { pid: process.pid } }]);
+  rex.screens.set(blockId, "❯ ");
+  const identity = { hostId: rex.who.host_id, serverInstanceId: rex.who.instance_id, harness: "claude" };
+  const { setPaneAlias } = await import("../src/rex/state.js");
+  await setPaneAlias({ ...identity, blockId, alias: "worker" }, env);
+  let sends = 0;
+  rex.onSubmit = () => { sends++; };
+  const ask = (target = "@worker", cwdFilter?: string) => askPeer(rex, registry, {
+    target, cwdFilter, prompt: "check", env, noWait: true, waitIdleMs: 50,
+  });
+  const deny = async (target?: string, filter?: string) => {
+    const out = await ask(target, filter).catch(() => null);
+    assert.ok(!out || out.status === "failed");
+  };
+  await deny();
+  const lease = await createPreSpawnLease({ ...identity, sessionId: "session:1", cwd, ephemeral: false }, env);
+  await updateLease(lease.leaseId, { blockId, spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid), status: "active" }, env);
+  await deny(blockId);
+  await deny("@worker", process.cwd());
+  assert.equal((await ask()).status, "delivered");
+  assert.equal((await ask("worker", cwd)).status, "delivered");
+  await updateLease(lease.leaseId, { spawnedStartSig: "recycled" }, env);
+  await deny();
+  await updateLease(lease.leaseId, { spawnedStartSig: getProcessStartSignature(process.pid), hostId: "other" }, env);
+  await deny();
+  await updateLease(lease.leaseId, { hostId: identity.hostId, cwd: join(tmp, "unrelated") }, env);
+  rex.processes.set(blockId, { foreground: { pid: process.pid, name: "claude", cwd: join(tmp, "unrelated") } });
+  await deny();
+  assert.equal(sends, 2);
+});
+
+test("PEER-5 fanout emits its write advisory before the first launch", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "advisory-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const rex = new FakeRexClient();
+  const messages: string[] = [];
+  rex.openWindow = () => { messages.push("opening"); throw Error("fixture stops before launch"); };
+  const res = await fanoutPeers(rex, new AdapterRegistry(undefined, { loadUserDeclarative: false }), {
+    harnesses: ["claude", "claude"], prompt: "test", permissionProfile: "default",
+    env: { ...process.env, REX_AGENTS_STATE_DIR: tmp, CLAUDE_CLI_PATH: process.execPath },
+    onProgress: (m) => messages.push(m),
+  });
+  assert.match(messages[0]!, /permission prompt/i);
+  assert.equal(messages[0], res.advisory);
+  assert.equal(messages[1], "opening");
+});
+
+test("PEER-5 late Pi shutdown keeps the replacement registration active", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "pi-reload-"));
+  const old = process.env;
+  const tty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  const load = () => {
+    const events = new Map<string, (data: unknown, ctx: { mode: string; sessionManager: { getSessionId: () => string } }) => unknown>();
+    rexAgentsPiExtension({ on: (key, fn) => { events.set(key, fn); } });
+    return (key: string, id: string) => events.get(key)!({}, { mode: "tui", sessionManager: { getSessionId: () => id } });
+  };
+  try {
+    process.env = { ...old, REX_BLOCK: "block:reload", REX_AGENTS_STATE_DIR: tmp };
+    Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+    const previous = load();
+    const next = load();
+    next("session_start", "new");
+    previous("session_shutdown", "old");
+    next("agent_end", "updated");
+    previous("agent_end", "old");
+    assert.equal(readPaneRegistration("block:reload")?.sessionId, "updated");
+  } finally {
+    if (tty) Object.defineProperty(process.stdout, "isTTY", tty);
+    else Reflect.deleteProperty(process.stdout, "isTTY");
+    process.env = old;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

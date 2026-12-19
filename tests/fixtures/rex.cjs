@@ -14,7 +14,7 @@ const args = argv[0] === "--server" ? argv.slice(2) : argv;
 const out = (value) => console.log(JSON.stringify(value));
 const session_id = "session:target";
 const block_id = "block:target";
-const pid = process.ppid;
+const pid = Number(process.env.FAKE_PID) || process.ppid;
 const pasted = fs.existsSync(LOG + ".paste");
 switch (args[0]) {
   case "whoami": out({ instance_id: "test", host_id: "home", session_id }); break;
@@ -39,7 +39,7 @@ switch (args[0]) {
     } else reject("unexpected api command");
     break;
   case "capture": {
-    let text = FAULT === "draft" ? "keep this draft" : "";
+    let text = FAULT === "trust" ? "Yes, I trust this folder" : FAULT === "draft" ? "keep this draft" : "";
     if (pasted) {
       text = fs.readFileSync(LOG + ".paste", "utf8");
       if (FAULT === "slow" && !fs.existsSync(LOG + ".seen")) {
