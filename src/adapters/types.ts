@@ -22,6 +22,7 @@ export interface HarnessCapabilities {
   sameCwdDisambiguation: "exact" | "heuristic" | "none";
   enforcesReadOnlyFlags: boolean;
   enforcesSubagentFlags: boolean;
+  writeDirectory?: boolean;
   effortLevels?: readonly string[];
   dangerousMode?: DangerousModeCapability;
   subagents: {
@@ -100,6 +101,7 @@ export interface InteractiveLaunchOptions {
   sessionUuid?: string;
   model?: string;
   effort?: string;
+  writeDir?: string;
   permissionProfile: PermissionProfile;
   subagentPolicy: SubagentPolicy;
   env?: NodeJS.ProcessEnv;
@@ -120,6 +122,7 @@ export interface HeadlessExecOptions {
   sessionUuid?: string;
   model?: string;
   effort?: string;
+  writeDir?: string;
   permissionProfile: PermissionProfile;
   subagentPolicy: SubagentPolicy;
   env?: NodeJS.ProcessEnv;

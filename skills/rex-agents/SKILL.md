@@ -27,6 +27,10 @@ Use `rex-agents` whenever the user wants you to inspect, read from, talk to, spi
 | *"Expose rex-agents as an MCP server for my AI client."* | `rex-agents mcp --print-config` (registers `rex-agents mcp` over stdio with zero daemon) |
 | *"Use a subagent to interview a persistent Claude split across 2 turns, having it use its own subagents."* | Delegate to your native subagent -> `rex-agents spawn claude --split right --as @auditor --read-only` -> `rex-agents ask @auditor "..." --subagents encourage` -> follow-up `ask` -> `rex-agents close @auditor` |
 
+## Cold start
+
+Use `rex-agents manual` for offline workflows and `rex-agents help ask` for launch flags. Check `adapters --json` before choosing `--effort`. To let local Pi save text in a single authorized folder, use `--write-dir <existing-dir>` on a new launch. The `write_output` tool accepts plain filenames. Do not fall back to unrestricted permissions if this option is refused.
+
 ## Core Commands
 
 Always prefer `--json` when parsing results programmatically, and address existing peers by exact `block:...` ID from `rex-agents list`.

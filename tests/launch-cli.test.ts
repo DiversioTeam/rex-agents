@@ -61,3 +61,53 @@ test("CLI-2 effort is independent of permissions and fanout validates before lau
   assert.match(flags,/--mode\nplan\n/);
   assert.doesNotMatch(flags,/dangerous/);
 });
+
+test("CLI-3 reject unsupported write scope and conflicting profiles before launch", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "scoped-cli-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const cmd of [
+    ["ask", "new:claude", "--headless"],
+    ["ask", "new:pi", "--read-only"],
+    ["ask", "new:pi", "--dangerous"],
+    ["ask", "@existing"],
+    ["fanout", "--harnesses", "pi,codex", "--headless"],
+    ["spawn", "pi", "--host", "remote"],
+  ]) {
+    const res = cli([...cmd, "--write-dir", dir, "--json", "question"]);
+    assert.equal(res.status, 1);
+    assert.match(JSON.parse(res.stdout).error, /write-dir.*(Pi|local|launch|conflict)|cannot combine.*write-dir/i);
+  }
+});
+
+test("CLI-3 only the output tool can change a direct file in the pinned directory", async (t) => {
+  const { default: extension } = await import("../src/pi-extension/output.js");
+  const { mkdirSync, statSync, symlinkSync, linkSync, renameSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "output-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, "allowed");
+  mkdirSync(root);
+  const sibling = join(dir, "sibling");
+  writeFileSync(sibling, "preserved");
+  symlinkSync(sibling, join(root, "link"));
+  linkSync(sibling, join(root, "hardlink"));
+  const stat = statSync(root, { bigint: true });
+  let write!: (name: string) => Promise<unknown>;
+  let allowed!: (name: string) => unknown;
+  extension({
+    registerFlag: () => {},
+    getFlag: () => JSON.stringify({ root, dev: String(stat.dev), ino: String(stat.ino) }),
+    registerTool: (tool) => { write = (name) => tool.execute("call", { name, text: "result" }); },
+    on: (_, check) => { allowed = (toolName) => check({ toolName }); },
+  });
+  for (const name of ["bash", "write", "edit", "subagent", "mcp__shell"]) assert.ok(allowed(name));
+  assert.equal(allowed("write_output"), undefined);
+  for (const name of ["../sibling", sibling, "link", ".env", "nested/file", "dir\\file"]) await assert.rejects(write(name));
+  await write("hardlink");
+  assert.equal(readFileSync(sibling, "utf8"), "preserved");
+  await write("résumé.txt");
+  assert.equal(readFileSync(join(root, "résumé.txt"), "utf8"), "result");
+  renameSync(root, root + "-old");
+  symlinkSync(dir, root);
+  await assert.rejects(write("escape"));
+  assert.equal(existsSync(join(dir, "escape")), false);
+});

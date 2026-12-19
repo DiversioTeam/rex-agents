@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { inspect } from "node:util";
 import { AdapterRegistry } from "../adapters/registry.js";
 import { checkEffort, getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
@@ -34,6 +34,7 @@ export interface SpawnOptions {
     | { kind: "split"; anchorBlockId: string; direction: "right" | "left" | "above" | "below"; ratio?: number };
   model?: string;
   effort?: string;
+  writeDir?: string;
   permissionProfile?: PermissionProfile;
   subagentPolicy?: SubagentPolicy;
   ephemeral?: boolean;
@@ -49,6 +50,7 @@ export interface SpawnOptions {
 
 export interface SpawnResult {
   effort?: string;
+  writeDir?: string;
   lease: PaneLease;
   blockId: string;
   windowId?: string;
@@ -122,6 +124,23 @@ export function assertWithinLaunchScope(
   }
 }
 
+export function checkedWriteDir(adapter: HarnessAdapter, opts: {
+  writeDir?: string; permissionProfile?: PermissionProfile; allowCrossRepo?: boolean; subagentPolicy?: SubagentPolicy;
+}, remote = false): string | undefined {
+  if (opts.writeDir === undefined) return;
+  if (!adapter.capabilities.writeDirectory || remote) throw new Error("--write-dir requires a local Pi launch.");
+  if (opts.permissionProfile !== "default" || opts.subagentPolicy === "encourage") {
+    throw new Error("--write-dir conflicts with other permission profiles or encouraged subagents.");
+  }
+  if (!opts.writeDir || !lstatSync(opts.writeDir, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error("--write-dir requires an existing directory, not a symlink.");
+  }
+  const root = realpathSync(opts.writeDir);
+  if (dirname(root) === root) throw new Error("--write-dir cannot be the filesystem root.");
+  assertWithinLaunchScope(root, adapter.id, opts.allowCrossRepo, "spawn");
+  return root;
+}
+
 function getRemoteAbsoluteBinaryPath(
   adapter: HarnessAdapter,
   server: string,
@@ -181,6 +200,7 @@ export async function openPeerPaneInRex(
     );
   }
 
+  const writeDir = checkedWriteDir(adapter, opts, Boolean(rex.server));
   checkEffort(adapter, opts.effort);
   const who = rex.whoami();
   const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
@@ -241,6 +261,7 @@ export async function openPeerPaneInRex(
     cwd: targetCwd,
     model: opts.model,
     effort: opts.effort,
+    writeDir,
     permissionProfile,
     subagentPolicy,
     env,
@@ -266,6 +287,7 @@ export async function openPeerPaneInRex(
       cwd: targetCwd,
       sessionUuid: plan.sessionUuid,
       ownerBlockId: callerBlockId,
+      writeDir,
       ephemeral: opts.ephemeral ?? false,
       ownsWindow,
       permissionProfile,
@@ -591,6 +613,7 @@ export async function waitForOpenedPeerPane(
     dangerousModeApplied: plan.dangerousModeApplied ?? false,
     dangerousFlagsUsed: plan.dangerousFlagsUsed ?? [],
     effort: opts.effort,
+    writeDir: lease.writeDir,
     initialAskOutcome,
   };
 }
@@ -606,6 +629,7 @@ export async function spawnPeerInRex(
 
 export interface HeadlessRunResult {
   effort?: string;
+  writeDir?: string;
   harness: string;
   ok: boolean;
   durationMs: number;
@@ -656,6 +680,7 @@ export async function runHeadlessPeer(
     prompt: string;
     model?: string;
     effort?: string;
+    writeDir?: string;
     permissionProfile?: PermissionProfile;
     subagentPolicy?: SubagentPolicy;
     allowCrossRepo?: boolean;
@@ -685,12 +710,14 @@ export async function runHeadlessPeer(
       `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
     );
   }
+  const writeDir = checkedWriteDir(adapter, opts);
   checkEffort(adapter, opts.effort);
   const plan = adapter.buildHeadlessExec({
     cwd: targetCwd,
     prompt: opts.prompt,
     model: opts.model,
     effort: opts.effort,
+    writeDir,
     permissionProfile: effectiveProfile,
     subagentPolicy: opts.subagentPolicy ?? "allow",
     env,
@@ -782,6 +809,7 @@ export async function runHeadlessPeer(
         ok: false,
         durationMs: Date.now() - t0,
         effort: opts.effort,
+        writeDir,
         permissionProfile: effectiveProfile,
         readOnlyEnforced: plan.readOnlyEnforced,
         subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -802,6 +830,7 @@ export async function runHeadlessPeer(
           ok: false,
           durationMs,
           effort: opts.effort,
+          writeDir,
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -829,6 +858,7 @@ export async function runHeadlessPeer(
           ok: parsed.ok && !deliveryFailed,
           durationMs,
           effort: opts.effort,
+          writeDir,
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -852,6 +882,7 @@ export async function runHeadlessPeer(
           ok: false,
           durationMs,
           effort: opts.effort,
+          writeDir,
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,

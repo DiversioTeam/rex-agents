@@ -2,6 +2,11 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
+## Unreleased
+
+- Read the built-in `manual`, inspect per-command help offline and catch unsupported flags before sending a question.
+- New launches accept validated `--effort` levels. Local Pi supports `--write-dir` for direct text output with shell and ordinary write tools disabled.
+
 ## 0.4.0 - 2026-12-19
 
 ### Fixed

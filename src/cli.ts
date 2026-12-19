@@ -47,6 +47,7 @@ const VALUE_FLAGS = new Set([
   "--ratio",
   "--model",
   "--effort",
+  "--write-dir",
   "--mode",
   "--max-depth",
   "--session-id",
@@ -184,6 +185,10 @@ async function main(): Promise<void> {
     }
     validateFlags(cmd, flags.values, flags.booleans, VALUE_FLAGS);
     const has = (flag: string) => flags.booleans.has(flag) || flags.values.has(flag);
+    const writeDir = flags.values.get("--write-dir");
+    if (writeDir !== undefined && ["--host", "--server", "-H", "--dangerous", "--allow-actions", "--read-only"].some(has)) {
+      throw new Error("--write-dir is local and conflicts with --host and other permission profiles.");
+    }
     const mode = flags.values.get("--mode");
     if (mode && (!["pane", "headless"].includes(mode) || (mode === "pane" && has("--headless")))) {
       throw new Error("Use --mode pane or --mode headless. --headless conflicts with --mode pane.");
@@ -196,7 +201,7 @@ async function main(): Promise<void> {
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
       const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--allow-privileged-target"]
-        : ["--model", "--effort", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
+        : ["--model", "--effort", "--write-dir", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
     if (cmd === "spawn" && has("--split") && (has("--session") || has("--window"))) {
@@ -254,7 +259,7 @@ async function main(): Promise<void> {
           const dm = it.capabilities.dangerousMode;
           const dmLabel = dm.interactiveFlags.length > 0 ? dm.interactiveFlags.join(" ") : "(none/override)";
           console.log(
-            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported} | dangerous=${dmLabel}`,
+            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported} | effort=${it.capabilities.effortLevels?.join(",") ?? "-"} | write-dir=${it.capabilities.writeDirectory ? "local" : "-"} | dangerous=${dmLabel}`,
           );
         }
       }
@@ -663,7 +668,7 @@ async function main(): Promise<void> {
           readOnly: explicitReadOnly,
           allowActions,
           dangerous,
-          defaultProfile: "read-only",
+          defaultProfile: writeDir ? "default" : "read-only",
         });
         if (flags.booleans.has("--headless") || flags.values.get("--mode") === "headless") {
           if (hostOpt) {
@@ -678,6 +683,7 @@ async function main(): Promise<void> {
             prompt,
             model: flags.values.get("--model"),
             effort: flags.values.get("--effort"),
+            writeDir,
             permissionProfile,
             subagentPolicy: subagents,
             allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
@@ -702,6 +708,7 @@ async function main(): Promise<void> {
           cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
           model: flags.values.get("--model"),
           effort: flags.values.get("--effort"),
+          writeDir,
           permissionProfile,
           subagentPolicy: subagents,
           ephemeral: !keep,
@@ -742,6 +749,7 @@ async function main(): Promise<void> {
               {
                 spawnedBlockId: sp.blockId,
                 effort: sp.effort,
+                writeDir: sp.writeDir,
                 kept,
                 ...(cleanupWarning ? { cleanupWarning } : {}),
                 ...outcome,
@@ -844,6 +852,7 @@ async function main(): Promise<void> {
         placement,
         model: flags.values.get("--model"),
         effort: flags.values.get("--effort"),
+        writeDir,
         permissionProfile,
         subagentPolicy: parseSubagentPolicy(flags.values.get("--subagents")),
         ephemeral: flags.booleans.has("--ephemeral"),
@@ -897,12 +906,13 @@ async function main(): Promise<void> {
         readOnly: flags.booleans.has("--read-only"),
         allowActions: flags.booleans.has("--allow-actions"),
         dangerous: flags.booleans.has("--dangerous"),
-        defaultProfile: "read-only",
+        defaultProfile: writeDir ? "default" : "read-only",
       });
 
       const res = await fanoutPeers(mode === "headless" ? (null as unknown as CliRexClient) : getRex(), registry, {
         harnesses,
         effort: flags.values.get("--effort"),
+        writeDir,
         prompt,
         mode,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),

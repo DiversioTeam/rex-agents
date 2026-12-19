@@ -4,7 +4,7 @@ const host = "--host --server -H";
 const scope = host + " --cwd -c --allow-cross-repo";
 const sessions = "--session -s";
 const permissions = "--read-only --allow-actions --dangerous --subagents";
-const prompt = scope + " " + permissions + " --wait --prompt-file --effort";
+const prompt = scope + " " + permissions + " --wait --prompt-file --effort --write-dir";
 const mode = "--mode --headless --keep";
 const raw = "--raw-unredacted";
 
@@ -85,6 +85,11 @@ const guide = [
   "Pass a question as text, - for stdin, or --prompt-file PATH. For literal text beginning with a flag use -- before the text.",
   "Use stdin for sensitive prompts. Pane delivery sends JSON over stdin. Some headless adapters put prompts in their process arguments.",
   "Use --cwd inside the current checkout. Pass a specific --host and remote --cwd for remote panes. --allow-cross-repo explicitly broadens scope.",
+  "OUTPUT AND EFFORT",
+  "Choose --effort on spawn, ask new: or fanout. Inspect adapters --json for supported levels.",
+  "Pi can save text in one existing local folder. Start separate processes for separate output folders.",
+  '  rex-agents ask new:pi --headless --write-dir ./out --effort high "Use write_output to save summary.md"',
+  "This disables other extensions, MCP, shell, edit and ordinary write tools. File reads and normal harness state remain available.",
   "Claude, Codex, Antigravity, Pi, OpenCode and Aider accept --model on new launches. Use the installed harness's own model ID.",
   "",
   "WAITING AND RECOVERY",
@@ -115,10 +120,18 @@ function describe(name: string) {
   if (t.flags.includes("--subagents")) lines.push(
     "  --read-only, --allow-actions and --dangerous are mutually exclusive. Inspect adapters for enforcement.",
     "  --subagents allow|encourage|forbid defaults to allow. --wait defaults to 240s.",
+    "  --write-dir DIR permits one local Pi launch to save visible text files directly inside an existing directory.",
+    "  Pi reads remain available. Shell, edit, unrestricted write, other extensions and MCP are disabled.",
+    "  Use separate launches for separate folders. Do not combine with another permission option or --host.",
     "  --effort LEVEL sets reasoning on launch. Claude, Codex, Antigravity and Pi accept low, medium and high.",
     "  See adapters --json for other levels. Model support varies. Fanout requires a common level.",
     "  --prompt-file PATH reads the question from a file. Use - to read stdin.");
   if (t.flags.includes("--mode")) lines.push("  --mode pane|headless defaults to pane. --headless runs locally without --host, --keep or --no-wait. --keep retains successful panes.");
+  if (t.flags.includes("--model")) lines.push("  --model ID sets the model at launch. Default is the harness setting.");
+  if (t.flags.includes("--session")) lines.push("  --session ID selects a session. Discovery defaults to all, spawn to the caller.");
+  if (t.flags.includes("--allow-cross-repo")) lines.push("  --allow-cross-repo expands scope. Use only for an explicitly authorized target.");
+  if (t.flags.includes("--raw-unredacted")) lines.push("  --raw-unredacted disables secret redaction. Avoid in shared logs.");
+  if (t.flags.includes("--dry-run")) lines.push("  --dry-run previews changes without writing.");
   lines.push("  --json prints structured results. -h and --help make no changes.", "", "Example", "  rex-agents " + t.example,
     "Exit 0 on success, 1 on usage or command errors, 2 on Rex sandbox denial.");
   return lines.filter((s) => s !== undefined).join("\n");
