@@ -19,5 +19,13 @@
 ## Main Flows
 
 1. **Discovery (`list` / `resolveTargetPeer`):** `rex whoami` -> `listSessions` -> `inspectSession` -> `listBlocks` -> per-block `(process, program_status, program_resume_records, title)` -> adapter `detectProcess` & `resolveTranscript` -> repo-scope filter -> deterministic target resolution (exact `block_id` -> unique suffix -> unique tab label -> unique harness in scope; fails closed with `AmbiguousTargetError`).
-2. **Two-Way Request (`ask` / `wait` / `result`):** check `REX_AGENTS_DEPTH` & `REX_AGENTS_CHAIN` -> reserve edge in `wait-graph.json` (DFS cycle check) -> wait per-target queue order -> verify 4-part Sendable Predicate -> snapshot transcript cursor -> deliver tagged `[REX-AGENTS PEER REQUEST]` via stdin -> watch reply drop file (`replies/<id>.md` + sentinel) AND structured transcript + OSC 7501 quiescence -> redact & frame output.
+2. **Two-Way Request (`ask` / `wait` / `result`):** check `REX_AGENTS_DEPTH` & `REX_AGENTS_CHAIN` -> reserve edge in `wait-graph.json` (DFS cycle check) -> wait per-target queue order -> verify 4-part Sendable Predicate -> snapshot transcript cursor -> paste one tagged request via JSON stdin -> verify the rendered editor and live target -> send Enter -> watch reply drop file (`replies/<id>.md` + sentinel) AND structured transcript + OSC 7501 quiescence -> redact & frame output.
 3. **Parallel Fan-Out (`fanout`):** pre-journal leases -> open one unfocused `rex-fanout:<id>` window (`--focus=false`) and tile peers with `--shell=none` (or spawn detached POSIX process groups under `--headless` with scrubbed env vars) -> run `askPeer` concurrently -> auto-close clean ephemeral panes while preserving failed/blocked panes for diagnosis.
+
+## Pane delivery and recovery
+
+After reserving the per-target queue, `askPeer` checks the live harness, repository scope, terminal modes, status and draft. `CliRexClient.submitText` takes a block ID, text and a delivery context containing the session ID and a confirmation callback. It sends one `block.event` paste on the selected server. The caller awaits completion before recording delivery.
+
+Rex acknowledges the event before the harness necessarily renders it. `src/core/paste.ts` polls the editor for up to two seconds. It checks the displayed question, a scrolled suffix containing the request ID, or a recognized collapsed paste with the expected count. The final safety check must see the same editor before Enter. The operations are separate, so a last-moment concurrent edit is still possible.
+
+On failure the ledger records `failed` with no delivery timestamp. Neither `wait` nor `result` replays input. If Enter failed or was withheld, inspect the draft and the conversation before deciding whether to issue another request.
