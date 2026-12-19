@@ -58,7 +58,7 @@ test("PASTE-2 checks the count on collapsed and scrolled harness editors", async
     ["claude", "❯ [Pasted text #2 +12 lines]"],
     ["codex", `› [Pasted Content ${chars} chars]`],
     ["pi", "[paste #1 +13 lines]"],
-    ["codex", "› 🐈🐈   ↑\n  --- END PEER QUESTION | request_id=fa01 ---"],
+    ["codex", "› 🐈🐈   ↑" + "\n".repeat(12) + "  --- END PEER QUESTION | request_id=fa01 ---"],
     ["agy", "> ↑ 12 more lines\n  --- END PEER QUESTION | request_id=fa01 ---"],
   ] as const) {
     const screen = () => `─────────\n${editor}\n─────────\nfooter`;
@@ -159,4 +159,25 @@ test("PASTE-2 a quoted approval in a prior question does not block a follow-up",
   assert.equal(agyAdapter.classifyScreen(history + editor).state, "ready");
   assert.equal(agyAdapter.classifyScreen(history + "\nAllow this action?" + editor).state, "dialog_blocked");
   assert.equal(agyAdapter.classifyScreen(history + editor.replace("> ", "> draft")).hasUnsentDraft, true);
+});
+
+test("PASTE-2 refuses changed literals, indentation and paragraph boundaries", async () => {
+  const text = 'Review "a b"\n\nif ready:\n    run()';
+  for (const edited of [text.replace("a b", "ab"), text.replace("    ", "  "), text.replace("\n\n", "\n")]) {
+    const capture = () => "› " + edited;
+    await assert.rejects(confirmPaste({
+      harness: "codex", text, before: "› ", capture, recheck: capture, timeoutMs: 0,
+    }), /Could not verify/);
+  }
+});
+
+test("PASTE-2 preserves indentation after removing the editor gutter and joining a wrap", async () => {
+  const text = "Check this literal\n\n    print('a b')";
+  const screen = "────────────\n› Check this\n  literal\n\n      print('a b')\n────────────";
+  for (const actual of [screen, screen.replace("a b", "ab"), screen.replace("      print", "    print")]) {
+    const capture = () => actual;
+    const result = confirmPaste({ harness: "codex", text, before: "› ", capture, recheck: capture, timeoutMs: 0 });
+    if (actual === screen) await result;
+    else await assert.rejects(result, /Could not verify/);
+  }
 });

@@ -11,11 +11,11 @@ export function readComposer(screen: string, harness: string): { text: string; o
     const editor = lines.slice(top + 1, bottom).join("\n").trim();
     const outside = [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n");
     if (harness === "pi") return { text: editor, outside };
-    if (/^[❯›>]/.test(editor)) return { text: editor.slice(1).trim(), outside };
+    if (/^[❯›>]/.test(editor)) return { text: editor.replace(/^[❯›>][ \u00a0]?/, ""), outside };
   }
   const offset = [...lines].reverse().findIndex((line) => /^\s*(?:❯|›|(?:ask|architect|code)?>)(?:\s|$)/i.test(line));
   if (offset < 0) return { text: screen.trim(), outside: screen };
-  const text = lines.slice(-1 - offset).join("\n").trim().replace(/^(?:❯|›|(?:ask|architect|code)?>)\s*/i, "");
+  const text = lines.slice(-1 - offset).join("\n").trim().replace(/^(?:❯|›|(?:ask|architect|code)?>)[ \u00a0]?/i, "");
   return { text, outside: screen };
 }
 
@@ -34,14 +34,36 @@ function matchesPaste(editor: string, text: string, harness: string): boolean {
     : harness === "agy" && editor.match(/^\[Pasted text #\d+ (\d+) chars\]$/);
   if (count) return Number(count[1]) === [...text].length;
 
-  // Some editors wrap text or scroll its start out of view. Only accept a
-  // clipped suffix with a scroll indicator and the request-specific end marker.
-  const visible = editor.replace(/^↑ \d+ more lines?\s*/, "").replace(/ +↑$/m, "").replace(/\s/g, "");
-  const expected = text.replace(/\s/g, "");
-  if (visible === expected) return true;
-  const marker = text.match(/--- END PEER QUESTION \| request_id=[a-f0-9]+ ---$/)?.[0];
-  return Boolean(marker && editor.includes("↑") && visible.endsWith(marker.replace(/\s/g, "")) &&
-    expected.endsWith(visible));
+  const expected = text.replace(/\r\n/g, "\n");
+  if (editor === expected) return true;
+  if (harness !== "codex" && harness !== "agy") return false;
+
+  // These editors indent continuation rows by two columns. Match from
+  // the end so a clipped first row cannot hide edits in the visible suffix.
+  const rows = editor.split("\n");
+  const clipped = harness === "agy" ? /^↑ \d+ more lines?$/.test(rows[0]!) : / +↑$/.test(rows[0]!);
+  if (clipped) {
+    if (harness === "agy") rows.shift();
+    else rows[0] = rows[0]!.replace(/ +↑$/, "");
+  }
+  let end = expected.length;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    const gutter = i > 0 || (clipped && harness === "agy");
+    if (gutter && row && !row.startsWith("  ")) return false;
+    const content = gutter ? row.slice(2) : row;
+    if (!expected.endsWith(content, end)) return false;
+    end -= content.length;
+    if (i === 0) break;
+    // A real line boundary consumes one newline. A soft wrap breaks a
+    // word or consumes one separating space. Never collapse blank rows.
+    if (expected[end - 1] === "\n") end--;
+    else if (!content || !rows[i - 1]) return false;
+    else if (expected[end - 1] === " ") end--;
+  }
+  if (!clipped) return end === 0;
+  const marker = expected.match(/--- END PEER QUESTION \| request_id=[a-f0-9]+ ---$/)?.[0];
+  return Boolean(marker && end <= expected.length - marker.length);
 }
 
 export async function confirmPaste(opts: {
