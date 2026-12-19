@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, existsSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -33,4 +33,31 @@ test("CLI-1 help and the manual work offline before dispatching or reading stdin
     assert.match(JSON.parse(result.stdout).error, /--modle|--model|--mode/);
   }
   assert.ok(!existsSync(marker));
+});
+
+test("CLI-2 effort is independent of permissions and fanout validates before launching", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "effort-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "log");
+  const binary = join(dir,"agy");
+  writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$LOG"\necho \'{"status":"SUCCESS","response":"answer"}\'\n', {mode: 0o755});
+  const env = { AGY_CLI_PATH: binary, AIDER_CLI_PATH: binary, LOG: log };
+  const opts = ["--headless","--effort","high","--json","test"];
+  for (const args of [["fanout","--harnesses","agy,aider",...opts], ["ask","new:agy",...opts,"--effort","bad"]]) {
+    const res = cli(args,env);
+    assert.equal(res.status, 1);
+    assert.match(JSON.parse(res.stdout).error, /effort/i);
+    assert.equal(existsSync(log), false);
+  }
+  for (const model of ["first","second"]) {
+    const out = cli(["ask","new:agy","--model",model,...opts],env);
+    assert.equal(out.status, 0, out.stdout);
+    assert.equal(JSON.parse(out.stdout).effort, "high");
+  }
+  const flags = readFileSync(log,"utf8");
+  assert.match(flags,/--model\nfirst\n/);
+  assert.match(flags,/--model\nsecond\n/);
+  assert.match(flags,/--effort\nhigh\n/);
+  assert.match(flags,/--mode\nplan\n/);
+  assert.doesNotMatch(flags,/dangerous/);
 });

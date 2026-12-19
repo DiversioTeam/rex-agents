@@ -103,6 +103,7 @@ export const piAdapter: HarnessAdapter = {
   aliases: ["pi-coding-agent", "earendil-pi"],
   testedVersions: "1.7.0 - 1.10.x",
   capabilities: {
+    effortLevels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
     interactiveTui: true,
     headlessExec: true,
     structuredTranscript: "tree_jsonl",
@@ -450,6 +451,7 @@ export const piAdapter: HarnessAdapter = {
     if (!bin) throw new Error("Pi (`pi`) binary not found");
     const sessionUuid = opts.sessionUuid ?? randomUUID();
     const args: string[] = [...bin.prefixArgs, "--session-id", sessionUuid];
+    if (opts.effort) args.push("--thinking", opts.effort);
     if (opts.model) args.push("--model", opts.model);
 
     let readOnlyEnforced = false;
@@ -494,6 +496,7 @@ export const piAdapter: HarnessAdapter = {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("Pi (`pi`) binary not found");
     const args: string[] = [...bin.prefixArgs, "-p", "--no-session"];
+    if (opts.effort) args.push("--thinking", opts.effort);
     if (opts.model) args.push("--model", opts.model);
 
     let readOnlyEnforced = false;

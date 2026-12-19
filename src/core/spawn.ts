@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { inspect } from "node:util";
 import { AdapterRegistry } from "../adapters/registry.js";
-import { getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
+import { checkEffort, getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
@@ -33,6 +33,7 @@ export interface SpawnOptions {
     | { kind: "window"; name?: string; sessionId?: string }
     | { kind: "split"; anchorBlockId: string; direction: "right" | "left" | "above" | "below"; ratio?: number };
   model?: string;
+  effort?: string;
   permissionProfile?: PermissionProfile;
   subagentPolicy?: SubagentPolicy;
   ephemeral?: boolean;
@@ -47,6 +48,7 @@ export interface SpawnOptions {
 }
 
 export interface SpawnResult {
+  effort?: string;
   lease: PaneLease;
   blockId: string;
   windowId?: string;
@@ -179,6 +181,7 @@ export async function openPeerPaneInRex(
     );
   }
 
+  checkEffort(adapter, opts.effort);
   const who = rex.whoami();
   const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
   const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
@@ -237,6 +240,7 @@ export async function openPeerPaneInRex(
   const plan = launchAdapter.buildInteractiveLaunch({
     cwd: targetCwd,
     model: opts.model,
+    effort: opts.effort,
     permissionProfile,
     subagentPolicy,
     env,
@@ -586,6 +590,7 @@ export async function waitForOpenedPeerPane(
     subagentPolicyEnforced: plan.subagentPolicyEnforced,
     dangerousModeApplied: plan.dangerousModeApplied ?? false,
     dangerousFlagsUsed: plan.dangerousFlagsUsed ?? [],
+    effort: opts.effort,
     initialAskOutcome,
   };
 }
@@ -600,6 +605,7 @@ export async function spawnPeerInRex(
 }
 
 export interface HeadlessRunResult {
+  effort?: string;
   harness: string;
   ok: boolean;
   durationMs: number;
@@ -649,6 +655,7 @@ export async function runHeadlessPeer(
     cwd: string;
     prompt: string;
     model?: string;
+    effort?: string;
     permissionProfile?: PermissionProfile;
     subagentPolicy?: SubagentPolicy;
     allowCrossRepo?: boolean;
@@ -678,10 +685,12 @@ export async function runHeadlessPeer(
       `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
     );
   }
+  checkEffort(adapter, opts.effort);
   const plan = adapter.buildHeadlessExec({
     cwd: targetCwd,
     prompt: opts.prompt,
     model: opts.model,
+    effort: opts.effort,
     permissionProfile: effectiveProfile,
     subagentPolicy: opts.subagentPolicy ?? "allow",
     env,
@@ -772,6 +781,7 @@ export async function runHeadlessPeer(
         harness: adapter.id,
         ok: false,
         durationMs: Date.now() - t0,
+        effort: opts.effort,
         permissionProfile: effectiveProfile,
         readOnlyEnforced: plan.readOnlyEnforced,
         subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -791,6 +801,7 @@ export async function runHeadlessPeer(
           harness: adapter.id,
           ok: false,
           durationMs,
+          effort: opts.effort,
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -817,6 +828,7 @@ export async function runHeadlessPeer(
           harness: adapter.id,
           ok: parsed.ok && !deliveryFailed,
           durationMs,
+          effort: opts.effort,
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,
@@ -839,6 +851,7 @@ export async function runHeadlessPeer(
           harness: adapter.id,
           ok: false,
           durationMs,
+          effort: opts.effort,
           permissionProfile: effectiveProfile,
           readOnlyEnforced: plan.readOnlyEnforced,
           subagentPolicyEnforced: plan.subagentPolicyEnforced,

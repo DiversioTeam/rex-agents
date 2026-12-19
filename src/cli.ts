@@ -46,6 +46,7 @@ const VALUE_FLAGS = new Set([
   "--window",
   "--ratio",
   "--model",
+  "--effort",
   "--mode",
   "--max-depth",
   "--session-id",
@@ -195,7 +196,7 @@ async function main(): Promise<void> {
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
       const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--allow-privileged-target"]
-        : ["--model", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
+        : ["--model", "--effort", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
     if (cmd === "spawn" && has("--split") && (has("--session") || has("--window"))) {
@@ -676,6 +677,7 @@ async function main(): Promise<void> {
             cwd: flags.values.get("--cwd") ?? flags.values.get("-c") ?? process.cwd(),
             prompt,
             model: flags.values.get("--model"),
+            effort: flags.values.get("--effort"),
             permissionProfile,
             subagentPolicy: subagents,
             allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
@@ -699,6 +701,7 @@ async function main(): Promise<void> {
           harness: harnessName,
           cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
           model: flags.values.get("--model"),
+          effort: flags.values.get("--effort"),
           permissionProfile,
           subagentPolicy: subagents,
           ephemeral: !keep,
@@ -738,6 +741,7 @@ async function main(): Promise<void> {
             JSON.stringify(
               {
                 spawnedBlockId: sp.blockId,
+                effort: sp.effort,
                 kept,
                 ...(cleanupWarning ? { cleanupWarning } : {}),
                 ...outcome,
@@ -839,6 +843,7 @@ async function main(): Promise<void> {
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
         placement,
         model: flags.values.get("--model"),
+        effort: flags.values.get("--effort"),
         permissionProfile,
         subagentPolicy: parseSubagentPolicy(flags.values.get("--subagents")),
         ephemeral: flags.booleans.has("--ephemeral"),
@@ -897,6 +902,7 @@ async function main(): Promise<void> {
 
       const res = await fanoutPeers(mode === "headless" ? (null as unknown as CliRexClient) : getRex(), registry, {
         harnesses,
+        effort: flags.values.get("--effort"),
         prompt,
         mode,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),

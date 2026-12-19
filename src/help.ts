@@ -4,7 +4,7 @@ const host = "--host --server -H";
 const scope = host + " --cwd -c --allow-cross-repo";
 const sessions = "--session -s";
 const permissions = "--read-only --allow-actions --dangerous --subagents";
-const prompt = scope + " " + permissions + " --wait --prompt-file";
+const prompt = scope + " " + permissions + " --wait --prompt-file --effort";
 const mode = "--mode --headless --keep";
 const raw = "--raw-unredacted";
 
@@ -33,7 +33,7 @@ const topics: Record<string, Topic> = {
     summary: "Ask a running peer or start a new one for a question.",
     example: 'ask new:claude --headless --read-only --cwd . --model sonnet "Review the tests"',
     details: [
-      "New launches only: --model and mode selection. Pane mode is the default. New peers are read-only by default.",
+      "New launches only: --model, --effort and mode selection. Pane mode is the default. New peers are read-only by default.",
       "Existing targets: use @alias, block ID or an unambiguous label. --cwd narrows discovery. --session, --wait-idle (120s), --max-depth and --allow-privileged-target apply here.",
       "Unleased targets default to read-only. A request cannot change an existing process's startup permissions.",
       "Use --no-wait for a pane request ID. Exit 1 on failed, timed_out or blocked. Check status even on exit 0.",
@@ -115,6 +115,8 @@ function describe(name: string) {
   if (t.flags.includes("--subagents")) lines.push(
     "  --read-only, --allow-actions and --dangerous are mutually exclusive. Inspect adapters for enforcement.",
     "  --subagents allow|encourage|forbid defaults to allow. --wait defaults to 240s.",
+    "  --effort LEVEL sets reasoning on launch. Claude, Codex, Antigravity and Pi accept low, medium and high.",
+    "  See adapters --json for other levels. Model support varies. Fanout requires a common level.",
     "  --prompt-file PATH reads the question from a file. Use - to read stdin.");
   if (t.flags.includes("--mode")) lines.push("  --mode pane|headless defaults to pane. --headless runs locally without --host, --keep or --no-wait. --keep retains successful panes.");
   lines.push("  --json prints structured results. -h and --help make no changes.", "", "Example", "  rex-agents " + t.example,

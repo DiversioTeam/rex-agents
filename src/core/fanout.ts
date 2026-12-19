@@ -1,3 +1,4 @@
+import { checkEffort } from "../adapters/helpers.js";
 import { randomBytes } from "node:crypto";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
@@ -19,6 +20,7 @@ function formatWorkerError(err: unknown, doRedact: boolean): string {
 }
 
 export interface FanoutOptions {
+  effort?: string;
   harnesses: readonly string[];
   prompt: string;
   mode?: "pane" | "headless";
@@ -50,6 +52,7 @@ export interface FanoutPeerOutcome {
 }
 
 export interface FanoutResult {
+  effort?: string;
   fanoutId: string;
   mode: "pane" | "headless";
   permissionProfile: PermissionProfile;
@@ -115,6 +118,7 @@ export async function fanoutPeers(
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
     }
+    checkEffort(ad, opts.effort);
     if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);
       if (!bin) {
@@ -148,6 +152,7 @@ export async function fanoutPeers(
           const res = await runHeadlessPeer(registry, {
             harness: h,
             cwd: targetCwd,
+            effort: opts.effort,
             prompt: opts.prompt,
             permissionProfile,
             subagentPolicy: subagents,
@@ -197,6 +202,7 @@ export async function fanoutPeers(
 
     return {
       fanoutId,
+      effort: opts.effort,
       mode: "headless",
       permissionProfile,
       keptPanes: [],
@@ -260,6 +266,7 @@ export async function fanoutPeers(
         harness: h,
         cwd: targetCwd,
         placement,
+        effort: opts.effort,
         permissionProfile,
         subagentPolicy: subagents,
         ephemeral: !opts.keepPanes,
@@ -456,6 +463,7 @@ export async function fanoutPeers(
 
   return {
     fanoutId,
+    effort: opts.effort,
     mode: "pane",
     permissionProfile,
     windowId: sharedWindowId,
