@@ -526,11 +526,25 @@ export function matchesPeerRequestTurn(text: string, requestId: string): boolean
   return false;
 }
 
+/** Pi scrolls by replacing the center of its full-width top rule. */
+export function piEditorFrame(lines: string[]) {
+  const solid = /^─{5,}$/;
+  const down = /^─+ ↓ \d+ more ─+$/;
+  const bottom = lines.map((line) => solid.test(line) || down.test(line)).lastIndexOf(true);
+  for (let top = bottom - 2; top >= 0; top--) {
+    const rule = lines[top]!;
+    if (rule.length !== lines[bottom]!.length) continue;
+    const piScroll = /^─+ ↑ \d+ more ─+$/.test(rule) ? rule : undefined;
+    if (piScroll || solid.test(rule)) return { top, bottom, piScroll, hiddenBelow: down.test(lines[bottom]!) };
+  }
+  return undefined;
+}
+
 /** Exclude completed peer questions above the current editor from dialog detection. */
-export function screenTail(screen: string, limit: number): string {
+export function screenTail(screen: string, limit: number, frameTop?: number): string {
   const lines = screen.split(/\r?\n/);
   const rules = lines.flatMap((line, i) => /^\s*─{5,}\s*$/.test(line) ? [i] : []);
-  const editorStart = rules.at(-2);
+  const editorStart = frameTop ?? rules.at(-2);
   if (editorStart !== undefined) {
     for (let i = editorStart - 1; i >= 0; i--) {
       if (/^\s*--- END PEER QUESTION \| request_id=[a-f0-9]{32} ---\s*$/.test(lines[i]!)) {
