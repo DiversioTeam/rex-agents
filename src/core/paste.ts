@@ -12,6 +12,7 @@ export function readComposer(screen: string, harness: string): { text: string; o
   // horizontal rules in the text can look like a new prompt or a border.
   if (harness === "pi") {
     const frame = piEditorFrame(lines);
+    if (frame?.hiddenBelow) return { text: "", outside: screen };
     if (!frame) return { text: screen.trim(), outside: screen };
     const { top, bottom, piScroll } = frame;
     return {

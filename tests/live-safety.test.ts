@@ -64,3 +64,12 @@ test("LIVE-1 post-paste rechecks ignore history above the masked editor", () => 
     assert.equal(piAdapter.classifyScreen(masked + "\nApprove tool").state, "dialog_blocked");
   }
 });
+
+test("LIVE-1 protect Pi drafts with content scrolled below the viewport", () => {
+  const bottom = "─".repeat(15) + " ↓ 4 more " + "─".repeat(15);
+  const top = bottom.replace("↓", "↑");
+  for (const border of [top, "─".repeat(40)]) {
+    const screen = [border, "draft", bottom].join("\n");
+    assert.equal(piAdapter.classifyScreen(screen).hasUnsentDraft, true);
+  }
+});

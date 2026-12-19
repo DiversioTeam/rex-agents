@@ -528,12 +528,14 @@ export function matchesPeerRequestTurn(text: string, requestId: string): boolean
 
 /** Pi scrolls by replacing the center of its full-width top rule. */
 export function piEditorFrame(lines: string[]) {
-  const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
+  const solid = /^─{5,}$/;
+  const down = /^─+ ↓ \d+ more ─+$/;
+  const bottom = lines.map((line) => solid.test(line) || down.test(line)).lastIndexOf(true);
   for (let top = bottom - 2; top >= 0; top--) {
     const rule = lines[top]!;
     if (rule.length !== lines[bottom]!.length) continue;
-    if (rule === lines[bottom]) return { top, bottom, piScroll: undefined };
-    if (/^─+ ↑ \d+ more ─+$/.test(rule)) return { top, bottom, piScroll: rule };
+    const piScroll = /^─+ ↑ \d+ more ─+$/.test(rule) ? rule : undefined;
+    if (piScroll || solid.test(rule)) return { top, bottom, piScroll, hiddenBelow: down.test(lines[bottom]!) };
   }
   return undefined;
 }
