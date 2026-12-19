@@ -20,10 +20,9 @@ SHA="$(awk -v archive="$ARCHIVE" '$2 == archive {print $1}' "$CHECKSUM_FILE")"
 mkdir -p "$(dirname "$OUT_RB")"
 cat > "$OUT_RB" <<RUBY
 class RexAgents < Formula
-  desc "Cross-harness peer discovery, messaging, spawning, and fan-out for AI coding agents in Rex"
+  desc "Discover, message, and launch coding agents in Rex"
   homepage "https://github.com/DiversioTeam/rex-agents"
   url "https://github.com/DiversioTeam/rex-agents/releases/download/v${VERSION}/${ARCHIVE}"
-  version "${VERSION}"
   sha256 "${SHA}"
   license "MIT"
 
