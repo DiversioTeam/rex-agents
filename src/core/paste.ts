@@ -44,6 +44,9 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
   }
   const pi = editor.match(/^\[paste #\d+ \+(\d+) lines\]$/);
   if (harness === "pi" && pi) return Number(pi[1]) === text.split("\n").length;
+  // Pi counts UTF-16 units, while Codex and Antigravity count code points.
+  const piChars = editor.match(/^\[paste #\d+ (\d+) chars\]$/);
+  if (harness === "pi" && piChars) return Number(piChars[1]) === text.length;
   const count = harness === "codex"
     ? editor.match(/^\[Pasted Content (\d+) chars\]$/)
     : harness === "agy" && editor.match(/^\[Pasted text #\d+ (\d+) chars\]$/);

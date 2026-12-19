@@ -246,3 +246,12 @@ test("PASTE-2 Pi exposes the scroll count in the top border of a short question"
     harness: "pi", text, before: "", capture: noScroll, recheck: noScroll, timeoutMs: 0,
   }), /Could not verify/);
 });
+
+test("PASTE-2 Pi counts characters on single-line paste badges", async () => {
+  const text = "α🐈 ".repeat(430);
+  const capture = () => "────────────────\n[paste #1 1720 chars]\n────────────────";
+  await confirmPaste({ harness: "pi", text, before: "", capture, recheck: capture, timeoutMs: 0 });
+  await assert.rejects(confirmPaste({
+    harness: "pi", text: text + "x", before: "", capture, recheck: capture, timeoutMs: 0,
+  }), /Could not verify/);
+});
