@@ -129,7 +129,7 @@ This exposes 11 typed tools (`list_agents`, `peek_agent`, `ask_agent`, `wait_req
 
 ### Verify your setup
 
-`doctor` probes the selected Rex server for paste support and checks the CLI commands for stdin and targeted Enter without touching a pane. Use `--host <label>` to check a configured host. The harness must also have a ready editor with bracketed paste enabled. If delivery reports a possible draft, inspect that pane before retrying. Check whether the request was sent before deciding whether to clear a draft or issue another ask. The CLI never resends it automatically.
+`doctor` probes the selected Rex server for paste support and checks the CLI commands for stdin and targeted Enter without touching a pane. Use `--host <label>` to check a configured host. The harness must also have a ready editor with bracketed paste enabled. If delivery reports a possible draft, inspect that pane before retrying. Check whether the request was sent before deciding whether to clear a draft or issue another ask. The CLI never resends it automatically. The legacy `--force-send` option cannot override an unsent draft.
 
 ```bash
 rex-agents doctor
