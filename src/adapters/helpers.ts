@@ -554,3 +554,12 @@ export function screenTail(screen: string, limit: number, frameTop?: number): st
   }
   return lines.slice(-limit).join("\n");
 }
+
+export function checkEffort(adapter: import("./types.js").HarnessAdapter, effort?: string): void {
+  if (effort === undefined) return;
+  const levels = adapter.capabilities.effortLevels;
+  if (!levels?.includes(effort)) {
+    const reason = levels?.length ? `choose ${levels.join(", ")}` : "this harness does not expose effort selection";
+    throw new Error(`Unsupported --effort for ${adapter.id}. ${reason}.`);
+  }
+}

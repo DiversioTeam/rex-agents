@@ -8,6 +8,8 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - A live lease and exact alias can route a request to a sibling worktree. Fresh sessions show a first-turn message and blocked startup dialogs include targeted cleanup instructions.
 - Interactive fanout warns before launching multiple write-capable peers. Explicit dangerous headless mode on OpenCode 1.4.0+ now uses its native permission flag unless overridden.
 - Headless Antigravity requests now fail on an empty answer and preserve the session ID for inspection.
+- Read the built-in `manual`, inspect per-command help offline and catch unsupported flags before sending a question.
+- New launches accept validated `--effort` levels. Local Pi supports `--write-dir` for direct text output with shell and ordinary write tools disabled.
 
 ## 0.4.0 - 2026-12-19
 

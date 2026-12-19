@@ -131,6 +131,7 @@ export const codexAdapter: HarnessAdapter = {
   aliases: ["openai-codex"],
   testedVersions: "0.177+",
   capabilities: {
+    effortLevels: ["low", "medium", "high", "xhigh"],
     interactiveTui: true,
     headlessExec: true,
     structuredTranscript: "jsonl",
@@ -475,6 +476,7 @@ export const codexAdapter: HarnessAdapter = {
       "-C",
       opts.cwd,
     ];
+    if (opts.effort) args.push("-c", `model_reasoning_effort="${opts.effort}"`);
     if (opts.model) args.push("-m", opts.model);
     let readOnlyEnforced = false;
     let dangerousModeApplied = false;
@@ -513,6 +515,7 @@ export const codexAdapter: HarnessAdapter = {
       "-C",
       opts.cwd,
     ];
+    if (opts.effort) args.push("-c", `model_reasoning_effort="${opts.effort}"`);
     if (opts.model) args.push("-m", opts.model);
     let readOnlyEnforced = false;
     let dangerousModeApplied = false;

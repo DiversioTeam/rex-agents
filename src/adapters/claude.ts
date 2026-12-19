@@ -107,6 +107,7 @@ export const claudeAdapter: HarnessAdapter = {
   aliases: ["claude-code"],
   testedVersions: "2.1.x",
   capabilities: {
+    effortLevels: ["low", "medium", "high", "xhigh", "max"],
     interactiveTui: true,
     headlessExec: true,
     structuredTranscript: "jsonl",
@@ -375,6 +376,7 @@ export const claudeAdapter: HarnessAdapter = {
     if (!bin) throw new Error("Claude Code (`claude`) binary not found");
     const sessionUuid = opts.sessionUuid ?? randomUUID();
     const args: string[] = [...bin.prefixArgs, "--session-id", sessionUuid];
+    if (opts.effort) args.push("--effort", opts.effort);
     if (opts.model) args.push("--model", opts.model);
 
     let readOnlyEnforced = false;
@@ -421,6 +423,7 @@ export const claudeAdapter: HarnessAdapter = {
 
     const args: string[] = [...bin.prefixArgs, "-p", "--output-format", "json"];
     if (opts.sessionUuid) args.push("--session-id", opts.sessionUuid);
+    if (opts.effort) args.push("--effort", opts.effort);
     if (opts.model) args.push("--model", opts.model);
 
     let readOnlyEnforced = false;

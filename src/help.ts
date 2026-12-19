@@ -1,0 +1,191 @@
+// Command help and option validation share this inventory. A flag with a
+// missing value should never silently turn the next word into a question.
+const host = "--host --server -H";
+const scope = host + " --cwd -c --allow-cross-repo";
+const sessions = "--session -s";
+const permissions = "--read-only --allow-actions --dangerous --subagents";
+const prompt = scope + " " + permissions + " --wait --prompt-file --effort --write-dir";
+const mode = "--mode --headless --keep";
+const raw = "--raw-unredacted";
+
+interface Topic {
+  usage: string;
+  summary: string;
+  flags: string;
+  example: string;
+  details?: string;
+}
+
+const topics: Record<string, Topic> = {
+  doctor: { usage: "doctor", flags: host, summary: "Check Rex, pane delivery, local harnesses and skills without typing.",
+    example: "doctor --json", details: "Exit 1 if Rex or pane delivery is unavailable. Missing optional harnesses are listed separately." },
+  adapters: { usage: "adapters", flags: "", summary: "Inspect installed harnesses and permission capabilities.",
+    example: "adapters --json" },
+  hosts: { usage: "hosts", flags: "", summary: "List configured Rex endpoints and the local server.", example: "hosts --json" },
+  list: { usage: "list", flags: scope + " " + sessions + " --harness --idle-only",
+    summary: "Find peers in this repository and sibling worktrees across sessions.",
+    example: "list --idle-only --json", details: "Only list accepts --host all. Check hostErrors for partial results." },
+  peek: { usage: "peek <target>", flags: scope + " " + sessions + " --turns --search --allow-screen " + raw,
+    summary: "Read recent turns without sending input.", example: 'peek @reviewer --turns 4 --search "tests|risk"',
+    details: "Defaults to six turns. Local screen fallback requires --allow-screen. Remote captures are advisory." },
+  ask: { usage: "ask <target|new:harness> <question|->", flags: prompt + " " + mode + " " + sessions +
+      " --model --no-wait --wait-idle --max-depth --allow-privileged-target " + raw,
+    summary: "Ask a running peer or start a new one for a question.",
+    example: 'ask new:claude --headless --read-only --cwd . --model sonnet "Review the tests"',
+    details: [
+      "New launches only: --model, --effort and mode selection. Pane mode is the default. New peers are read-only by default.",
+      "Existing targets: use @alias, block ID or an unambiguous label. --cwd narrows discovery. --session, --wait-idle (120s), --max-depth and --allow-privileged-target apply here.",
+      "Unleased targets default to read-only. A request cannot change an existing process's startup permissions.",
+      "Use --no-wait for a pane request ID. Exit 1 on failed, timed_out or blocked. Check status even on exit 0.",
+    ].join("\n") },
+  spawn: { usage: "spawn <harness> [question|-]", flags: prompt + " --model --as --alias --session --window --split --ratio --ephemeral --focus",
+    summary: "Open a persistent, unfocused pane with an optional first question.",
+    example: "spawn codex --as @reviewer --cwd . --read-only",
+    details: "Default permissions may allow writes and prompt for approval. Use --window or --split right|left|above|below. A split requires the caller pane. --ratio is the new pane percentage. --ephemeral marks the lease. Close it explicitly." },
+  fanout: { usage: "fanout --harnesses <ids> <question|->", flags: prompt + " " + mode + " --harnesses --harness " + raw,
+    summary: "Ask several harnesses concurrently and collect per-peer results.",
+    example: 'fanout --harnesses claude,codex,pi --headless --json "List risks"',
+    details: "Comma-separated IDs. Defaults to read-only panes. Progress goes to stderr. Exit 1 if all fail. On partial success inspect results[].ok, status and keptPanes." },
+  wait: { usage: "wait <request_id>", flags: host + " --for --wait " + raw,
+    summary: "Resume a delivered request without sending it again.", example: "wait REQUEST_ID --for 180 --json",
+    details: "Default wait is 180s. The saved host controls routing. Exit 1 on failed, timed_out or blocked." },
+  result: { usage: "result <request_id>", flags: raw, summary: "Read the saved result without waiting.",
+    example: "result REQUEST_ID --json", details: "Exit 0 means the record was read. Inspect status to determine success." },
+  alias: { usage: "alias <list|set @name [target|self]|rm @name>", flags: host,
+    summary: "Manage names on one Rex server.", example: "alias set @reviewer block:ID",
+    details: "Defaults to list. Setting an alias without a target uses the current local pane. Aliasing never grants ownership." },
+  leases: { usage: "leases", flags: host, summary: "List active leases for the selected server.", example: "leases --json" },
+  close: { usage: "close <@alias|block:ID ...|--mine>", flags: host + " --mine --include-needs-human",
+    summary: "Close only leased panes after checking ownership.", example: "close block:ID --include-needs-human",
+    details: "Prefer exact IDs. --mine selects this caller's leases. Inspect skipped even on exit 0. Only include a blocked pane after inspecting it." },
+  setup: { usage: "setup", flags: "--dry-run --force", summary: "Refresh managed skill copies.",
+    example: "setup --dry-run", details: "By default leaves unmanaged directories untouched. --force can replace them." },
+  status: { usage: "status", flags: "", summary: "Inspect the installed skills and Pi integration.", example: "status --json" },
+  remove: { usage: "remove", flags: "--dry-run", summary: "Remove managed skill copies.", example: "remove --dry-run" },
+  mcp: { usage: "mcp", flags: host + " --print-config", summary: "Run the stdio MCP server or print client configuration.",
+    example: "mcp --print-config", details: "Without --print-config the command reads JSON-RPC requests until EOF." },
+  "register-session": { usage: "register-session --session-id <id> --harness <id>", flags: "--session-id --harness --transcript --cwd",
+    summary: "Register the current pane from a harness hook.", example: "register-session --session-id ID --harness pi" },
+};
+
+const guide = [
+  "QUICK START",
+  "Check rex-agents doctor and rex-agents adapters --json. Read installed capabilities before choosing flags.",
+  "One unattended job uses a fresh local process. It needs no Rex pane and may use model credits.",
+  '  printf "%s\\n" "Summarize the tests" | rex-agents ask new:codex --headless --read-only - --json',
+  "For multiple turns keep the pane and use its alias.",
+  "  rex-agents spawn claude --read-only --as @reviewer",
+  '  rex-agents ask @reviewer "What is missing?" --json',
+  '  rex-agents ask @reviewer "Which test first?" --json',
+  "  rex-agents close @reviewer",
+  "For parallel results inspect every worker, including failures.",
+  '  rex-agents fanout --harnesses claude,codex --headless --json "List risks"',
+  "",
+  "INPUT AND SCOPE",
+  "Pass a question as text, - for stdin, or --prompt-file PATH. For literal text beginning with a flag use -- before the text.",
+  "Use stdin for sensitive prompts. Pane delivery sends JSON over stdin. Some headless adapters put prompts in their process arguments.",
+  "Use --cwd inside the current checkout. Pass a specific --host and remote --cwd for remote panes. --allow-cross-repo explicitly broadens scope.",
+  "OUTPUT AND EFFORT",
+  "Choose --effort on spawn, ask new: or fanout. Inspect adapters --json for supported levels.",
+  "Pi can save text in one existing local folder. Start separate processes for separate output folders.",
+  '  rex-agents ask new:pi --headless --write-dir ./out --effort high "Use write_output to save summary.md"',
+  "This disables other extensions, MCP, shell, edit and ordinary write tools. File reads and normal harness state remain available.",
+  "Claude, Codex, Antigravity, Pi, OpenCode and Aider accept --model on new launches. Use the installed harness's own model ID.",
+  "",
+  "WAITING AND RECOVERY",
+  "Read status and requestId in JSON. For running or delivered use rex-agents wait REQUEST_ID. Use result for a saved answer.",
+  "Never confirm a dialog automatically. Inspect any possible draft before retrying. Failed submission is never replayed.",
+  "For a blocked startup inspect the pane, then close the exact lease with rex-agents close block:ID --include-needs-human.",
+  "Use --headless for a new local one-shot job if an interactive startup requires trust.",
+].join("\n");
+
+function topicFor(name: string): Topic {
+  if (!Object.hasOwn(topics, name)) throw new Error('Unknown subcommand "' + name + '". Run rex-agents --help.');
+  return topics[name]!;
+}
+
+export function validateFlags(name: string, values: Map<string,string>, booleans: Set<string>, valueFlags: Set<string>) {
+  const allowed = new Set(topicFor(name).flags.split(" ").concat("--json"));
+  for (const flag of [...values.keys(), ...booleans]) {
+    if (!allowed.has(flag)) throw new Error("Flag " + flag + " is not supported by `" + name + "`. See rex-agents " + name + " --help.");
+    if (values.has(flag) !== valueFlags.has(flag)) throw new Error("Unexpected value for " + flag);
+  }
+}
+
+// The same list that validates input selects the option rows for each topic.
+const options: Record<string, [string, string]> = {
+  "--json": ["--json", "Write a structured result to stdout."],
+  "--host": ["--host, -H, --server LABEL", "Choose a Rex server. Defaults to local."],
+  "--cwd": ["--cwd, -c DIR", "Launch here or narrow discovery. Defaults to the current directory."],
+  "--session": ["--session, -s ID", "Restrict discovery to a session. Default all for discovery, caller for spawn."],
+  "--allow-cross-repo": ["--allow-cross-repo", "Expand scope beyond the current repository. Requires authorization."],
+  "--harness": ["--harness ID", "Select a harness by its adapter ID."],
+  "--harnesses": ["--harnesses IDS", "Comma-separated list of peer harnesses."],
+  "--idle-only": ["--idle-only", "Hide busy and blocked peers."],
+  "--turns": ["--turns N", "Show up to N matching turns. Default 6."],
+  "--search": ["--search REGEX", "Filter turns by a case-insensitive regular expression."],
+  "--allow-screen": ["--allow-screen", "Allow an unverified screen excerpt when no log is available."],
+  "--raw-unredacted": ["--raw-unredacted", "Disable secret redaction. Avoid in shared logs."],
+  "--model": ["--model ID", "Choose the new peer's model. Default is the harness setting."],
+  "--effort": ["--effort LEVEL", "Set reasoning effort at launch. See adapters --json for levels."],
+  "--write-dir": ["--write-dir DIR", "Local Pi only. Save direct text files in one existing folder."],
+  "--read-only": ["--read-only", "Ask for inspection only. See adapters for enforcement."],
+  "--allow-actions": ["--allow-actions", "Allow ordinary actions, subject to harness permissions."],
+  "--dangerous": ["--dangerous", "New peers only. Requires explicit approval of the harness flags."],
+  "--subagents": ["--subagents POLICY", "Choose allow (default), encourage or forbid."],
+  "--wait": ["--wait TIME", "Reply window. Default 240s. Accepts seconds, ms, s or m."],
+  "--for": ["--for, --wait TIME", "Resume for up to TIME. Default 180s."],
+  "--wait-idle": ["--wait-idle TIME", "Wait for an existing peer to become idle. Default 120s."],
+  "--mode": ["--mode MODE", "Choose pane (default) or headless."],
+  "--headless": ["--headless", "Run locally without a pane. Incompatible with --host or --keep."],
+  "--keep": ["--keep", "Preserve successful new panes after the reply."],
+  "--no-wait": ["--no-wait", "Return after pane delivery. Resume with wait."],
+  "--prompt-file": ["--prompt-file PATH", "Read the question from a file. Use positional - for stdin."],
+  "--max-depth": ["--max-depth N", "Set the recursion limit. Default 1 unless configured."],
+  "--allow-privileged-target": ["--allow-privileged-target", "Allow actions on a privileged, unleased target."],
+  "--as": ["--as, --alias @NAME", "Bind a server-scoped alias when ready."],
+  "--window": ["--window NAME", "Set the name of a new tab."],
+  "--split": ["--split SIDE", "Split right, left, above or below the caller."],
+  "--ratio": ["--ratio PERCENT", "Choose the new split's share of the pane."],
+  "--ephemeral": ["--ephemeral", "Mark the lease temporary. Close explicitly."],
+  "--focus": ["--focus", "Select the new pane."],
+  "--mine": ["--mine", "Limit cleanup to leases created by the current caller."],
+  "--include-needs-human": ["--include-needs-human", "Include blocked leases after inspection."],
+  "--dry-run": ["--dry-run", "Preview changes without writing."],
+  "--force": ["--force", "Replace even unmanaged skill directories."],
+  "--print-config": ["--print-config", "Print MCP settings and exit."],
+  "--session-id": ["--session-id ID", "Identify the exact harness session."],
+  "--transcript": ["--transcript PATH", "Register a structured transcript file."],
+};
+
+function describe(name: string) {
+  const t = topicFor(name);
+  const lines = ["rex-agents " + t.usage, t.summary, t.details, "", "Options"];
+  for (const flag of t.flags.split(" ").concat("--json")) {
+    if (name === "wait" && flag === "--wait") continue;
+    const item = options[flag];
+    if (item) lines.push("  " + item[0].padEnd(30) + item[1]);
+  }
+  lines.push("  " + "-h, --help".padEnd(30) + "Print this page without taking action.");
+  if (t.flags.includes("--subagents")) lines.push("",
+    "Choose one permission option. --write-dir disables shell, ordinary write, edit, MCP and other extensions.",
+    "Use separate local Pi launches for separate output directories. Fanout needs one common effort level.");
+  lines.push("", "Example", "  rex-agents " + t.example, "",
+    "Exit 0 on success, 1 on usage or command errors, 2 on Rex sandbox denial.");
+  return lines.filter((s) => s !== undefined).join("\n");
+}
+
+export function help(topic?: string, manual = false): string {
+  if (topic && !["--help", "-h"].includes(topic)) {
+    if (topic === "manual" || topic === "help") return "rex-agents manual [command]\nRead the offline guide or a single command.\nExample: rex-agents manual ask";
+    if (topic === "version") return "rex-agents version\nPrint the installed version.";
+    return describe(topic);
+  }
+  const names = Object.keys(topics);
+  if (manual) return [guide, ...names.map(describe)].join("\n\n");
+  return ["rex-agents — Work with coding agents in Rex", "", "Start with doctor and adapters. Use ask new:codex --headless for one job or spawn for follow-ups.",
+    "", ...names.map((n) => "  " + n.padEnd(18) + topics[n]!.summary), "",
+    "  version           Print the installed version.",
+    "  manual [command]  Read the offline guide. Search with rex-agents manual | less.",
+    "  help <command>    Show flags, defaults and examples. Also accepts COMMAND --help."].join("\n");
+}
