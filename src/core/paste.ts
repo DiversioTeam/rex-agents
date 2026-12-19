@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 // Use only the current editor. A previous turn or a paste badge in scrollback
 // must never authorize Enter. Pi has a ruled editor without a prompt glyph.
-export function readComposer(screen: string, harness: string): { text: string; outside: string } {
+export function readComposer(screen: string, harness: string): { text: string; outside: string; piScroll?: string } {
   const lines = screen.trimEnd().split(/\r?\n/);
   const glyph = harness === "claude" ? /^❯/ : harness === "codex" ? /^›/
     : harness === "agy" ? /^>/ : /^(?:ask|architect|code)?>/i;
@@ -11,7 +11,8 @@ export function readComposer(screen: string, harness: string): { text: string; o
   // horizontal rules in the text can look like a new prompt or a border.
   const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
   for (let top = bottom - 2; top >= 0; top--) {
-    if (lines[top] !== lines[bottom]) continue;
+    const piScroll = harness === "pi" ? lines[top]!.match(/^─+ ↑ \d+ more ─+$/)?.[0] : undefined;
+    if (!piScroll && lines[top] !== lines[bottom]) continue;
     const rows = lines.slice(top + 1, bottom);
     if (harness !== "pi") {
       if (!glyph.test(rows[0]!)) continue;
@@ -19,6 +20,7 @@ export function readComposer(screen: string, harness: string): { text: string; o
     }
     return {
       text: rows.join("\n"),
+      piScroll,
       outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
     };
   }
@@ -32,7 +34,7 @@ export function readComposer(screen: string, harness: string): { text: string; o
   return { text: screen.trim(), outside: screen };
 }
 
-function matchesPaste(editor: string, text: string, harness: string): boolean {
+function matchesPaste(editor: string, text: string, harness: string, piScroll?: string): boolean {
   // A collapsed bracketed paste appears as one chip. Match the entire editor
   // and verify the count, including the harness-specific treatment of newlines.
   const badge = editor.match(/^\[Pasted text #\d+ \+(\d+) lines?\]$/);
@@ -49,20 +51,19 @@ function matchesPaste(editor: string, text: string, harness: string): boolean {
 
   const expected = text.replace(/\r\n/g, "\n");
   if (editor === expected) return true;
-  if (harness !== "codex" && harness !== "agy") return false;
+  const hasGutter = harness === "codex" || harness === "agy";
 
-  // These editors indent continuation rows by two columns. Match from
+  // Codex and Antigravity indent continuation rows by two columns. Match from
   // the end so a clipped first row cannot hide edits in the visible suffix.
   const rows = editor.split("\n");
-  const clipped = harness === "agy" ? /^↑ \d+ more lines?$/.test(rows[0]!) : / +↑$/.test(rows[0]!);
-  if (clipped) {
-    if (harness === "agy") rows.shift();
-    else rows[0] = rows[0]!.replace(/ +↑$/, "");
-  }
+  const agyScroll = harness === "agy" && /^↑ \d+ more lines?$/.test(rows[0]!);
+  const codexScroll = harness === "codex" && / +↑$/.test(rows[0]!);
+  if (agyScroll) rows.shift();
+  if (codexScroll) rows[0] = rows[0]!.replace(/ +↑$/, "");
   let end = expected.length;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    const gutter = i > 0 || (clipped && harness === "agy");
+    const gutter = hasGutter && (i > 0 || agyScroll);
     if (gutter && row && !row.startsWith("  ")) return false;
     const content = gutter ? row.slice(2) : row;
     if (!expected.endsWith(content, end)) return false;
@@ -74,7 +75,7 @@ function matchesPaste(editor: string, text: string, harness: string): boolean {
     else if (!content || !rows[i - 1]) return false;
     else if (expected[end - 1] === " ") end--;
   }
-  if (!clipped) return end === 0;
+  if (!agyScroll && !codexScroll && !piScroll) return end === 0;
   const marker = expected.match(/--- END PEER QUESTION \| request_id=[a-f0-9]+ ---$/)?.[0];
   return Boolean(marker && end <= expected.length - marker.length);
 }
@@ -90,11 +91,12 @@ export async function confirmPaste(opts: {
   const before = readComposer(opts.before, opts.harness).text;
   const deadline = Date.now() + (opts.timeoutMs ?? 2000);
   do {
-    const editor = readComposer(opts.capture(), opts.harness).text;
-    if (editor !== before && matchesPaste(editor, opts.text, opts.harness)) {
+    const { text: editor, piScroll } = readComposer(opts.capture(), opts.harness);
+    if (editor !== before && matchesPaste(editor, opts.text, opts.harness, piScroll)) {
       // Check live identity, scope, OSC and dialogs again, with a final capture
       // after those probes. A user edit in the meantime cancels submission.
-      if (readComposer(opts.recheck(), opts.harness).text !== editor) {
+      const final = readComposer(opts.recheck(), opts.harness);
+      if (final.text !== editor || final.piScroll !== piScroll) {
         throw new Error("Composer changed after paste");
       }
       return;

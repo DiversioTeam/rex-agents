@@ -24,7 +24,7 @@ local-ci run --no-github
 
 ## Live pane delivery
 
-Run the whole snapshot gate with a trusted working directory where the installed harnesses can start without onboarding. This opt-in test makes two real model requests per installed built-in harness. It creates a private Rex session, uses a separate lease directory, passes test text over stdin and checks the matching user turns locally. Only the newly created leases are closed. No browser or port is involved.
+Run the whole snapshot gate with a trusted working directory where the installed harnesses can start without onboarding. This opt-in test makes three real model requests per installed built-in harness. It creates a private Rex session, uses a separate lease directory, passes test text over stdin and checks the matching user turns locally. Only the newly created leases are closed. No browser or port is involved.
 
 ```bash
 df -h .

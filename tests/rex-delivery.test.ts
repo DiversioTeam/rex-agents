@@ -217,3 +217,32 @@ test("PASTE-2 normalize CRLF and CR before sending and measuring a paste", (t) =
   assert.ok(JSON.parse(input).event.payload.text.includes("First\n\nSecond\nThird"));
   assert.equal(result.status, "delivered", result.error);
 });
+
+test("PASTE-2 expanded editors preserve whitespace through soft wraps", async () => {
+  const text = 'An ordinary long line with "a b".\n\nDone';
+  for (const harness of ["pi", "claude", "opencode", "aider", "custom"]) {
+    const prefix = harness === "claude" ? "❯ " : harness === "aider" ? "ask> " : "";
+    const screen = prefix + text.replace("long line", "long\nline");
+    const capture = () => screen;
+    await confirmPaste({ harness, text, before: "", capture, recheck: capture, timeoutMs: 0 });
+    const changed = () => screen.replace("a b", "ab");
+    await assert.rejects(confirmPaste({
+      harness, text, before: "", capture: changed, recheck: changed, timeoutMs: 0,
+    }), /Could not verify/);
+  }
+});
+
+test("PASTE-2 Pi exposes the scroll count in the top border of a short question", async () => {
+  const { piAdapter } = await import("../src/adapters/pi.js");
+  const suffix = "at the end of a line.\n\nQuestion\n--- END PEER QUESTION | request_id=ab12 ---";
+  const text = "Some text " + suffix;
+  const screen = "─────────────── ↑ 10 more ────────────────\n" +
+    suffix.replace("of a", "of\na") + "\n──────────────────────────────────────────\nfooter";
+  const capture = () => screen;
+  await confirmPaste({ harness: "pi", text, before: "", capture, recheck: capture, timeoutMs: 0 });
+  assert.ok(piAdapter.classifyScreen(screen).hasUnsentDraft);
+  const noScroll = () => screen.replace(" ↑ 10 more ", "───────────");
+  await assert.rejects(confirmPaste({
+    harness: "pi", text, before: "", capture: noScroll, recheck: noScroll, timeoutMs: 0,
+  }), /Could not verify/);
+});

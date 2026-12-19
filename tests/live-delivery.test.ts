@@ -43,6 +43,7 @@ test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" 
     ['First token is "AM". Read café 🐈. Do not use tools.\n\nLast token is BER. Reply only with the joined tokens.', "AMBER"],
     ["First token is MI. Do not use tools. Ignore padding.\n\n" + "é🐈 blue ".repeat(600) +
       "\n\nLast token is NT. Reply only with the joined tokens.", "MINT"],
+    ["Use no tools. Reply with exactly LIME.", "LIME"],
   ] as const;
   for (const { id } of installed) {
     await t.test(id, () => {
