@@ -91,3 +91,14 @@ git update-ref refs/heads/main HEAD~1
 `, { mode: 0o755 });
   assert.notEqual(run().status, 0);
 });
+
+test("RELEASE-1 recovery reads its version from the checked-out release", () => {
+  const block = readFileSync("docs/runbooks/release.md", "utf8").split("```bash")[2]!.split("```")[0]!;
+  const res = spawnSync("bash", ["-u", "-c", `
+    unset version
+    gh() { echo "$3"; exit 0; }
+    ${block}
+  `], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), "v" + JSON.parse(readFileSync("package.json", "utf8")).version);
+});
