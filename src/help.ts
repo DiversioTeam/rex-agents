@@ -112,27 +112,65 @@ export function validateFlags(name: string, values: Map<string,string>, booleans
   }
 }
 
+// The same list that validates input selects the option rows for each topic.
+const options: Record<string, [string, string]> = {
+  "--json": ["--json", "Write a structured result to stdout."],
+  "--host": ["--host, -H, --server LABEL", "Choose a Rex server. Defaults to local."],
+  "--cwd": ["--cwd, -c DIR", "Launch here or narrow discovery. Defaults to the current directory."],
+  "--session": ["--session, -s ID", "Restrict discovery to a session. Default all for discovery, caller for spawn."],
+  "--allow-cross-repo": ["--allow-cross-repo", "Expand scope beyond the current repository. Requires authorization."],
+  "--harness": ["--harness ID", "Select a harness by its adapter ID."],
+  "--harnesses": ["--harnesses IDS", "Comma-separated list of peer harnesses."],
+  "--idle-only": ["--idle-only", "Hide busy and blocked peers."],
+  "--turns": ["--turns N", "Show up to N matching turns. Default 6."],
+  "--search": ["--search REGEX", "Filter turns by a case-insensitive regular expression."],
+  "--allow-screen": ["--allow-screen", "Allow an unverified screen excerpt when no log is available."],
+  "--raw-unredacted": ["--raw-unredacted", "Disable secret redaction. Avoid in shared logs."],
+  "--model": ["--model ID", "Choose the new peer's model. Default is the harness setting."],
+  "--effort": ["--effort LEVEL", "Set reasoning effort at launch. See adapters --json for levels."],
+  "--write-dir": ["--write-dir DIR", "Local Pi only. Save direct text files in one existing folder."],
+  "--read-only": ["--read-only", "Ask for inspection only. See adapters for enforcement."],
+  "--allow-actions": ["--allow-actions", "Allow ordinary actions, subject to harness permissions."],
+  "--dangerous": ["--dangerous", "New peers only. Requires explicit approval of the harness flags."],
+  "--subagents": ["--subagents POLICY", "Choose allow (default), encourage or forbid."],
+  "--wait": ["--wait TIME", "Reply window. Default 240s. Accepts seconds, ms, s or m."],
+  "--for": ["--for, --wait TIME", "Resume for up to TIME. Default 180s."],
+  "--wait-idle": ["--wait-idle TIME", "Wait for an existing peer to become idle. Default 120s."],
+  "--mode": ["--mode MODE", "Choose pane (default) or headless."],
+  "--headless": ["--headless", "Run locally without a pane. Incompatible with --host or --keep."],
+  "--keep": ["--keep", "Preserve successful new panes after the reply."],
+  "--no-wait": ["--no-wait", "Return after pane delivery. Resume with wait."],
+  "--prompt-file": ["--prompt-file PATH", "Read the question from a file. Use positional - for stdin."],
+  "--max-depth": ["--max-depth N", "Set the recursion limit. Default 1 unless configured."],
+  "--allow-privileged-target": ["--allow-privileged-target", "Allow actions on a privileged, unleased target."],
+  "--as": ["--as, --alias @NAME", "Bind a server-scoped alias when ready."],
+  "--window": ["--window NAME", "Set the name of a new tab."],
+  "--split": ["--split SIDE", "Split right, left, above or below the caller."],
+  "--ratio": ["--ratio PERCENT", "Choose the new split's share of the pane."],
+  "--ephemeral": ["--ephemeral", "Mark the lease temporary. Close explicitly."],
+  "--focus": ["--focus", "Select the new pane."],
+  "--mine": ["--mine", "Limit cleanup to leases created by the current caller."],
+  "--include-needs-human": ["--include-needs-human", "Include blocked leases after inspection."],
+  "--dry-run": ["--dry-run", "Preview changes without writing."],
+  "--force": ["--force", "Replace even unmanaged skill directories."],
+  "--print-config": ["--print-config", "Print MCP settings and exit."],
+  "--session-id": ["--session-id ID", "Identify the exact harness session."],
+  "--transcript": ["--transcript PATH", "Register a structured transcript file."],
+};
+
 function describe(name: string) {
   const t = topicFor(name);
-  const lines = ["rex-agents " + t.usage, t.summary, t.details, "", "Options", "  " + t.flags + " --json"];
-  if (t.flags.includes("--host")) lines.push("  --host LABEL (also --server or -H) selects one server. Default local.");
-  if (t.flags.includes("--cwd")) lines.push("  --cwd DIR sets a launch directory or narrows a search. Default current directory.");
-  if (t.flags.includes("--subagents")) lines.push(
-    "  --read-only, --allow-actions and --dangerous are mutually exclusive. Inspect adapters for enforcement.",
-    "  --subagents allow|encourage|forbid defaults to allow. --wait defaults to 240s.",
-    "  --write-dir DIR permits one local Pi launch to save visible text files directly inside an existing directory.",
-    "  Pi reads remain available. Shell, edit, unrestricted write, other extensions and MCP are disabled.",
-    "  Use separate launches for separate folders. Do not combine with another permission option or --host.",
-    "  --effort LEVEL sets reasoning on launch. Claude, Codex, Antigravity and Pi accept low, medium and high.",
-    "  See adapters --json for other levels. Model support varies. Fanout requires a common level.",
-    "  --prompt-file PATH reads the question from a file. Use - to read stdin.");
-  if (t.flags.includes("--mode")) lines.push("  --mode pane|headless defaults to pane. --headless runs locally without --host, --keep or --no-wait. --keep retains successful panes.");
-  if (t.flags.includes("--model")) lines.push("  --model ID sets the model at launch. Default is the harness setting.");
-  if (t.flags.includes("--session")) lines.push("  --session ID selects a session. Discovery defaults to all, spawn to the caller.");
-  if (t.flags.includes("--allow-cross-repo")) lines.push("  --allow-cross-repo expands scope. Use only for an explicitly authorized target.");
-  if (t.flags.includes("--raw-unredacted")) lines.push("  --raw-unredacted disables secret redaction. Avoid in shared logs.");
-  if (t.flags.includes("--dry-run")) lines.push("  --dry-run previews changes without writing.");
-  lines.push("  --json prints structured results. -h and --help make no changes.", "", "Example", "  rex-agents " + t.example,
+  const lines = ["rex-agents " + t.usage, t.summary, t.details, "", "Options"];
+  for (const flag of t.flags.split(" ").concat("--json")) {
+    if (name === "wait" && flag === "--wait") continue;
+    const item = options[flag];
+    if (item) lines.push("  " + item[0].padEnd(30) + item[1]);
+  }
+  lines.push("  " + "-h, --help".padEnd(30) + "Print this page without taking action.");
+  if (t.flags.includes("--subagents")) lines.push("",
+    "Choose one permission option. --write-dir disables shell, ordinary write, edit, MCP and other extensions.",
+    "Use separate local Pi launches for separate output directories. Fanout needs one common effort level.");
+  lines.push("", "Example", "  rex-agents " + t.example, "",
     "Exit 0 on success, 1 on usage or command errors, 2 on Rex sandbox denial.");
   return lines.filter((s) => s !== undefined).join("\n");
 }
