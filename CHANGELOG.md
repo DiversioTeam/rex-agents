@@ -2,6 +2,10 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
+## Unreleased
+
+- Headless Antigravity requests now fail on an empty answer and preserve the session ID for inspection.
+
 ## 0.4.0 - 2026-12-19
 
 ### Fixed
