@@ -904,6 +904,7 @@ async function main(): Promise<void> {
         defaultProfile: "read-only",
       });
 
+      const progress = new Set<string>();
       const res = await fanoutPeers(mode === "headless" ? (null as unknown as CliRexClient) : getRex(), registry, {
         harnesses,
         prompt,
@@ -916,6 +917,7 @@ async function main(): Promise<void> {
         timeoutMs: parseSecondsToMs(flags.values.get("--wait"), 240_000),
         redact: !flags.booleans.has("--raw-unredacted"),
         onProgress: (line) => {
+          progress.add(line);
           process.stderr.write(`[rex-agents fanout] ${line}\n`);
         },
       });
@@ -923,7 +925,7 @@ async function main(): Promise<void> {
       if (jsonOut) {
         console.log(JSON.stringify(res, null, 2));
       } else {
-        if (res.advisory) {
+        if (res.advisory && !progress.has(res.advisory)) {
           console.error(`Note: ${res.advisory}`);
         }
         for (const r of res.results) {

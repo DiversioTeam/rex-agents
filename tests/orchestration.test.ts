@@ -1045,3 +1045,46 @@ test("PEER-2 only live leased aliases can cross sibling worktrees", async (t) =>
   await deny();
   assert.equal(sends, 2);
 });
+
+test("PEER-5 fanout emits its write advisory before the first launch", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "advisory-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const rex = new FakeRexClient();
+  const messages: string[] = [];
+  rex.openWindow = () => { messages.push("opening"); throw Error("fixture stops before launch"); };
+  const res = await fanoutPeers(rex, new AdapterRegistry(undefined, { loadUserDeclarative: false }), {
+    harnesses: ["claude", "claude"], prompt: "test", permissionProfile: "default",
+    env: { ...process.env, REX_AGENTS_STATE_DIR: tmp, CLAUDE_CLI_PATH: process.execPath },
+    onProgress: (m) => messages.push(m),
+  });
+  assert.match(messages[0]!, /permission prompt/i);
+  assert.equal(messages[0], res.advisory);
+  assert.equal(messages[1], "opening");
+});
+
+test("PEER-5 late Pi shutdown keeps the replacement registration active", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "pi-reload-"));
+  const old = process.env;
+  const tty = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+  const load = () => {
+    const events = new Map<string, (data: unknown, ctx: { mode: string; sessionManager: { getSessionId: () => string } }) => unknown>();
+    rexAgentsPiExtension({ on: (key, fn) => { events.set(key, fn); } });
+    return (key: string, id: string) => events.get(key)!({}, { mode: "tui", sessionManager: { getSessionId: () => id } });
+  };
+  try {
+    process.env = { ...old, REX_BLOCK: "block:reload", REX_AGENTS_STATE_DIR: tmp };
+    Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+    const previous = load();
+    const next = load();
+    next("session_start", "new");
+    previous("session_shutdown", "old");
+    next("agent_end", "updated");
+    previous("agent_end", "old");
+    assert.equal(readPaneRegistration("block:reload")?.sessionId, "updated");
+  } finally {
+    if (tty) Object.defineProperty(process.stdout, "isTTY", tty);
+    else Reflect.deleteProperty(process.stdout, "isTTY");
+    process.env = old;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
