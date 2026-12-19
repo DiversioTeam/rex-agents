@@ -64,3 +64,25 @@ test("PEER-4 blocked startup gives targeted cleanup and local read-only recovery
     assert.match(message, /ask new:agy .*--headless .*--read-only/);
   }
 });
+
+test("PEER-5 only explicitly dangerous OpenCode headless launches on supported versions use the default", async (t) => {
+  const { opencodeAdapter } = await import("../src/adapters/opencode.js");
+  const dir = mkdtempSync(join(tmpdir(), "oc-version-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "opencode");
+  const flags = (version: string, extra = {}, profile: "dangerous" | "default" = "dangerous") => {
+    writeFileSync(bin, "#!/bin/sh\necho " + version + "\n", { mode: 0o755 });
+    return opencodeAdapter.buildHeadlessExec!({
+      permissionProfile: profile, subagentPolicy: "allow", cwd: dir, prompt: "test",
+      env: { OPENCODE_CLI_PATH: bin, XDG_CONFIG_HOME: dir, ...extra },
+    }).dangerousFlagsUsed;
+  };
+  const current = ["--dangerously-skip-permissions"];
+  assert.deepEqual(flags("1.3.9"), []);
+  assert.deepEqual(flags("1.4.0-rc.1"), []);
+  assert.deepEqual(flags("unknown"), []);
+  assert.deepEqual(flags("1.4.0"), current);
+  assert.deepEqual(flags("v2.0.1"), current);
+  assert.deepEqual(flags("1.4.0", { REX_AGENTS_DANGEROUS_ARGS_OPENCODE: "--custom" }), ["--custom"]);
+  assert.deepEqual(flags("1.4.0", {}, "default"), []);
+});

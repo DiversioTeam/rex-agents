@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
+  compareSemverDesc,
   isSshForeground,
   matchesActiveBinaryOverride,
   matchProcessInHierarchy,
@@ -43,7 +45,7 @@ export const opencodeAdapter: HarnessAdapter = {
       interactiveFlags: [],
       headlessFlags: [],
       summary:
-        "No universal CLI bypass flag; uses OpenCode permission config or user override (`REX_AGENTS_DANGEROUS_ARGS_OPENCODE`).",
+        "Headless OpenCode 1.4.0+ uses --dangerously-skip-permissions. Older or unknown versions and interactive panes use config or an override.",
       envOverrideVar: "REX_AGENTS_DANGEROUS_ARGS_OPENCODE",
     },
     subagents: {
@@ -167,9 +169,18 @@ export const opencodeAdapter: HarnessAdapter = {
         defaultFlags: this.capabilities.dangerousMode?.headlessFlags ?? [],
         env: opts.env,
       });
-      args.push(...resolved.flags);
       dangerousFlagsUsed = resolved.flags;
-      dangerousModeApplied = resolved.flags.length > 0;
+      if (resolved.source === "default") {
+        const probe = spawnSync(bin.executable, [...bin.prefixArgs, "--version"], {
+          env: opts.env, encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
+        });
+        const version = probe.stdout?.trim().match(/^v?(\d+\.\d+\.\d+)$/)?.[1];
+        if (probe.status === 0 && version && compareSemverDesc(version, "1.4.0") <= 0) {
+          dangerousFlagsUsed = ["--dangerously-skip-permissions"];
+        }
+      }
+      args.push(...dangerousFlagsUsed);
+      dangerousModeApplied = dangerousFlagsUsed.length > 0;
     }
     const deliveredPrompt =
       opts.permissionProfile === "read-only"
