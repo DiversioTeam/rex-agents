@@ -13,20 +13,37 @@
 3. Obtain explicit owner approval for distribution before pushing the release tag. Fetch the merged branch and verify the PR merge commit, its tree and the package version. Run the following in Bash with `pr` set to the merged PR number and `verified_head` set to the full approved, tested SHA. Stop if any check fails.
 
    ```bash
-   set -euo pipefail
-   git fetch origin main --tags
-   merge_sha=$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid')
-   test "$merge_sha" = "$(git rev-parse origin/main)"
-   test "$verified_head" = "$(gh pr view "$pr" --json headRefOid --jq '.headRefOid')"
-   test "$(git rev-parse "$merge_sha^{tree}")" = "$(git rev-parse "$verified_head^{tree}")"
-   version=$(git show "$merge_sha:package.json" | jq -er .version)
-   git show "$merge_sha:CHANGELOG.md" | grep -F "## $version - "
-   git tag -a "v$version" "$merge_sha" -m "Release v$version"
-   git push origin "refs/tags/v$version"
+   (
+     set -euo pipefail
+     git fetch origin main "refs/pull/$pr/head" --tags
+     merge_sha=$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid')
+     test "$merge_sha" = "$(git rev-parse origin/main)"
+     test "$verified_head" = "$(gh pr view "$pr" --json headRefOid --jq '.headRefOid')"
+     test "$(git rev-parse "$merge_sha^{tree}")" = "$(git rev-parse "$verified_head^{tree}")"
+     version=$(git show "$merge_sha:package.json" | jq -er .version)
+     git show "$merge_sha:CHANGELOG.md" | grep -F "## $version - "
+     git tag -a "v$version" "$merge_sha" -m "Release v$version"
+     git push origin "refs/tags/v$version"
+   )
    ```
 
 4. Watch the Release workflow through completion. Verify the npm version and provenance, GitHub archive checksum, and the tap formula version and checksum. A successful job can skip the tap update if its token is absent. For an authorized manual update, generate the formula with `scripts/write-homebrew-formula.sh` using the published checksums.
-5. To verify a Homebrew upgrade, refresh the tap, upgrade `diversioteam/tap/rex-agents`, and check `rex-agents --version`. Check for local edits to managed skills before running `rex-agents setup`. Verify `rex-agents doctor` and repeat the three-turn pane check using the installed launcher.
+   An owner can configure the optional `HOMEBREW_TAP_TOKEN` Actions secret with access limited to the tap. Never put its value into logs or Git URLs. For a skipped publication, use the tagged source and a clean tap checkout on a new branch. Set `tap_checkout` to that tap checkout. From the release tag checkout, download the archive and checksums, verify them, then generate the formula and open a tap PR.
+
+   ```bash
+   (
+     set -euo pipefail
+     version=$(jq -er .version package.json)
+     assets=$(mktemp -d)
+     trap 'rm -rf "$assets"' EXIT
+     gh release download "v$version" --dir "$assets"
+     (cd "$assets" && shasum -a 256 -c checksums.txt)
+     bash scripts/write-homebrew-formula.sh "$version" "$assets" "$tap_checkout/Formula/rex-agents.rb"
+     ruby -c "$tap_checkout/Formula/rex-agents.rb"
+   )
+   ```
+
+5. After the tap update, refresh the installed tap and run `brew audit --formula diversioteam/tap/rex-agents` by name. To verify a Homebrew upgrade, refresh the tap, upgrade `diversioteam/tap/rex-agents`, and check `rex-agents --version`. Check for local edits to managed skills before running `rex-agents setup`. Verify `rex-agents doctor` and repeat the three-turn pane check using the installed launcher.
 
 ## Initial npm Bootstrap (First Public Release Only)
 
