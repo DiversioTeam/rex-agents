@@ -28,7 +28,16 @@
    ```
 
 4. Watch the Release workflow through completion. Verify the npm version and provenance, GitHub archive checksum, and the tap formula version and checksum. A successful job can skip the tap update if its token is absent. For an authorized manual update, generate the formula with `scripts/write-homebrew-formula.sh` using the published checksums.
-5. To verify a Homebrew upgrade, refresh the tap, upgrade `diversioteam/tap/rex-agents`, and check `rex-agents --version`. Check for local edits to managed skills before running `rex-agents setup`. Verify `rex-agents doctor` and repeat the three-turn pane check using the installed launcher.
+   An owner can configure the optional `HOMEBREW_TAP_TOKEN` Actions secret with access limited to the tap. Never put its value into logs or Git URLs. For a skipped publication, use the tagged source and a clean tap checkout on a new branch. Download the archive and checksums, verify them, then generate the formula and open a tap PR.
+
+   ```bash
+   gh release download "v$version" --dir release-dist
+   (cd release-dist && shasum -a 256 -c checksums.txt)
+   bash scripts/write-homebrew-formula.sh "$version" release-dist "$tap_checkout/Formula/rex-agents.rb"
+   ruby -c "$tap_checkout/Formula/rex-agents.rb"
+   ```
+
+5. After the tap update, refresh the installed tap and run `brew audit --formula diversioteam/tap/rex-agents` by name. To verify a Homebrew upgrade, refresh the tap, upgrade `diversioteam/tap/rex-agents`, and check `rex-agents --version`. Check for local edits to managed skills before running `rex-agents setup`. Verify `rex-agents doctor` and repeat the three-turn pane check using the installed launcher.
 
 ## Initial npm Bootstrap (First Public Release Only)
 

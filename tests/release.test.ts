@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
@@ -39,4 +39,55 @@ test("RELEASE-1 runbook isolates failures and tags only the reviewed tree", (t) 
   git("commit", "-qm", "unreviewed");
   check(false);
   assert.equal(git("tag"), "");
+});
+
+test("RELEASE-2 formula is generated from the archive and skip instructions are visible", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "formula-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const output = join(dir, "formula.rb");
+  writeFileSync(join(dir, "checksums.txt"), "a".repeat(64) + "  rex-agents_1.2.3.tar.gz\n");
+  execFileSync("bash", ["scripts/write-homebrew-formula.sh", "1.2.3", dir, output]);
+  const formula = readFileSync(output, "utf8");
+  assert.doesNotMatch(formula, /^  version /m);
+  assert.ok(formula.match(/desc "(.+)"/)![1]!.length < 80);
+  assert.ok(formula.includes("rex-agents_1.2.3.tar.gz"));
+  const summary = join(dir, "summary");
+  execFileSync("bash", ["scripts/update-tap.sh", "v1.2.3"], {
+    env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: summary },
+  });
+  assert.match(readFileSync(summary, "utf8"), /skipped[\s\S]*write-homebrew-formula\.sh/);
+});
+
+test("RELEASE-2 compare the published formula even if git push returns success", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "tap-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const remote = join(dir, "remote");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  git("init", "-q", "-b", "main", remote);
+  git("-C", remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "commit", "--allow-empty", "-qm", "initial");
+  git("-C", remote, "config", "receive.denyCurrentBranch", "updateInstead");
+  mkdirSync(join(dir, "release-dist"));
+  mkdirSync(join(dir, "scripts"));
+  writeFileSync(join(dir, "release-dist/checksums.txt"), "a".repeat(64) + "  rex-agents_1.2.3.tar.gz\n");
+  for (const name of ["update-tap.sh", "write-homebrew-formula.sh"]) {
+    writeFileSync(join(dir, "scripts", name), readFileSync("scripts/" + name));
+  }
+  const env = {
+    PATH: process.env.PATH, GIT_ALLOW_PROTOCOL: "file", TAP_TOKEN: "test",
+    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "url.file://" + remote + ".insteadOf",
+    GIT_CONFIG_VALUE_0: "https://github.com/DiversioTeam/homebrew-tap.git",
+    GITHUB_STEP_SUMMARY: join(dir, "summary"),
+  };
+  const run = () => spawnSync("bash", ["scripts/update-tap.sh", "v1.2.3"], { cwd: dir, env, encoding: "utf8" });
+  const published = run();
+  assert.equal(published.status, 0, published.stderr);
+  assert.match(readFileSync(env.GITHUB_STEP_SUMMARY, "utf8"), /Verified Homebrew/);
+  assert.equal(run().status, 0);
+  writeFileSync(join(dir, "release-dist/checksums.txt"), "b".repeat(64) + "  rex-agents_1.2.3.tar.gz\n");
+  // The isolated remote changes the formula after accepting the update.
+  writeFileSync(join(remote, ".git/hooks/post-receive"), `#!/bin/sh
+git update-ref refs/heads/main HEAD~1
+`, { mode: 0o755 });
+  assert.notEqual(run().status, 0);
 });
