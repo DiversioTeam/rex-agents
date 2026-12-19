@@ -10,6 +10,7 @@ import {
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
+  screenTail,
 } from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
@@ -432,7 +433,7 @@ export const codexAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-20).join("\n");
+    const tail = screenTail(screenText, 20);
     if (/Fetching downloads for: codex|Downloading\s+\d/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false, reason: "self_updating" };
     }

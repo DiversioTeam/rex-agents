@@ -12,6 +12,7 @@ import {
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
+  screenTail,
 } from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
@@ -429,7 +430,7 @@ export const piAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-18).join("\n");
+    const tail = screenTail(screenText, 18);
     if (/Approve tool|Allow command|\[y\/n\]/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false, reason: "approval_prompt" };
     }

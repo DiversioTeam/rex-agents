@@ -525,3 +525,18 @@ export function matchesPeerRequestTurn(text: string, requestId: string): boolean
   if (bareMatch) return bareMatch[1] === requestId;
   return false;
 }
+
+/** Exclude completed peer questions above the current editor from dialog detection. */
+export function screenTail(screen: string, limit: number): string {
+  const lines = screen.split(/\r?\n/);
+  const rules = lines.flatMap((line, i) => /^\s*─{5,}\s*$/.test(line) ? [i] : []);
+  const editorStart = rules.at(-2);
+  if (editorStart !== undefined) {
+    for (let i = editorStart - 1; i >= 0; i--) {
+      if (/^\s*--- END PEER QUESTION \| request_id=[a-f0-9]{32} ---\s*$/.test(lines[i]!)) {
+        return lines.slice(Math.max(i + 1, lines.length - limit)).join("\n");
+      }
+    }
+  }
+  return lines.slice(-limit).join("\n");
+}

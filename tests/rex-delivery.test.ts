@@ -139,3 +139,24 @@ test("PASTE-4 doctor probes the selected server without typing", (t) => {
     }
   }
 });
+
+test("PASTE-2 quoted dialog text in the verified composer is ordinary input", (t) => {
+  const { cli } = stubRex(t, "", 'Explain the label "Allow this action?"');
+  const res = cli("ask", blockId, "-", "--no-wait", "--json");
+  const outcome = JSON.parse(res.stdout);
+  assert.equal(outcome.status, "delivered", outcome.error);
+});
+
+test("PASTE-2 a quoted approval in a prior question does not block a follow-up", async () => {
+  const { agyAdapter } = await import("../src/adapters/agy.js");
+  const history = [
+    "--- PEER QUESTION ---",
+    'Describe "Allow this action?"',
+    "--- END PEER QUESTION | request_id=0123456789abcdef0123456789abcdef ---",
+    "Done",
+  ].join("\n");
+  const editor = "\n──────────\n> \n──────────";
+  assert.equal(agyAdapter.classifyScreen(history + editor).state, "ready");
+  assert.equal(agyAdapter.classifyScreen(history + "\nAllow this action?" + editor).state, "dialog_blocked");
+  assert.equal(agyAdapter.classifyScreen(history + editor.replace("> ", "> draft")).hasUnsentDraft, true);
+});

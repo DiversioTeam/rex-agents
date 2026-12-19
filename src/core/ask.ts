@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HarnessAdapter, SubagentPolicy } from "../adapters/types.js";
 import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
-import { confirmPaste } from "./paste.js";
+import { confirmPaste, readComposer } from "./paste.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
@@ -343,7 +343,10 @@ function verifySendableNow(
     return { ok: false, permanent: true, reason: "Bracketed paste is disabled. Refusing to type raw newlines." };
   }
   const screen = rex.captureBlock(peer.blockId, { trim: true, maxChars: 6000 });
-  const classified = adapter.classifyScreen(screen, modes);
+  // A quoted approval label inside our paste is input. Keep checking for
+  // actual dialogs outside it. confirmPaste separately verifies the editor.
+  const ui = opts.afterPaste ? readComposer(screen, peer.harness).outside : screen;
+  const classified = adapter.classifyScreen(ui, modes);
 
   if (classified.state === "dialog_blocked") {
     return {

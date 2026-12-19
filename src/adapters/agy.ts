@@ -10,6 +10,7 @@ import {
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
+  screenTail,
 } from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
@@ -322,7 +323,7 @@ export const agyAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-20).join("\n");
+    const tail = screenTail(screenText, 20);
     if (
       /Do you trust the contents of this project|Yes, I trust this folder|↑\/↓ Navigate\s*·\s*enter Confirm/i.test(
         tail,
