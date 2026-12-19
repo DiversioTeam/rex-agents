@@ -118,6 +118,8 @@ export interface DiscoverOptions {
   idleOnly?: boolean;
   allowCrossRepo?: boolean;
   allowSiblingWorktrees?: boolean;
+  /** Only this registered lease can be considered from a sibling checkout. */
+  siblingAlias?: string;
   includeSelf?: boolean;
   resolveScreenUuid?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -174,6 +176,9 @@ export function discoverAgents(
   }
 
   const activeAliases = listPaneAliases({ serverInstanceId: who.instance_id }, env);
+  const siblingBlock = opts.siblingAlias
+    ? activeAliases.find((a) => a.alias === opts.siblingAlias && a.hostId === who.host_id)?.blockId
+    : undefined;
   const aliasesByBlock = new Map<string, string[]>();
   for (const al of activeAliases) {
     const list = aliasesByBlock.get(al.blockId) ?? [];
@@ -316,7 +321,8 @@ export function discoverAgents(
           (!liveCwd ||
             !isWithinRepoScope(callerRepo, targetRepo, {
               allowCrossRepo: false,
-              allowSiblingWorktrees: opts.allowSiblingWorktrees ?? true,
+              allowSiblingWorktrees: (opts.allowSiblingWorktrees ?? true) ||
+                (siblingBlock === blk.block_id && leaseByBlock.get(blk.block_id)?.status === "active"),
             }))
         ) {
           continue;

@@ -997,3 +997,51 @@ test("Pane fanout boots & asks peers concurrently while failing fast on dialog-b
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("PEER-2 only live leased aliases can cross sibling worktrees", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "peer-trees-"));
+  const prev = process.cwd();
+  t.after(() => { process.chdir(prev); rmSync(tmp, { recursive: true, force: true }); });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: tmp, stdio: "pipe" });
+  git("init", "root");
+  git("-C", "root", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base");
+  git("-C", "root", "worktree", "add", "--detach", "../sibling");
+  git("init", "unrelated");
+  process.chdir(join(tmp, "root"));
+  const env = { ...process.env, REX_AGENTS_STATE_DIR: join(tmp, "state"), REX_BLOCK: "block:caller" };
+  const rex = new FakeRexClient();
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  const blockId = "block:worker";
+  const cwd = join(tmp, "sibling");
+  rex.blocks = [{ block_id: blockId, window_id: "window:other", creator_name: "com.superlogical.terminal" }];
+  rex.processes.set(blockId, { foreground: { pid: process.pid, name: "claude", cwd } });
+  rex.statuses.set(blockId, [{ state: "idle", app: "claude-code", owner: { pid: process.pid } }]);
+  rex.screens.set(blockId, "❯ ");
+  const identity = { hostId: rex.who.host_id, serverInstanceId: rex.who.instance_id, harness: "claude" };
+  const { setPaneAlias } = await import("../src/rex/state.js");
+  await setPaneAlias({ ...identity, blockId, alias: "worker" }, env);
+  let sends = 0;
+  rex.onSubmit = () => { sends++; };
+  const ask = (target = "@worker", cwdFilter?: string) => askPeer(rex, registry, {
+    target, cwdFilter, prompt: "check", env, noWait: true, waitIdleMs: 50,
+  });
+  const deny = async (target?: string, filter?: string) => {
+    const out = await ask(target, filter).catch(() => null);
+    assert.ok(!out || out.status === "failed");
+  };
+  await deny();
+  const lease = await createPreSpawnLease({ ...identity, sessionId: "session:1", cwd, ephemeral: false }, env);
+  await updateLease(lease.leaseId, { blockId, spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid), status: "active" }, env);
+  await deny(blockId);
+  await deny("@worker", process.cwd());
+  assert.equal((await ask()).status, "delivered");
+  assert.equal((await ask("worker", cwd)).status, "delivered");
+  await updateLease(lease.leaseId, { spawnedStartSig: "recycled" }, env);
+  await deny();
+  await updateLease(lease.leaseId, { spawnedStartSig: getProcessStartSignature(process.pid), hostId: "other" }, env);
+  await deny();
+  await updateLease(lease.leaseId, { hostId: identity.hostId, cwd: join(tmp, "unrelated") }, env);
+  rex.processes.set(blockId, { foreground: { pid: process.pid, name: "claude", cwd: join(tmp, "unrelated") } });
+  await deny();
+  assert.equal(sends, 2);
+});
