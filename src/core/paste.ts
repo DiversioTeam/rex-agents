@@ -1,0 +1,110 @@
+import { setTimeout as delay } from "node:timers/promises";
+
+// Use only the current editor. A previous turn or a paste badge in scrollback
+// must never authorize Enter. Pi has a ruled editor without a prompt glyph.
+export function readComposer(screen: string, harness: string): { text: string; outside: string; piScroll?: string } {
+  const lines = screen.trimEnd().split(/\r?\n/);
+  const glyph = harness === "claude" ? /^❯/ : harness === "codex" ? /^›/
+    : harness === "agy" ? /^>/ : /^(?:ask|architect|code)?>/i;
+  const stripPrompt = (line: string) => line.replace(glyph, "").replace(/^[ \u00a0]/, "");
+  // Use the actual frame width and prompt column. Quoted Markdown and
+  // horizontal rules in the text can look like a new prompt or a border.
+  const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
+  for (let top = bottom - 2; top >= 0; top--) {
+    const piScroll = harness === "pi" ? lines[top]!.match(/^─+ ↑ \d+ more ─+$/)?.[0] : undefined;
+    if (!piScroll && lines[top] !== lines[bottom]) continue;
+    const rows = lines.slice(top + 1, bottom);
+    if (harness !== "pi") {
+      if (!glyph.test(rows[0]!)) continue;
+      rows[0] = stripPrompt(rows[0]!);
+    }
+    return {
+      text: rows.join("\n"),
+      piScroll,
+      outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
+    };
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (glyph.test(lines[i]!)) {
+      const rows = lines.slice(i);
+      rows[0] = stripPrompt(rows[0]!);
+      return { text: rows.join("\n"), outside: screen };
+    }
+  }
+  return { text: screen.trim(), outside: screen };
+}
+
+function matchesPaste(editor: string, text: string, harness: string, piScroll?: string): boolean {
+  // A collapsed bracketed paste appears as one chip. Match the entire editor
+  // and verify the count, including the harness-specific treatment of newlines.
+  const badge = editor.match(/^\[Pasted text #\d+ \+(\d+) lines?\]$/);
+  if (badge && (harness === "claude" || harness === "agy")) {
+    // Claude counts line breaks. Antigravity and Pi count logical lines.
+    return Number(badge[1]) === text.split("\n").length - (harness === "claude" ? 1 : 0);
+  }
+  const pi = editor.match(/^\[paste #\d+ \+(\d+) lines\]$/);
+  if (harness === "pi" && pi) return Number(pi[1]) === text.split("\n").length;
+  // Pi counts UTF-16 units, while Codex and Antigravity count code points.
+  const piChars = editor.match(/^\[paste #\d+ (\d+) chars\]$/);
+  if (harness === "pi" && piChars) return Number(piChars[1]) === text.length;
+  const count = harness === "codex"
+    ? editor.match(/^\[Pasted Content (\d+) chars\]$/)
+    : harness === "agy" && editor.match(/^\[Pasted text #\d+ (\d+) chars\]$/);
+  if (count) return Number(count[1]) === [...text].length;
+
+  const expected = text.replace(/\r\n/g, "\n");
+  if (editor === expected) return true;
+  const hasGutter = harness === "codex" || harness === "agy";
+
+  // Codex and Antigravity indent continuation rows by two columns. Match from
+  // the end so a clipped first row cannot hide edits in the visible suffix.
+  const rows = editor.split("\n");
+  const agyScroll = harness === "agy" && /^↑ \d+ more lines?$/.test(rows[0]!);
+  const codexScroll = harness === "codex" && / +↑$/.test(rows[0]!);
+  if (agyScroll) rows.shift();
+  if (codexScroll) rows[0] = rows[0]!.replace(/ +↑$/, "");
+  let end = expected.length;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    const gutter = hasGutter && (i > 0 || agyScroll);
+    if (gutter && row && !row.startsWith("  ")) return false;
+    const content = gutter ? row.slice(2) : row;
+    if (!expected.endsWith(content, end)) return false;
+    end -= content.length;
+    if (i === 0) break;
+    // A real line boundary consumes one newline. A soft wrap breaks a
+    // word or consumes one separating space. Never collapse blank rows.
+    if (expected[end - 1] === "\n") end--;
+    else if (!content || !rows[i - 1]) return false;
+    else if (expected[end - 1] === " ") end--;
+  }
+  if (!agyScroll && !codexScroll && !piScroll) return end === 0;
+  const marker = expected.match(/--- END PEER QUESTION \| request_id=[a-f0-9]+ ---$/)?.[0];
+  return Boolean(marker && end <= expected.length - marker.length);
+}
+
+export async function confirmPaste(opts: {
+  harness: string;
+  text: string;
+  before: string;
+  capture: () => string;
+  recheck: () => string;
+  timeoutMs?: number;
+}): Promise<void> {
+  const before = readComposer(opts.before, opts.harness).text;
+  const deadline = Date.now() + (opts.timeoutMs ?? 2000);
+  do {
+    const { text: editor, piScroll } = readComposer(opts.capture(), opts.harness);
+    if (editor !== before && matchesPaste(editor, opts.text, opts.harness, piScroll)) {
+      // Check live identity, scope, OSC and dialogs again, with a final capture
+      // after those probes. A user edit in the meantime cancels submission.
+      const final = readComposer(opts.recheck(), opts.harness);
+      if (final.text !== editor || final.piScroll !== piScroll) {
+        throw new Error("Composer changed after paste");
+      }
+      return;
+    }
+    await delay(40);
+  } while (Date.now() < deadline);
+  throw new Error("Could not verify the complete paste in the composer");
+}

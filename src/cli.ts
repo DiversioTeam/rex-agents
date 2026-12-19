@@ -180,7 +180,7 @@ Usage:
   rex-agents adapters [--json]
   rex-agents setup [--dry-run] [--force] [--json]
   rex-agents status [--json]
-  rex-agents doctor [--json]
+  rex-agents doctor [--host <label>] [--json]
   rex-agents remove [--dry-run] [--json]
 `);
 }
@@ -303,8 +303,23 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (flags.booleans.has("--host") || flags.booleans.has("--server") || flags.booleans.has("-H")) {
+      throw new Error("Flag --host / --server / -H requires a Rex host label or address.");
+    }
+    const rawHostOpt = flags.values.get("--host") ?? flags.values.get("--server") ?? flags.values.get("-H");
+    if (rawHostOpt !== undefined && !rawHostOpt.trim()) {
+      throw new Error("Flag --host / --server / -H requires a non-empty Rex host label or address.");
+    }
+    const hostOpt = rawHostOpt?.trim();
+    if (hostOpt?.toLowerCase() === "all" && cmd !== "list") {
+      throw new Error(
+        `\`${cmd}\` targets one Rex server at a time; pass a specific --host <label> or omit --host.`,
+      );
+    }
+    const defaultHost = hostOpt && hostOpt.toLowerCase() !== "all" ? hostOpt : undefined;
+
     if (cmd === "doctor") {
-      const rep = runDoctor(registry);
+      const rep = runDoctor(registry, process.env, defaultHost);
       if (jsonOut) {
         console.log(JSON.stringify(rep, null, 2));
       } else {
@@ -312,6 +327,7 @@ async function main(): Promise<void> {
         console.log(
           `Rex Server:     ${rep.rex.serverConnected ? `connected (${rep.rex.rexVersion ?? "unknown"}, api_rev=${rep.rex.apiRevision ?? "?"})` : `NOT CONNECTED (${rep.rex.error ?? ""})`}`,
         );
+        console.log(`Pane delivery:  ${rep.rex.deliverySupported ? "supported (paste + Enter)" : `UNAVAILABLE (${rep.rex.error ?? "Rex unavailable"})`}`);
         console.log(`Current Pane:   ${rep.rex.currentBlockId ?? "(outside Rex)"}`);
         console.log(`State Dir:      ${rep.stateDir.path} (mode ${rep.stateDir.modeOctal})`);
         console.log("\nHarnesses:");
@@ -371,20 +387,6 @@ async function main(): Promise<void> {
       throw new Error("Cannot combine --dangerous with --read-only.");
     }
 
-    if (flags.booleans.has("--host") || flags.booleans.has("--server") || flags.booleans.has("-H")) {
-      throw new Error("Flag --host / --server / -H requires a Rex host label or address.");
-    }
-    const rawHostOpt = flags.values.get("--host") ?? flags.values.get("--server") ?? flags.values.get("-H");
-    if (rawHostOpt !== undefined && !rawHostOpt.trim()) {
-      throw new Error("Flag --host / --server / -H requires a non-empty Rex host label or address.");
-    }
-    const hostOpt = rawHostOpt?.trim();
-    if (hostOpt?.toLowerCase() === "all" && cmd !== "list") {
-      throw new Error(
-        `\`${cmd}\` targets one Rex server at a time; pass a specific --host <label> or omit --host.`,
-      );
-    }
-    const defaultHost = hostOpt && hostOpt.toLowerCase() !== "all" ? hostOpt : undefined;
     const rexCache = new Map<string | undefined, CliRexClient>();
     const getLocalRex = (): CliRexClient => {
       let inst = rexCache.get(undefined);
@@ -779,7 +781,6 @@ async function main(): Promise<void> {
         subagents,
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
         allowPrivilegedTarget: flags.booleans.has("--allow-privileged-target"),
-        forceSend: flags.booleans.has("--force-send"),
         waitIdleMs: parseSecondsToMs(flags.values.get("--wait-idle"), 120_000),
         waitReplyMs: waitMs,
         noWait: flags.booleans.has("--no-wait"),
@@ -870,6 +871,11 @@ async function main(): Promise<void> {
         if (res.initialAskOutcome?.framedReply) {
           console.log(res.initialAskOutcome.framedReply);
         }
+      }
+      const initial = res.initialAskOutcome;
+      if (initial && ["failed", "blocked", "timed_out"].includes(initial.status)) {
+        if (!jsonOut) console.error(`Initial request ${initial.requestId} ${initial.status}. ${initial.error ?? ""}`);
+        process.exitCode = 1;
       }
       return;
     }

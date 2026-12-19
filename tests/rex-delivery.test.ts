@@ -1,0 +1,257 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { confirmPaste } from "../src/core/paste.js";
+import { CliRexClient } from "../src/rex/client.js";
+
+const blockId = "block:target";
+const sessionId = "session:target";
+const prompt = 'First "paragraph" — café 🐈\n\nSecond paragraph: \'quoted\' \\ end';
+
+function stubRex(t: TestContext, fault = "", input = prompt) {
+  const dir = mkdtempSync(join(tmpdir(), "rex-delivery-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binaryPath = join(dir, "rex");
+  const log = join(dir, "calls.jsonl");
+  writeFileSync(binaryPath, readFileSync("tests/fixtures/rex.cjs"), { mode: 0o755 });
+  const env = {
+    ...process.env, LOG: log, FAULT: fault, REX_AGENTS_STATE_DIR: dir, REX_BLOCK: "block:caller",
+    REX_CLI_PATH: binaryPath, AGY_CLI_PATH: binaryPath, REX_AGENTS_DEPTH: "0",
+  };
+  return {
+    client: new CliRexClient({ binaryPath, env }),
+    cli: (...args: string[]) => spawnSync(process.execPath, ["dist/src/cli.js", ...args], {
+      input, encoding: "utf8", env, timeout: 15000,
+    }),
+    calls: () => readFileSync(log, "utf8").trim().split("\n").map(
+      (line) => JSON.parse(line) as { args: string[]; input: string },
+    ),
+  };
+}
+
+test("Rex 1.0.1 receives a single multiline paste over stdin before Enter", async (t) => {
+  const { client, calls } = stubRex(t);
+  const capture = () => client.captureBlock(blockId);
+  await client.submitText(blockId, prompt, {
+    sessionId,
+    confirmPaste: () => confirmPaste({ harness: "agy", text: prompt, before: "> ", capture, recheck: capture }),
+  });
+  const sent = calls();
+  assert.deepEqual(sent[0]?.args, ["api", "call", "block.event", "-"]);
+  assert.deepEqual(JSON.parse(sent[0]!.input), {
+    session_id: sessionId,
+    block_id: blockId,
+    event: { type: "paste", payload: { text: prompt } },
+  });
+  assert.deepEqual(sent.at(-1), { args: ["send-key", "-s", sessionId, "-b", blockId, "enter"], input: "" });
+});
+
+test("PASTE-2 checks the count on collapsed and scrolled harness editors", async () => {
+  const text = "🐈".repeat(5000) + "\n".repeat(12) + "--- END PEER QUESTION | request_id=fa01 ---";
+  const chars = [...text].length;
+  for (const [harness, editor] of [
+    ["agy", "> [Pasted text #1 +13 lines]"],
+    ["agy", `> [Pasted text #1 ${chars} chars]`],
+    ["claude", "❯ [Pasted text #2 +12 lines]"],
+    ["codex", `› [Pasted Content ${chars} chars]`],
+    ["pi", "[paste #1 +13 lines]"],
+    ["codex", "› 🐈🐈   ↑" + "\n".repeat(12) + "  --- END PEER QUESTION | request_id=fa01 ---"],
+    ["agy", "> ↑ 12 more lines\n  --- END PEER QUESTION | request_id=fa01 ---"],
+  ] as const) {
+    const screen = () => `─────────\n${editor}\n─────────\nfooter`;
+    await confirmPaste({ harness, text, before: "", capture: screen, recheck: screen, timeoutMs: 1 });
+  }
+});
+
+test("PASTE-1 routes a long Unicode prompt and all checks over the same --host", async (t) => {
+  const { client, calls } = stubRex(t, "slow");
+  const remote = client.forServer("test-host");
+  const text = prompt.repeat(3000);
+  const capture = () => remote.captureBlock(blockId, { maxChars: text.length + 100 });
+  await remote.submitText(blockId, text, {
+    sessionId,
+    confirmPaste: () => confirmPaste({ harness: "agy", text, before: "> ", capture, recheck: capture }),
+  });
+  const sent = calls();
+  assert.deepEqual(sent.map((c) => c.args.slice(0, 3)), ["api", "capture", "capture", "capture", "send-key"]
+    .map((cmd) => ["--server", "test-host", cmd]));
+  assert.equal(JSON.parse(sent[0]!.input).event.payload.text, text);
+  assert.ok(sent.every((c) => !c.args.join(" ").includes("paragraph")));
+  assert.ok(sent.slice(1).every((c) => c.input === ""));
+});
+
+test("PASTE-2 rejects stale, partial, edited and mismatched drafts", async () => {
+  for (const editor of ["unrelated", "[Pasted text #1 +9 lines]", "draft " + prompt, prompt + " edit", prompt.slice(0, 10)]) {
+    const capture = () => "❯ " + editor;
+    await assert.rejects(confirmPaste({
+      harness: "claude", text: prompt, before: "❯ ", capture, recheck: capture, timeoutMs: 0,
+    }), /Could not verify/);
+  }
+  const check = { harness: "claude", text: prompt, before: "❯ ", capture: () => "❯ " + prompt, timeoutMs: 0 };
+  await assert.rejects(confirmPaste({ ...check, before: check.capture(), recheck: check.capture }), /Could not verify/);
+  await assert.rejects(confirmPaste({ ...check, recheck: () => "❯ other draft" }), /Composer changed/);
+});
+
+for (const fault of ["draft", "raw", "paste", "dialog", "enter"]) {
+  test(`PASTE-3 fails without replay on ${fault} and persists the failure`, (t) => {
+    const { cli, calls } = stubRex(t, fault);
+    const res = cli("ask", blockId, "-", "--no-wait", "--json");
+    const outcome = JSON.parse(res.stdout);
+    assert.equal(res.status, 1, res.stderr);
+    assert.equal(outcome.status, "failed", outcome.error);
+    const sent = calls();
+    assert.equal(sent.filter((c) => c.args[0] === "api").length, ["draft", "raw"].includes(fault) ? 0 : 1);
+    assert.equal(sent.filter((c) => c.args[0] === "send-key").length, fault === "enter" ? 1 : 0);
+    if (fault === "enter" || fault === "dialog") assert.match(outcome.error, /Paste succeeded.*Enter.*draft/);
+    for (const verb of ["wait", "result"]) {
+      const stored = JSON.parse(cli(verb, outcome.requestId, "--json").stdout);
+      assert.equal(stored.status, "failed");
+      assert.equal(stored.error, outcome.error);
+    }
+    assert.equal(calls().length, sent.length);
+  });
+}
+
+test("PASTE-3 spawn with an initial prompt reports partial delivery", (t) => {
+  const { cli } = stubRex(t, "enter");
+  const res = cli("spawn", "agy", "-", "--read-only");
+  assert.match(res.stderr + res.stdout, /Paste succeeded.*Enter failed.*draft/);
+  assert.equal(res.status, 1);
+});
+
+test("PASTE-4 doctor probes the selected server without typing", (t) => {
+  for (const fault of ["", "unsupported", "no-key"]) {
+    const { cli, calls } = stubRex(t, fault);
+    const res = cli("doctor", "--host", "test-host", "--json");
+    const rep = JSON.parse(res.stdout);
+    assert.equal(res.status, fault ? 1 : 0);
+    assert.equal(rep.ok, !fault);
+    assert.equal(rep.rex.serverConnected, true);
+    assert.equal(rep.rex.deliverySupported, !fault);
+    if (fault) assert.match(rep.rex.error, /block.event paste.*send-key/);
+    for (const { args, input } of calls()) {
+      if (args[0] !== "skill") assert.deepEqual(args.slice(0, 2), ["--server", "test-host"]);
+      assert.equal(input, "");
+      if (args.includes("call") || args.includes("send-key")) assert.ok(args.includes("--help"));
+    }
+  }
+});
+
+test("PASTE-2 quoted dialog text in the verified composer is ordinary input", (t) => {
+  const { cli } = stubRex(t, "", 'Explain the label "Allow this action?"');
+  const res = cli("ask", blockId, "-", "--no-wait", "--json");
+  const outcome = JSON.parse(res.stdout);
+  assert.equal(outcome.status, "delivered", outcome.error);
+});
+
+test("PASTE-2 a quoted approval in a prior question does not block a follow-up", async () => {
+  const { agyAdapter } = await import("../src/adapters/agy.js");
+  const history = [
+    "--- PEER QUESTION ---",
+    'Describe "Allow this action?"',
+    "--- END PEER QUESTION | request_id=0123456789abcdef0123456789abcdef ---",
+    "Done",
+  ].join("\n");
+  const editor = "\n──────────\n> \n──────────";
+  assert.equal(agyAdapter.classifyScreen(history + editor).state, "ready");
+  assert.equal(agyAdapter.classifyScreen(history + "\nAllow this action?" + editor).state, "dialog_blocked");
+  assert.equal(agyAdapter.classifyScreen(history + editor.replace("> ", "> draft")).hasUnsentDraft, true);
+});
+
+test("PASTE-2 refuses changed literals, indentation and paragraph boundaries", async () => {
+  const text = 'Review "a b"\n\nif ready:\n    run()';
+  for (const edited of [text.replace("a b", "ab"), text.replace("    ", "  "), text.replace("\n\n", "\n")]) {
+    const capture = () => "› " + edited;
+    await assert.rejects(confirmPaste({
+      harness: "codex", text, before: "› ", capture, recheck: capture, timeoutMs: 0,
+    }), /Could not verify/);
+  }
+});
+
+test("PASTE-2 preserves indentation after removing the editor gutter and joining a wrap", async () => {
+  const text = "Check this literal\n\n    print('a b')";
+  const screen = "────────────\n› Check this\n  literal\n\n      print('a b')\n────────────";
+  for (const actual of [screen, screen.replace("a b", "ab"), screen.replace("      print", "    print")]) {
+    const capture = () => actual;
+    const result = confirmPaste({ harness: "codex", text, before: "› ", capture, recheck: capture, timeoutMs: 0 });
+    if (actual === screen) await result;
+    else await assert.rejects(result, /Could not verify/);
+  }
+});
+
+test("PASTE-2 literal arrows in a truncated question do not prove scrolling", async () => {
+  const tail = "Check ↑/↓ Navigate\n--- END PEER QUESTION | request_id=fa01 ---";
+  for (const harness of ["agy", "codex"]) {
+    const capture = () => (harness === "agy" ? "> " : "› ") + tail.replace("\n", "\n  ");
+    await assert.rejects(confirmPaste({
+      harness, text: "Missing\n" + tail, before: "", capture, recheck: capture, timeoutMs: 0,
+    }), /Could not verify/);
+  }
+});
+
+test("PASTE-2 Markdown quotations and dividers are part of the paste", async () => {
+  const text = "First paragraph\n──────────\n> blockquote\nLast paragraph";
+  for (const [harness, prefix] of [["codex", "› "], ["agy", "> "], ["claude", "❯ "], ["pi", ""]] as const) {
+    const capture = () => "────────────────\n" + prefix + text + "\n────────────────\nfooter";
+    await confirmPaste({ harness, text, before: "", capture, recheck: capture, timeoutMs: 0 });
+  }
+  const capture = () => "› " + text;
+  await confirmPaste({ harness: "codex", text, before: "", capture, recheck: capture, timeoutMs: 0 });
+});
+
+test("PASTE-1 ask verifies a long expanded editor before Enter", (t) => {
+  const text = "A long uncollapsed line. ".repeat(600) + "\n\nEnd";
+  const { cli, calls } = stubRex(t, "", text);
+  const result = JSON.parse(cli("ask", blockId, "-", "--no-wait", "--json").stdout);
+  assert.equal(result.status, "delivered", result.error);
+  assert.equal(calls().filter((c) => c.args[0] === "send-key").length, 1);
+});
+
+test("PASTE-2 normalize CRLF and CR before sending and measuring a paste", (t) => {
+  const { cli, calls } = stubRex(t, "", "First\r\n\r\nSecond\rThird");
+  const result = JSON.parse(cli("ask", blockId, "-", "--no-wait", "--json").stdout);
+  const input = calls().find((c) => c.args[0] === "api")!.input;
+  assert.ok(JSON.parse(input).event.payload.text.includes("First\n\nSecond\nThird"));
+  assert.equal(result.status, "delivered", result.error);
+});
+
+test("PASTE-2 expanded editors preserve whitespace through soft wraps", async () => {
+  const text = 'An ordinary long line with "a b".\n\nDone';
+  for (const harness of ["pi", "claude", "opencode", "aider", "custom"]) {
+    const prefix = harness === "claude" ? "❯ " : harness === "aider" ? "ask> " : "";
+    const screen = prefix + text.replace("long line", "long\nline");
+    const capture = () => screen;
+    await confirmPaste({ harness, text, before: "", capture, recheck: capture, timeoutMs: 0 });
+    const changed = () => screen.replace("a b", "ab");
+    await assert.rejects(confirmPaste({
+      harness, text, before: "", capture: changed, recheck: changed, timeoutMs: 0,
+    }), /Could not verify/);
+  }
+});
+
+test("PASTE-2 Pi exposes the scroll count in the top border of a short question", async () => {
+  const { piAdapter } = await import("../src/adapters/pi.js");
+  const suffix = "at the end of a line.\n\nQuestion\n--- END PEER QUESTION | request_id=ab12 ---";
+  const text = "Some text " + suffix;
+  const screen = "─────────────── ↑ 10 more ────────────────\n" +
+    suffix.replace("of a", "of\na") + "\n──────────────────────────────────────────\nfooter";
+  const capture = () => screen;
+  await confirmPaste({ harness: "pi", text, before: "", capture, recheck: capture, timeoutMs: 0 });
+  assert.ok(piAdapter.classifyScreen(screen).hasUnsentDraft);
+  const noScroll = () => screen.replace(" ↑ 10 more ", "───────────");
+  await assert.rejects(confirmPaste({
+    harness: "pi", text, before: "", capture: noScroll, recheck: noScroll, timeoutMs: 0,
+  }), /Could not verify/);
+});
+
+test("PASTE-2 Pi counts characters on single-line paste badges", async () => {
+  const text = "α🐈 ".repeat(430);
+  const capture = () => "────────────────\n[paste #1 1720 chars]\n────────────────";
+  await confirmPaste({ harness: "pi", text, before: "", capture, recheck: capture, timeoutMs: 0 });
+  await assert.rejects(confirmPaste({
+    harness: "pi", text: text + "x", before: "", capture, recheck: capture, timeoutMs: 0,
+  }), /Could not verify/);
+});

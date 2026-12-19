@@ -10,6 +10,7 @@ import {
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
+  screenTail,
 } from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
@@ -322,7 +323,7 @@ export const agyAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-20).join("\n");
+    const tail = screenTail(screenText, 20);
     if (
       /Do you trust the contents of this project|Yes, I trust this folder|↑\/↓ Navigate\s*·\s*enter Confirm/i.test(
         tail,
@@ -338,10 +339,11 @@ export const agyAdapter: HarnessAdapter = {
     }
     const promptLine = tail
       .split(/\r?\n/)
+      .reverse()
       .find((ln) => /^\s*>\s*/.test(ln) && !/^\s*>\s*(?:\d+\.\s+|Yes,|No,|Allow\b|Deny\b|Confirm\b)/i.test(ln));
     if (promptLine !== undefined) {
       const after = promptLine.replace(/^\s*>\s*/, "").trim();
-      const isPlaceholder = /^Auto mode:|^Ask anything|^Type a message/i.test(after);
+      const isPlaceholder = /^Plan mode: research & plan only \(shift\+tab to cycle\)$|^Auto mode:|^Ask anything|^Type a message/i.test(after);
       return {
         state: "ready",
         hasUnsentDraft: after.length > 0 && !isPlaceholder,

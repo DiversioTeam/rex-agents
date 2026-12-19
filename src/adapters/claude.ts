@@ -11,6 +11,7 @@ import {
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
+  screenTail,
 } from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
@@ -343,7 +344,7 @@ export const claudeAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-20).join("\n");
+    const tail = screenTail(screenText, 20);
     if (
       /Do you trust the files in this folder\?|Quick safety check|Choose the text style|Press Enter to continue|Allow .* to|Yes, proceed|Enter to confirm/i.test(
         tail,
@@ -356,6 +357,7 @@ export const claudeAdapter: HarnessAdapter = {
     }
     const promptLine = tail
       .split(/\r?\n/)
+      .reverse()
       .find((ln) => /^\s*❯(?:\s|\u00a0|$)/.test(ln) && !/^\s*❯[\s\u00a0]*(?:\d+\.\s+|✔)/.test(ln));
     if (promptLine !== undefined) {
       const afterPrompt = promptLine.replace(/^\s*❯[\s\u00a0]*/, "").trim();

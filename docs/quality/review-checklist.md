@@ -1,0 +1,8 @@
+# Pane delivery review
+
+- Check disk space, then use a clean build and a private Rex test session. Record the CLI, API revision and installed harness versions. Use only newly created panes in a trusted workspace. Never accept an onboarding or permission dialog.
+- Run doctor locally and with an explicit endpoint. Confirm it leaves all editors untouched.
+- For each available harness, spawn a read-only alias. Send two paragraphs with quotes and Unicode on stdin. Follow up by block ID with a long question. Send a short one-line question too. Check all answers and count the matching user turns locally without publishing transcripts.
+- Inspect normal, scrolled and collapsed editors. Check that a draft, dialog, interrupted paste and failed Enter cannot cause a retry. Inspect the failed request through result and wait.
+- Exercise fresh panes, concurrent fanout, MCP, cleanup and host selection. Check text, JSON, progress and error output for prompts and private paths before sharing results.
+- Close only recorded test leases, including blocked startup leases by exact ID. Verify the test session has no remaining panes and the source tree matches the gate.

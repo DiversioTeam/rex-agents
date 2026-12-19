@@ -12,6 +12,7 @@ import {
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
   resolveHarnessBinary,
+  screenTail,
 } from "./helpers.js";
 import type {
   BlockInspectionSnapshot,
@@ -429,7 +430,7 @@ export const piAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-18).join("\n");
+    const tail = screenTail(screenText, 18);
     if (/Approve tool|Allow command|\[y\/n\]/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false, reason: "approval_prompt" };
     }
@@ -437,7 +438,9 @@ export const piAdapter: HarnessAdapter = {
       return { state: "working", hasUnsentDraft: false };
     }
     if (tail.trim().length > 0) {
-      return { state: "ready", hasUnsentDraft: false };
+      if (/^─+ ↑ \d+ more ─+$/m.test(tail)) return { state: "ready", hasUnsentDraft: true };
+      const sections = screenText.split(/^\s*─{5,}\s*$/m);
+      return { state: "ready", hasUnsentDraft: sections.length >= 3 && Boolean(sections.at(-2)?.trim()) };
     }
     return { state: "unknown", hasUnsentDraft: false };
   },

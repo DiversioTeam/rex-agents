@@ -21,3 +21,14 @@ local-ci run --no-github
 - Adding `prepublishOnly` or `prepare` to `package.json` -> blocked by `scripts/check-tarball.mjs`; keep build steps explicit in `.local-ci.toml` and `.github/workflows/`.
 - Unpinned GitHub Action tag (e.g. `actions/checkout@v4`) -> blocked by `pinact run --check` and `.github/workflows/workflow-security.yml`; pin full 40-char commit SHAs.
 - Writing machine-specific paths in examples or tests under `src/` or `skills/` -> blocked by `scripts/check-constraints.sh`; use `os.homedir()`, `$HOME`, or `mkdtempSync(tmpdir())`.
+
+## Live pane delivery
+
+Run the whole snapshot gate with a trusted working directory where the installed harnesses can start without onboarding. This opt-in test makes three real model requests per installed built-in harness. It creates a private Rex session, uses a separate lease directory, passes test text over stdin and checks the matching user turns locally. Only the newly created leases are closed. No browser or port is involved.
+
+```bash
+df -h .
+REX_AGENTS_LIVE_CWD="$trusted_directory" local-ci run --no-reuse --no-github
+```
+
+Use an absolute path. Inspect the test log for `Live Rex pane delivery` and each installed harness. With the variable unset, the live test is explicitly skipped. Record the run ID and tree from `local-ci show <run-id> --json`. Never publish live transcripts, the working directory or host addresses.
