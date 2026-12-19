@@ -111,3 +111,15 @@ test("CLI-3 only the output tool can change a direct file in the pinned director
   await assert.rejects(write("escape"));
   assert.equal(existsSync(join(dir, "escape")), false);
 });
+
+test("CLI-3 programmatic pane launches inherit the default profile before write scope validation", async () => {
+  const { openPeerPaneInRex, runHeadlessPeer } = await import("../src/core/spawn.js");
+  const { CliRexClient } = await import("../src/rex/client.js");
+  const { AdapterRegistry } = await import("../src/adapters/registry.js");
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  const rex = new CliRexClient({ binaryPath: process.execPath });
+  rex.whoami = () => { throw new Error("reached connection"); };
+  const opts = { harness: "pi", writeDir: process.cwd() };
+  await assert.rejects(openPeerPaneInRex(rex, registry, opts), /reached connection/);
+  await assert.rejects(runHeadlessPeer(registry, { ...opts, cwd: process.cwd(), prompt: "test" }), /conflicts/);
+});

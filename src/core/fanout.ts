@@ -125,7 +125,7 @@ export async function fanoutPeers(
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
     }
-    writeDir = checkedWriteDir(ad, { ...opts, subagentPolicy: subagents }, isRemoteServer);
+    writeDir = checkedWriteDir(ad, { ...opts, permissionProfile, subagentPolicy: subagents }, isRemoteServer);
     checkEffort(ad, opts.effort);
     if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);

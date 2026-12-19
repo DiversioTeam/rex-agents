@@ -200,7 +200,8 @@ export async function openPeerPaneInRex(
     );
   }
 
-  const writeDir = checkedWriteDir(adapter, opts, Boolean(rex.server));
+  const permissionProfile = opts.permissionProfile ?? "default";
+  const writeDir = checkedWriteDir(adapter, { ...opts, permissionProfile }, Boolean(rex.server));
   checkEffort(adapter, opts.effort);
   const who = rex.whoami();
   const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
@@ -220,7 +221,6 @@ export async function openPeerPaneInRex(
     assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
   }
 
-  const permissionProfile: PermissionProfile = opts.permissionProfile ?? "default";
   if (permissionProfile === "dangerous" && !adapter.capabilities.dangerousMode?.supported) {
     throw new Error(
       `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
@@ -710,7 +710,7 @@ export async function runHeadlessPeer(
       `Harness "${adapter.id}" (${adapter.displayName}) does not declare support for --dangerous mode.`,
     );
   }
-  const writeDir = checkedWriteDir(adapter, opts);
+  const writeDir = checkedWriteDir(adapter, { ...opts, permissionProfile: effectiveProfile });
   checkEffort(adapter, opts.effort);
   const plan = adapter.buildHeadlessExec({
     cwd: targetCwd,
