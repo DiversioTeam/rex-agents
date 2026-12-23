@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./docs/assets/rex-agents-logo.png" alt="rex-agents logo" width="180" />
+</p>
+
 # rex-agents
 
 **Let AI coding agents running inside [Rex](https://www.superlogical.com/rex) discover, read, interview, spawn, and fan out across each other — out of the box.**
