@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-[See It in Action](#see-it-in-action) · [Install](#install) · [How It Triggers](#how-it-gets-triggered) · [Progressive Examples](#progressive-examples-in-rex) · [Harnesses](#supported-harnesses) · [CLI Reference](#command-reference) · [Security](#security-and-safety) · [Contributing](./CONTRIBUTING.md) · [Agent Guide](./AGENTS.md)
+[See It in Action](#see-it-in-action) · [Agent Setup](#let-your-agent-set-it-up) · [Install](#install) · [How It Triggers](#how-it-gets-triggered) · [Progressive Examples](#progressive-examples-in-rex) · [Harnesses](#supported-harnesses) · [CLI Reference](#command-reference) · [Security](#security-and-safety) · [Contributing](./CONTRIBUTING.md) · [Agent Guide](./AGENTS.md)
 
 > For agent-oriented repository commands, invariants, and task routes, see [AGENTS.md](./AGENTS.md).
 
@@ -46,6 +46,33 @@ Without a coordination layer, asking one session to consult another means manual
 </p>
 
 ---
+
+## Let Your Agent Set It Up
+
+Paste this into any coding agent on the machine:
+
+```text
+Set up rex-agents on this machine for me: https://github.com/DiversioTeam/rex-agents
+It lets coding agents in Rex find, read and ask each other.
+
+1. Check that `rex` is here. If it is missing, tell me and stop.
+2. Install it with Homebrew: `brew install diversioteam/tap/rex-agents`, or
+   `brew upgrade diversioteam/tap/rex-agents` if it is here already. Without Homebrew, show me the
+   other ways in the README and let me choose.
+3. Teach every coding agent on this machine about it:
+   rex skill setup
+   rex-agents setup
+   Codex, Antigravity, OpenCode and Pi read ~/.agents/skills, Claude Code reads ~/.claude/skills.
+   If one reports a conflict, show it to me. Don't use --force without my yes.
+4. Run `rex-agents status`, `rex-agents doctor` and `rex-agents adapters`. Read `rex-agents manual`.
+5. Tell me in a few lines what you installed, which agents are ready, and what still needs me,
+   such as a sign-in or approving a hook.
+
+Don't message, start or close other agents while you set this up. Agents that are already open need
+a new session to see the skill.
+```
+
+To do it by hand, follow the next section.
 
 ## Install
 
