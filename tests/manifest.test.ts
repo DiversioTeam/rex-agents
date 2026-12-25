@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -115,4 +115,19 @@ test("One-shot adapters execute headless and cannot participate in pane discover
   await assert.rejects(fanoutPeers(rex, registry, { harnesses: [adapter.id], prompt: "hello" }), /only supports --headless/);
   const out = await runHeadlessPeer(registry, { harness: adapter.id, cwd: process.cwd(), prompt: "hello", env: { PATH: process.env.PATH } });
   assert.equal(out.replyMarkdown, "Turn 1 | olleh");
+});
+
+test("ADAPTER-3 checking the source of a symlinked installation does not collide with itself", t => {
+  const root = mkdtempSync(join(tmpdir(), "rex-linked-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "rex-agents", "adapters");
+  mkdirSync(dir, { recursive: true });
+  const source = join(root, "source.json");
+  const installed = join(dir, "installed.json");
+  writeFileSync(source, JSON.stringify(base), { mode: 0o600 });
+  symlinkSync(source, installed);
+  const env = { XDG_CONFIG_HOME: root };
+  for (const path of [source, installed]) assert.equal(checkAdapterFile(path, env).id, base.id);
+  writeFileSync(join(dir, "second.json"), JSON.stringify(base), { mode: 0o600 });
+  assert.throws(() => checkAdapterFile(source, env), /collides/);
 });

@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { agyAdapter } from "./agy.js";
 import { aiderAdapter } from "./aider.js";
 import { claudeAdapter } from "./claude.js";
@@ -87,11 +87,17 @@ export function loadDeclarativeUserAdapters(env?: NodeJS.ProcessEnv, exclude?: s
   } catch {
     return { adapters, warnings: [`Cannot read adapters directory: ${dir}`] };
   }
+  let excludedPath = exclude && realpathSync(exclude);
   for (const fn of files) {
     if (!fn.endsWith(".json")) continue;
     const fullPath = join(dir, fn);
-    if (exclude && resolve(fullPath) === resolve(exclude)) continue;
     try {
+      // Contributors often symlink a source manifest into the registry.
+      // Exclude one installation only. A second registration must still collide.
+      if (excludedPath && realpathSync(fullPath) === excludedPath) {
+        excludedPath = undefined;
+        continue;
+      }
       const adapter = readManifest(fullPath);
       const names = registerNames(adapter, reservedIds);
       for (const name of names) reservedIds.add(name);
