@@ -24,6 +24,7 @@ Use `rex-agents` whenever the user wants you to inspect, read from, talk to, spi
 | *"Have a fresh Codex review my unstaged diff and close it when done."* | `rex-agents ask new:codex "<prompt>" --read-only` (`--headless` for no UI pane; `--keep` to leave open) |
 | *"Open Claude, Codex, and Agy in parallel to critique this RFC and clean up."* | `rex-agents fanout --headless --harnesses claude,codex,agy --read-only "<prompt>"` (omit `--headless` when the user wants live visible Rex panes) |
 | *"Spin up 3–5 parallel workers to edit/test different modules without pausing on every prompt."* | Inspect `rex-agents adapters --json` and **ask the user once** for confirmation naming exact flags -> then run `rex-agents spawn <h> --dangerous` or `rex-agents fanout --harnesses ... --dangerous` |
+| *"Which account is this session on?"* or *"Run that reviewer on my personal account."* | `rex-agents account` (which account each harness starts on here) -> `rex-agents ask new:codex --account personal --headless --read-only "<prompt>"` |
 | *"Expose rex-agents as an MCP server for my AI client."* | `rex-agents mcp --print-config` (registers `rex-agents mcp` over stdio with zero daemon) |
 | *"Use a subagent to interview a persistent Claude split across 2 turns, having it use its own subagents."* | Delegate to your native subagent -> `rex-agents spawn claude --split right --as @auditor --read-only` -> `rex-agents ask @auditor "..." --subagents encourage` -> follow-up `ask` -> `rex-agents close @auditor` |
 
@@ -85,6 +86,12 @@ rex-agents close --mine
 
 # 7. Optional zero-daemon stdio MCP server (for MCP-native hosts/clients)
 rex-agents mcp --print-config
+
+# 8. Accounts: named sign-ins (for example company and personal) for Claude, Codex and Pi on this machine
+rex-agents account                     # which account each harness starts on from this shell
+rex-agents account list                # every named account, and whether its recorded sign-in is still there
+rex-agents ask new:claude --account personal --headless --read-only "Review the tests"
+rex-agents spawn codex --account personal --as @side
 ```
 
 ## Unattended Fan-Out & Verification Contract (Follow Every Time)
@@ -108,6 +115,15 @@ Never fire-and-forget peer agents and leave the user waiting on stuck panes:
 2. **Callee-side subagents (`--subagents allow|encourage|forbid`):** Use `--subagents encourage` for broad multi-module audits, or `--subagents forbid` for fast answers strictly from existing session memory.
 
 For adapter capabilities, dangerous-mode flags, overrides, and diagnostics (`rex-agents doctor`), see [references/adapters.md](./references/adapters.md).
+
+## Accounts (never switch on your own)
+
+An account is a name the user gave to one sign-in, with its own folder per harness. Use `--account NAME` on `spawn`, `ask new:` and `fanout` only when the user named the account for this task, or after asking them once. Which account pays for work is the user's decision: a plan's limits and a company's terms depend on it.
+
+- Before a long or costly run, check `rex-agents account`. If it says `ANOTHER SIGN-IN`, `not signed in` or `signed in, not recorded`, stop and tell the user. Do not sign in, adopt or rename anything for them.
+- A launch on an account whose folder holds another sign-in is refused before anything starts. Report it. Do not retry on another account.
+- `--account` starts local peers only. A peer that is already running stays on the account it was started on.
+- Labels are what screens show. They are never addresses: do not put an email address or a person's name in `--label`.
 
 ## Safety Rules (Enforced by `rex-agents`)
 

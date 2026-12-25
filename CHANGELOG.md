@@ -6,6 +6,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 - Add `rex-agents account`: name your sign-ins (for example company and personal), see which one Claude, Codex and Pi start on, and start a peer on another with `--account NAME` on `spawn`, `ask new:` and `fanout`. A folder where somebody else is signed in than the recorded account is refused, so work never lands on the wrong plan unnoticed. Nothing switches on its own.
 - Show the account commands in the README with two recordings, made from invented accounts by `node scripts/record-demos.mjs --accounts`. `rex-agents account` no longer prints folders; `account list` and `--json` still do.
+- Tell agents in the bundled skill when to use `--account`, and that they never switch, sign in or adopt on their own.
 - Read a peer's conversation from the folder that peer itself uses, also when the caller's shell is on another account (Linux; leased peers everywhere).
 - Reduce lock contention when several callers wait to ask the same pane. Only a locked queue check can grant permission to send.
 - Report a headless delivery failure when a worker exits successfully with part of the prompt still queued.
