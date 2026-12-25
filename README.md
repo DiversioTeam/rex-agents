@@ -42,7 +42,7 @@ A name gives you a stable way to address a pane. It grants no extra permissions.
 
 ## See It in Action
 
-The recordings use the built CLI and `jq` to show selected JSON fields. Commands are scripted and pauses shortened. The first three clips use [a deterministic demo peer](./examples/rex-demo) that reverses the last line and counts turns. The fourth uses two model providers.
+The recordings use the built CLI and `jq` to show selected JSON fields. Commands are scripted and pauses shortened. The first three clips use [a deterministic demo peer](./examples/rex-demo) that reverses the last line and counts turns. The fourth uses two model providers. The last two use two invented accounts in a home folder of their own.
 
 ### 1. Ask the same peer twice
 
@@ -75,6 +75,22 @@ This read-only headless run asks both peers the same question. Check each worker
 ![Claude and Codex each return HTTP status 429 for Too Many Requests](./docs/assets/fanout.gif)
 
 [Replay the fanout](./docs/assets/fanout.cast) · [Recording instructions](./docs/quality/gates.md#readme-recordings)
+
+### 5. See and switch accounts
+
+`rex-agents account` says which account each harness starts on from this shell. After `eval "$(rex-agents account shell)"` in your shell profile, `acct use NAME` moves the shell to another account, and every harness you start from it follows. Nothing switches on its own.
+
+![Both harnesses are on the company account, and on the personal one after acct use personal](./docs/assets/accounts.gif)
+
+[Replay the switch](./docs/assets/accounts.cast) · [Set up your accounts](#example-8--company-and-personal-accounts-on-one-machine)
+
+### 6. A wrong sign-in starts nothing
+
+`--account NAME` starts a peer on that account. Here somebody signed the personal account in to the folder that was set up for a client. The request is refused before anything runs, so no work lands on the wrong plan.
+
+![A peer asked to start on the client account is refused because the personal account is signed in there](./docs/assets/wrong-sign-in.gif)
+
+[Replay the refusal](./docs/assets/wrong-sign-in.cast)
 
 Download a linked `.cast` and run `asciinema play FILE.cast` for keyboard playback and pause controls. The [copyable examples](#progressive-examples-in-rex) cover real harnesses, nested requests and remote hosts.
 

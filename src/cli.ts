@@ -177,15 +177,19 @@ const SIGN_IN_WORDS: Record<string, string> = {
   unnamed: "no name",
 };
 
-function accountRows(rows: readonly { account: string | null; label: string | null; harness: string; home: string; state: string; signedInAs: string | null }[]): string {
+/** `folders: false` for the question "which account am I on": the folder is in `--json` and in `account list`. */
+function accountRows(
+  rows: readonly { account: string | null; label: string | null; harness: string; home: string; state: string; signedInAs: string | null }[],
+  folders = true,
+): string {
   const cells = rows.map((row) => [
     row.harness,
     row.account ?? "-",
     row.label ?? "-",
     SIGN_IN_WORDS[row.state] + (row.state === "other" ? ` (${row.signedInAs ?? "no name"})` : ""),
-    row.home,
+    ...(folders ? [row.home] : []),
   ]);
-  const head = ["harness", "account", "label", "sign-in", "folder"];
+  const head = ["harness", "account", "label", "sign-in", ...(folders ? ["folder"] : [])];
   const widths = head.map((title, i) => Math.max(title.length, ...cells.map((cell) => cell[i]!.length)));
   return [head, ...cells].map((cell) => cell.map((value, i) => (i === cell.length - 1 ? value : value.padEnd(widths[i]!))).join("  ")).join("\n");
 }
@@ -198,7 +202,7 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   const say = (value: unknown, plain: string) => console.log(jsonOut ? JSON.stringify(value, null, 2) : plain);
   if (sub === "which") {
     const rows = whichAccounts();
-    say({ harnesses: rows }, accountRows(rows) + (rows.every((row) => row.state === "unnamed") ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : ""));
+    say({ harnesses: rows }, accountRows(rows, false) + (rows.every((row) => row.state === "unnamed") ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : ""));
     if (rows.some((row) => row.state === "other")) process.exitCode = 1;
     return;
   }

@@ -5,6 +5,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 ## Unreleased
 
 - Add `rex-agents account`: name your sign-ins (for example company and personal), see which one Claude, Codex and Pi start on, and start a peer on another with `--account NAME` on `spawn`, `ask new:` and `fanout`. A folder where somebody else is signed in than the recorded account is refused, so work never lands on the wrong plan unnoticed. Nothing switches on its own.
+- Show the account commands in the README with two recordings, made from invented accounts by `node scripts/record-demos.mjs --accounts`. `rex-agents account` no longer prints folders; `account list` and `--json` still do.
 - Read a peer's conversation from the folder that peer itself uses, also when the caller's shell is on another account (Linux; leased peers everywhere).
 - Restore the default depth of one for an empty `REX_AGENTS_MAX_DEPTH`. Explicit zero and invalid numeric limits remain errors.
 - Keep nested consultations in the original recipient’s repository, including after a directory change.
