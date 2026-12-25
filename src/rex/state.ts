@@ -483,6 +483,15 @@ export function writeAccountBinding(binding: Omit<AccountBinding, "at">, env?: N
   }
 }
 
+/** The pane is gone, and a pane's name is never used twice: its record has nothing left to say. */
+export function removeAccountBinding(blockId: string, env?: NodeJS.ProcessEnv): void {
+  try {
+    unlinkSync(bindingPath(blockId, env));
+  } catch {
+    // Not there, or not ours to remove: closing a pane never fails over its record.
+  }
+}
+
 /**
  * `none`: this pane's peer was not started on an account by rex-agents. `damaged`: it was, and what it was started
  * with can't be read. The two are never the same answer: the second holds a prompt back.

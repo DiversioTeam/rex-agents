@@ -4,6 +4,8 @@ import {
   accountShellLines,
   addAccount,
   adoptAccount,
+  broughtAlong,
+  shareAccount,
   leftBehind,
   listProfiles,
   noteTrouble,
@@ -257,6 +259,33 @@ function noteAdvice(): string {
   );
 }
 
+/** What an account's folders share with the usual ones, in words. Only what is news gets a line of its own. */
+function shareLines(rows: ReturnType<typeof shareAccount>, all: boolean): string[] {
+  const lines: string[] = [];
+  for (const row of rows) {
+    const who = `"${row.account}" on ${row.harness}`;
+    if (row.usual) {
+      if (all) lines.push(`${who} is the usual folder itself (${row.hub}).`);
+      continue;
+    }
+    const nothing = row.shared.length + row.own.length + row.diverged.length + row.absent.length === 0;
+    if (nothing) {
+      if (all) lines.push(row.harness === "pi" ? `${who} shares nothing: who is signed in to Pi can't be checked, so its folder is kept apart.` : `${who} shares nothing: ${row.hub} is not there.`);
+      continue;
+    }
+    if (all) lines.push(`${who} shares with ${row.hub}: ${row.shared.join(", ") || "nothing yet"}.`);
+    if (row.mended.length) lines.push(`  linked again: ${row.mended.join(", ")}.`);
+    if (row.own.length) lines.push(`${all ? "  " : `${who}: `}its own, not shared: ${row.own.join(", ")}. To share one, move it away from ${row.home} and run: rex-agents account share ${row.account}`);
+    for (const name of row.diverged) {
+      lines.push(
+        `${all ? "  " : `${who}: `}${name} is no longer shared: something wrote a file of its own over the link, and it says something else than the usual one. ` +
+          `Compare ${join(row.home, name)} with ${join(row.hub, name)}, remove the one in the account's folder, then run: rex-agents account share ${row.account}`,
+      );
+    }
+  }
+  return lines;
+}
+
 /** `rex-agents account ...`: names for sign-ins. Never starts, stops or signs in anything itself. */
 function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   const sub = flags.positionals[0] ?? "which";
@@ -264,7 +293,7 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   const harnesses = [...(flags.values.get("--harness")?.split(",") ?? []), ...flags.positionals.slice(2)].map((h) => h.trim()).filter(Boolean);
   const say = (value: unknown, plain: string) => console.log(jsonOut ? JSON.stringify(value, null, 2) : plain);
   // An option that a command doesn't take is refused. Ignoring one makes a command do more than was asked.
-  const takes: Record<string, readonly string[]> = { which: ["--harness"], list: ["--harness"], ls: ["--harness"], add: ["--harness", "--label", "--usual"], adopt: ["--harness"], env: ["--harness"] };
+  const takes: Record<string, readonly string[]> = { which: ["--harness"], list: ["--harness"], ls: ["--harness"], add: ["--harness", "--label", "--usual"], adopt: ["--harness"], env: ["--harness"], share: ["--harness"] };
   const given = [...["--harness", "--label"].filter((flag) => flags.values.has(flag)), ...(flags.booleans.has("--usual") ? ["--usual"] : [])];
   const refused = given.find((flag) => !(takes[sub] ?? []).includes(flag));
   if (refused) throw new Error(`account ${sub} doesn't take ${refused}. Nothing was changed.`);
@@ -313,7 +342,16 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
     const keys = keyed.map((row) => `${row.overriddenBy.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of a sign-in. A peer that rex-agents starts on a named account whose sign-in is as recorded leaves it out.`);
     const trouble = noteAdvice();
     if (trouble) process.exitCode = 1;
-    say({ accounts: rows, notUnderstood: noteTrouble() }, rows.length || trouble ? (rows.length ? accountRows(rows) : "No account in the note could be used.") + accountAdvice(rows) + (keys.length ? `\n${keys.join("\n")}` : "") + trouble : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    // What a folder shares is said here only when it is news: something of its own, or a link written over.
+    const shares = [...new Set(rows.map((row) => row.account))].flatMap((account) => {
+      try {
+        return shareAccount(account, harnesses, { dry: true });
+      } catch {
+        return [];
+      }
+    });
+    const apart = shareLines(shares, false);
+    say({ accounts: rows, shares, notUnderstood: noteTrouble() }, rows.length || trouble ? (rows.length ? accountRows(rows) : "No account in the note could be used.") + accountAdvice(rows) + (apart.length ? `\n\n${apart.join("\n")}` : "") + (keys.length ? `\n${keys.join("\n")}` : "") + trouble : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
     if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
     return;
   }
@@ -326,7 +364,15 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
         process.stderr.write(`rex-agents: nobody is signed in to ${harness} in its usual folder, so it got no name. To name it anyway: rex-agents account add ${name} --usual --harness ${harness}\n`);
       }
     }
-    say({ accounts: rows }, accountRows(rows) + (todo.length
+    const along = broughtAlong();
+    const fresh = flags.booleans.has("--usual") ? [] : shareAccount(name, harnesses, { dry: true }).filter((row) => !row.usual && row.shared.length > 0);
+    const came = fresh.length
+      ? `\n\nThe new folders share settings, skills and conversations with the usual ones (${fresh.map((row) => row.harness).join(", ")}). Only the sign-in is their own. See: rex-agents account share ${name}` +
+        along.filter((one) => one.seeded).map((one) =>
+          `\nClaude keeps its MCP servers and trusted folders with the sign-in, so those were copied once: ${one.seeded!.servers.length} server${one.seeded!.servers.length === 1 ? "" : "s"}, ${one.seeded!.trusted} trusted folder${one.seeded!.trusted === 1 ? "" : "s"}.` +
+          (one.seeded!.left.length ? ` Left out, because it carries a key of its own: ${one.seeded!.left.join(", ")}.` : "")).join("")
+      : "";
+    say({ accounts: rows, shares: fresh, broughtAlong: along }, accountRows(rows) + came + (todo.length
       ? "\n\nSign in once in each folder, then record it:\n" + todo.map((row) => `  ${signInHint(row.harness, row.usual ? null : row.home)}`).join("\n") + `\n  rex-agents account adopt ${name}`
       : ""));
     return;
@@ -356,6 +402,14 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   }
   if (sub === "shell") {
     say({ function: ACCOUNT_SHELL_FUNCTION }, ACCOUNT_SHELL_FUNCTION);
+    return;
+  }
+  if (sub === "share") {
+    // Links what is shared, again where a link was written over by the same words. Never replaces anything.
+    const rows = shareAccount(name, harnesses);
+    if (rows.length === 0) throw new Error(`"${name}" has no folder on ${harnesses.length ? harnesses.join(", ") : "any harness"} yet.`);
+    say({ shares: rows }, shareLines(rows, true).join("\n"));
+    if (rows.some((row) => row.diverged.length > 0)) process.exitCode = 1;
     return;
   }
   if (sub === "rm" || sub === "remove") {

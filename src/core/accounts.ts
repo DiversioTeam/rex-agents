@@ -20,6 +20,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, 
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
+import { type Seeded, type ShareReport, mendShare, seedClaudeNote, shareFolder, signInSettings } from "./sharing.js";
 
 export interface AccountProfile {
   /** The folder with the sign-in. `null` is the harness's usual folder. */
@@ -780,6 +781,9 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
       if (fresh) mkdirSync(home, { recursive: true, mode: 0o700 });
       profiles[name] = { home, identity: null };
       if (fresh) made.push(harness);
+      // A new folder starts with the usual one's settings, skills and conversations. A folder that was there
+      // already is somebody's: `account share` links it when they ask.
+      if (fresh) begin(harness, home, env);
     }
   }
   if (opts.usual && !opts.harnesses?.length && !note.accounts[name] && !made.some((harness) => ACCOUNT_HARNESSES[harness]!.checks)) {
@@ -789,6 +793,69 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
   recordIdentities(note, name, opts.usual ? made : [], env);
   writeAccounts(note, env);
   return listProfiles(env).filter((row) => row.account === name);
+}
+
+/** What an account's folder got when it was made, for the screen that made it. Never a reason for `add` to fail. */
+const begun = new WeakMap<NodeJS.ProcessEnv, { harness: string; seeded: Seeded | null }[]>();
+
+function begin(harness: string, home: string, env: NodeJS.ProcessEnv): void {
+  try {
+    shareFolder(harness, usualHome(harness, env), home);
+    if (harness === "claude") {
+      const seeded = seedClaudeNote(join(env.HOME?.trim() || homedir(), ".claude.json"), join(home, ".claude.json"));
+      begun.set(env, [...(begun.get(env) ?? []), { harness, seeded }]);
+    }
+  } catch (err) {
+    process.stderr.write(`rex-agents: ${harness} for this account shares nothing yet: ${err instanceof Error ? err.message : String(err)}. Try: rex-agents account share\n`);
+  }
+}
+
+/** What the last `addAccount` with this environment brought along from the usual folders. */
+export function broughtAlong(env: NodeJS.ProcessEnv = process.env): { harness: string; seeded: Seeded | null }[] {
+  return begun.get(env) ?? [];
+}
+
+/** What each folder of an account shares with the usual one. With `mend`, links are made (again) where that loses nothing. */
+export function shareAccount(
+  nameIn: string | undefined,
+  harnessesIn: readonly string[] | undefined,
+  opts: { dry?: boolean } = {},
+  env: NodeJS.ProcessEnv = process.env,
+): (ShareReport & { account: string; mended: string[]; differs: string[]; usual: boolean })[] {
+  const name = checkName(nameIn);
+  const note = readAccounts(env);
+  if (!note.accounts[name]) throw new Error(`No account named "${name}".`);
+  const harnesses = (harnessesIn?.length ? harnessesIn : Object.keys(ACCOUNT_HARNESSES)).map((h) => (checkHarness(h), h));
+  const rows = [];
+  for (const harness of harnesses) {
+    const profile = note.profiles[harness]?.[name];
+    if (!profile) continue;
+    const hub = usualHome(harness, env);
+    const { home, usual } = profileHome(harness, profile, env);
+    if (profile.home !== null && isLink(home)) throw new Error(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was changed.`);
+    const mended = usual || opts.dry ? { mended: [], differs: [] } : mendShare(harness, hub, home);
+    const report = shareFolder(harness, hub, home, { dry: opts.dry });
+    rows.push({ ...report, account: name, usual, mended: mended.mended, differs: mended.differs });
+  }
+  return rows;
+}
+
+/**
+ * Before a start in an account's own folder: link what the usual folder got since. Said beside the answer when a
+ * link was written over. Never a reason for a launch to fail.
+ */
+function topUp(launch: AccountLaunch, env: NodeJS.ProcessEnv): void {
+  if (launch.home === null) return;
+  try {
+    const report = shareFolder(launch.harness, usualHome(launch.harness, env), launch.home);
+    if (report.diverged.length > 0) {
+      process.stderr.write(
+        `rex-agents: ${launch.harness} for "${launch.account}" no longer shares ${report.diverged.join(", ")}: something wrote a file of its own over the link. See: rex-agents account share ${launch.account}\n`,
+      );
+    }
+  } catch (err) {
+    process.stderr.write(`rex-agents: could not link what ${launch.harness} for "${launch.account}" shares: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
 }
 
 /** Writes down who is signed in in an account's folders now. Refuses a sign-in that already has another name. */
@@ -943,6 +1010,16 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
       if (!folder) return refused(`The ${harness} folder of "${name}" is not there, is not a folder or can't be opened: ${home}. Nothing was started.`);
     }
     return { kind: "proven", launch: launch(false, false) };
+  }
+  // Settings that name another credential reach every account, since settings are shared. Then the sign-in in
+  // the folder is not what would be used, whatever it says.
+  const elsewhere = signInSettings(harness, home, known.overrides);
+  if (elsewhere.length > 0) {
+    if (ask.asIs) return { kind: "as_is", launch: launch(false, true) };
+    return refused(
+      `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
+        `Take that out of ${join(home, harness === "codex" ? "config.toml" : "settings.json")}.` + AS_IS_HINT,
+    );
   }
   const { state, signedInAs } = stateOf(harness, profile, note, env);
   // A key stands in for a sign-in only when nobody named the account (a named account is started without keys),
@@ -1200,6 +1277,7 @@ export function accountLaunchEnv(harness: string, account: string | undefined, e
   if (decision.kind === "unnamed" && decision.folder) return { ...env, [decision.variable]: decision.folder };
   if (decision.kind !== "proven" && decision.kind !== "as_is") return env;
   warnUnchecked(decision.launch);
+  topUp(decision.launch, env);
   return applyAccountLaunch(decision.launch, env);
 }
 
@@ -1247,6 +1325,7 @@ export function paneLaunch(harness: string, ask: { account?: string; asIs?: bool
     case "proven":
     case "as_is":
       warnUnchecked(decision.launch);
+      topUp(decision.launch, env);
       return { env: applyAccountLaunch(decision.launch, env), prefix: accountCommandPrefix(decision.launch), launch: decision.launch };
     case "unnamed":
       return { env, prefix: decision.prefix };
@@ -1309,6 +1388,7 @@ export function accountShellLines(nameIn: string | undefined, harnessesIn: reado
   const lines = harnesses.map((harness) => {
     try {
       const launch = resolveAccountLaunch(harness, name, env, note);
+      topUp(launch, env);
       return launch.home === null ? `unset ${launch.variable}` : `export ${launch.variable}=${quote(launch.home)}`;
     } catch (err) {
       wrong.push((err instanceof Error ? err.message : String(err)).replace(/ Nothing was started\./, "").replace(AS_IS_HINT, ""));

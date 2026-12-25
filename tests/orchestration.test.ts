@@ -231,8 +231,15 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
       { status: "active", blockId: "block:claude-2", spawnedPid: process.pid },
       env,
     );
+    // A pane that was started on an account has a record of that. It goes with the pane: a pane's name is
+    // never used twice, and a record nobody removes would lie in the state folder for two months.
+    const { readAccountBinding: bindingOf, writeAccountBinding: bind } = await import("../src/rex/state.js");
+    bind({ blockId: "block:claude-2", harness: "claude", account: "personal", folder: "/somewhere", usual: false, identity: "org-personal", unchecked: false }, env);
+    bind({ blockId: "block:stays-open", harness: "claude", account: "personal", folder: "/somewhere", usual: false, identity: "org-personal", unchecked: false }, env);
     const leasedClose = await closeLeasedPanes(fake, { blockIds: ["block:claude-2"], env });
     assert.deepEqual(leasedClose.closedBlocks, ["block:claude-2"]);
+    assert.equal(bindingOf("block:claude-2", env).state, "none");
+    assert.equal(bindingOf("block:stays-open", env).state, "found", "a pane that was not closed keeps its record");
 
     // Follow-up read-only asks report `enforced_by_lease` ONLY when the lease explicitly recorded
     // `readOnlyEnforced: true`, never for dangerous leases or legacy leases omitting the field.

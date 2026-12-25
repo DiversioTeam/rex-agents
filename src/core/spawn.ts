@@ -11,6 +11,7 @@ import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } 
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   readAccountBinding,
+  removeAccountBinding,
   writeAccountBinding,
   createPreSpawnLease,
   getProcessStartSignature,
@@ -1133,10 +1134,12 @@ export async function closeLeasedPanes(
       closedBlocks.push(blockId);
       await updateLease(lease.leaseId, { status: "released" }, env);
       await removeAliasesForBlock(blockId, who.instance_id, env);
+      removeAccountBinding(blockId, env);
     } catch (err: unknown) {
       if (isConfirmedBlockMissingError(err)) {
         await updateLease(lease.leaseId, { status: "released" }, env);
         await removeAliasesForBlock(blockId, who.instance_id, env);
+        removeAccountBinding(blockId, env);
         alreadyClosedBlocks.push(blockId);
         skipped.push({
           blockId,
