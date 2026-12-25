@@ -280,6 +280,26 @@ The screens, `acct use`, pane launches, headless launches and fanout all use tha
 
 What it costs: a shell on a named account that is signed out or was never recorded is refused, so it needs an explicit way to say "start here anyway". What it doesn't solve: reading each harness's sign-in files correctly. That needs one small table per harness taken from its source, tested with every kind of login, or asking the harness itself who is signed in.
 
+## Accounts, the rebuild (2026-12-25)
+
+The owner agreed to the rebuild. `4ff7d4b` replaces the separate decisions with one function, `decideLaunch`, that answers every new peer with exactly one of: not in use, proven, key, no name, as it is, refused. What it closes from the last pass:
+
+| ID | How |
+| --- | --- |
+| A51 | A recorded account whose sign-in is not in its file is not proven, so it is refused unless a key that arrives stands in or `--as-is` is passed. |
+| A52 | A key counts only if the harness reads it and it reaches the peer. `OPENAI_API_KEY` is neither for Codex. |
+| A53 | Codex's `auth_mode` decides how its file is read: a ChatGPT sign-in that also stores a key counts by its tokens. |
+| A54 | What a pane's peer was started with is a file of its own for each pane. No process number in it still counts; a file that can't be read holds the prompt back; nothing that happens to the leases can lose it. |
+| A55 | `account add NAME` refuses when the note has something under that name it didn't understand. |
+| A56 | Only a Claude sign-in in `.credentials.json` counts as one. |
+| A57 | Two names with the same recorded number are both "can't tell who". |
+
+Each has a test that was seen to fail with its rule switched off: "every launch gets exactly one answer…", "how each harness signs in is read from its own files…", "two names for one sign-in are not both fine…", "the account screen says what a peer started from this shell would do", "a pane's record of what it was started with is written before anything is sent to it", and ACCT-1.
+
+What the rebuild costs, as the owner was told: a shell on a named account that is signed out or was never recorded no longer starts a peer by itself. `--as-is` does, and says that nothing was checked. Accounts that sign in with a key or keep their sign-in in a keyring need it every time.
+
+Still open: A58 (the fake Rex in the tests ignores the callback before Enter), and the documented limits in the README.
+
 ### Verdict
 
-NOT READY, and not to be made ready by more of the same. Six rounds found ways for work to land on another plan than the one named or shown. The first three were ordinary use (a key in the shell, a switched shell, `add` run twice) and are closed with tests. The last three needed a damaged note, an expired record or an unusual sign-in file, and each round's fixes opened one or two new ones. The gate passes on `1b1cbcb` with 154 tests. Before anything is merged or released: rebuild the launch decision in the shape above, have two families read that, and try the commands once with real sign-ins on a machine whose owner agreed. Until then the branch stays local.
+NOT READY YET. The first six rounds found ways for work to land on another plan than the one named or shown, and the last three kept finding the same fault in new places. The rebuild in `4ff7d4b` removes the place that fault lived in: there is no longer an answer that means both "nothing to say" and "can't tell". It is being read by two model families. Before anything is merged or released: that review clean, and one try with real sign-ins on a machine whose owner agreed. Until then the branch stays local.
