@@ -26,3 +26,14 @@ test("TERM-1 help and adapter fields stay readable across terminal widths", t =>
     }
   }
 });
+
+test("TERM-2 wrapped command descriptions align with their shorter neighbors", () => {
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e",
+    'Object.defineProperty(process.stdout, "columns", {value: 76}); await import("./dist/src/cli.js");',
+    "cli", "--help"], { encoding: "utf8" });
+  assert.equal(result.status, 0);
+  const rows = result.stdout.split("\n");
+  const column = (name: string, token: string) => rows.find(line => line.startsWith("  " + name + " "))!.indexOf(token);
+  assert.equal(column("doctor", "Check"), column("hosts", "List"));
+  assert.equal(column("fanout", "Ask"), column("hosts", "List"));
+});

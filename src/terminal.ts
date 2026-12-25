@@ -3,8 +3,9 @@
 export function terminalText(text: string, width = process.stdout.columns): string {
   if (!width || width < 30) return text;
   return text.split("\n").map(line => {
-    if (line.length <= width || /^  (?:rex-agents |printf )/.test(line)) return line;
+    if (/^  (?:rex-agents |printf )/.test(line)) return line;
     const columns = /^  (\S.*?)(?: {2,})(\S.*)$/.exec(line);
+    if (line.length <= width && (!columns || width >= 70)) return line;
     const rows: string[] = [];
     let indent = "";
     let current = "";
@@ -14,7 +15,7 @@ export function terminalText(text: string, width = process.stdout.columns): stri
         rows.push("  " + label);
         current = indent = "    ";
       } else {
-        current = ("  " + label).padEnd(32);
+        current = line.slice(0, line.length - columns[2]!.length);
         indent = " ".repeat(current.length);
       }
       line = columns[2]!;
