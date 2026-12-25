@@ -141,7 +141,31 @@ Other eyes on `740102d`, with invented homes and invented sign-ins: two code rev
 - Where the system doesn't show a process's environment (macOS), a peer that a person started by hand on another account is still read from the caller's folder.
 - Not confirmed by anybody: that Claude's recorded number always matches the credential it uses, and that a pane resumed after a Rex restart keeps its account's folder.
 
+## Accounts, pass 2 (2026-12-25)
+
+Two reviewers from different model families read `98742f8`. Both said not to merge.
+
+| ID | Severity | What was wrong | Who found it | Fixed in | Guarded by |
+| --- | --- | --- | --- | --- | --- |
+| A16 | Breaking | A note that could not be read or parsed switched the checks off silently: the shell had no account, the pane lost its folder, a prompt was not checked. | Both reviewers | d8afd38 | "a note that is there and can't be understood stops a launch instead of switching the check off" |
+| A17 | Breaking | My own cleaning of the note read a damaged folder entry as the usual folder, which is another account, and the next write deleted everything it had not understood. | Both reviewers | d8afd38 | "only a provider's number is recorded and shown, whatever the files hold" |
+| A18 | Breaking | `account add company --usual`, the command the tool itself suggests, named harnesses nobody was signed in to. Every launch there was then refused, also for somebody who uses that harness with a key. | Reviewer | d8afd38 | "naming the usual sign-ins never holds a harness to a sign-in that isn't there" |
+| A19 | Breaking | The lock I added could spin for ever on a folder that can't be written, and could be taken from a program that was only slow, which then overwrote the newer change and removed its successor's lock. | Both reviewers | d8afd38 | "the lock is never taken from a program that still runs, and never waits for ever" |
+| A20 | Breaking | A running peer was checked against what its account's name meant today, and only before the wait for its turn, which can be minutes. | Both reviewers | d8afd38 | "a prompt is held back when the sign-in changed after the peer started"; the two checks inside `askPeer` are not run by a test |
+| A21 | Hurts | With `CLAUDE_CONFIG_DIR` naming the usual folder, the screen read one sign-in and the launch checked another and cleared the variable. | Both reviewers | d8afd38 | "which reads the file the harness would read, and says when a shell is on folders without a name" |
+| A22 | Hurts | This machine reached by its own host label skipped the account check, the key removal and the lease. | Both reviewers | d8afd38 | "the command a pane is opened with carries the account, and a wrong sign-in opens no pane" |
+| A23 | Hurts | A fanout without `--account` checked nobody up front. | Both reviewers | d8afd38 | "a fanout from a shell on a named account checks everybody first, without --account" |
+| A24 | Hurts | A string with the shape of a key passed as a provider's number. Labels that look empty were accepted. | Both reviewers | d8afd38 | "only a provider's number is recorded and shown, whatever the files hold" |
+| A25 | Minor | Newer provider switches (`CLAUDE_CODE_USE_MANTLE` and others) were not on the list. | Reviewer | d8afd38 | Any `CLAUDE_CODE_USE_…` set in the shell is treated the same; not tested by name |
+| A26 | Minor | No test went through the pane-opening code, and one compared a value with itself. | Both reviewers | d8afd38 | "the command a pane is opened with carries the account, and a wrong sign-in opens no pane" |
+
+### Left open after pass 2
+
+- The usual folders and their sign-in files may be links, and are followed. Many people keep them that way; refusing would break them.
+- When the Rex server runs with another home folder than the caller, a pane on the usual account uses the server's.
+- `rex-agents wait` after a restart and the polling for an unleased peer on macOS read from the caller's folder.
+- The checks inside `askPeer` (before the paste and before Enter) are covered only through `recheckAccount` itself.
+
 ### Not reviewed
 
-- `98742f8` is being read by two families now. Nobody but its author has used it yet, and nothing was tried against a real sign-in: every check used invented files.
-
+- `d8afd38` is being read by two families now. Nothing was tried against a real sign-in: every check used invented files, and no pane was opened in a real Rex with a named account.
