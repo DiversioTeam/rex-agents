@@ -24,8 +24,28 @@ import type {
 /**
  * OpenCode (`opencode`) built-in adapter.
  * Uses `opencode run --format json` for structured headless execution and
- * file-drop reply synchronization in interactive TUI mode.
+ * request-marked screen replies in interactive TUI mode.
  */
+function openCodeComposer(screen: string) {
+  const lines = screen.trimEnd().split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (/^opencode\s*>/.test(line)) {
+      return { text: lines.slice(i).join("\n").replace(/^opencode\s*> ?/, ""), outside: lines.slice(0, i).join("\n") };
+    }
+    if (!/^\s*╹▀{5}/.test(line) || !/^\s*┃  .+ · /.test(lines[i-1] ?? "")) continue;
+    let top = i - 2;
+    while (top > 0 && /^\s*┃/.test(lines[top-1]!)) top--;
+    const rows = lines.slice(top + 1, i - 2);
+    if (!rows.length || rows.some(row => !/^\s*┃/.test(row))) continue;
+    return {
+      text: rows.map(row => row.replace(/^\s*┃(?:  )?/, "")).join("\n"),
+      outside: [...lines.slice(0, top), ...lines.slice(i)].join("\n"),
+    };
+  }
+  return { text: "", outside: screen };
+}
+
 export const opencodeAdapter: HarnessAdapter = {
   id: "opencode",
   displayName: "OpenCode",
@@ -36,6 +56,7 @@ export const opencodeAdapter: HarnessAdapter = {
     headlessExec: true,
     structuredTranscript: "none",
     osc7501Support: "native",
+    screenWhenNoStatus: true,
     sameCwdDisambiguation: "heuristic",
     enforcesReadOnlyFlags: false,
     enforcesSubagentFlags: false,
@@ -121,12 +142,18 @@ export const opencodeAdapter: HarnessAdapter = {
     };
   },
 
+  readComposer: openCodeComposer,
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-18).join("\n");
+    const tail = screenText.trimEnd().split(/\r?\n/).slice(-18).join("\n");
     if (/Allow|Permission|Confirm/i.test(tail) && /\[y\/n\]|Enter/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false };
     }
-    if (tail.trim().length > 0) return { state: "ready", hasUnsentDraft: false };
+    if (/esc (?:to )?interrupt/i.test(tail)) return { state: "working", hasUnsentDraft: false };
+    const editor = openCodeComposer(screenText);
+    if (editor.outside !== screenText) {
+      const placeholder = /^Ask anything… "[^"\n]+"$/.test(editor.text);
+      return { state: "ready", hasUnsentDraft: !!editor.text && !placeholder };
+    }
     return { state: "unknown", hasUnsentDraft: false };
   },
 

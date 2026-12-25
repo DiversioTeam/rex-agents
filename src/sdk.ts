@@ -14,6 +14,7 @@ import {
 } from "./adapters/helpers.js";
 import type {
   BlockInspectionSnapshot,
+  ComposerSnapshot,
   DangerousModeCapability,
   DeclarativeAdapterManifest,
   DetectedHarness,
@@ -43,6 +44,9 @@ export interface AdapterConformanceFixture {
   sampleTranscriptRef?: TranscriptRef;
   expectedMinTurns?: number;
   readyScreenSample: string;
+  draftScreenSample?: string;
+  blockedScreenSample?: string;
+  reply?: { requestId: string; sinceCursor: Record<string, unknown>; markdown: string };
 }
 
 /**
@@ -63,10 +67,24 @@ export function verifyAdapterConformance(
   assert.equal(miss, null, `${adapter.id}.detectProcess must return null on unrelated processes`);
 
   const screenClass = adapter.classifyScreen(fixture.readyScreenSample);
-  assert.ok(
-    ["ready", "unknown", "working", "dialog_blocked", "shell"].includes(screenClass.state),
-    "classifyScreen must return a valid state",
-  );
+  assert.equal(screenClass.state, "ready", "Expected a ready editor");
+  assert.equal(screenClass.hasUnsentDraft, false, "Expected an empty editor");
+  if (fixture.draftScreenSample !== undefined) {
+    assert.ok(adapter.classifyScreen(fixture.draftScreenSample).hasUnsentDraft, "Draft missed");
+  }
+  if (fixture.blockedScreenSample !== undefined) {
+    assert.equal(adapter.classifyScreen(fixture.blockedScreenSample).state, "dialog_blocked");
+  }
+  if (fixture.reply) {
+    assert.ok(fixture.sampleTranscriptRef, "Reply fixtures require a transcript");
+    const { requestId, sinceCursor, markdown } = fixture.reply;
+    const reply = adapter.readTranscript(fixture.sampleTranscriptRef, { requestId, sinceCursor });
+    assert.equal(reply.matchedRequestTurnSeen, true, "Request was not correlated");
+    assert.ok(reply.matchedReplyFinalized ?? (reply.isIdle && !reply.hasPendingSubagents));
+    assert.equal(reply.matchedReplyMarkdown, markdown);
+    const miss = adapter.readTranscript(fixture.sampleTranscriptRef, { requestId: "unrelated-" + requestId, sinceCursor });
+    assert.ok(!miss.matchedRequestTurnSeen && !miss.matchedReplyMarkdown, "Unrelated request matched");
+  }
 
   if (fixture.sampleTranscriptRef) {
     const tx = adapter.readTranscript(fixture.sampleTranscriptRef);
@@ -79,6 +97,8 @@ export function verifyAdapterConformance(
     }
   }
 }
+
+export { checkAdapterFile } from "./adapters/registry.js";
 
 export {
   compareSemverDesc,
@@ -96,6 +116,7 @@ export {
 
 export type {
   BlockInspectionSnapshot,
+  ComposerSnapshot,
   DangerousModeCapability,
   DeclarativeAdapterManifest,
   DetectedHarness,

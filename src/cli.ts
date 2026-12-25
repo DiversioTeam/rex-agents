@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { requirePrompt } from "./core/prompt.js";
+import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/helpers.js";
-import { AdapterRegistry } from "./adapters/registry.js";
+import { AdapterRegistry, checkAdapterFile } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
 import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
@@ -29,6 +31,7 @@ interface ParsedFlags {
 }
 
 const VALUE_FLAGS = new Set([
+  "--check",
   "--session",
   "-s",
   "--harness",
@@ -49,7 +52,7 @@ const VALUE_FLAGS = new Set([
   "--effort",
   "--write-dir",
   "--mode",
-  "--max-depth",
+  "--max-depth", "--parent", "--lease-id",
   "--session-id",
   "--transcript",
   "--host",
@@ -114,19 +117,12 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
 
 function readPromptArg(flags: ParsedFlags, positionalStartIdx: number): string {
   const promptFile = flags.values.get("--prompt-file");
-  if (promptFile) {
-    return readFileSync(promptFile, "utf8").trim();
-  }
+  if (promptFile) return requirePrompt(readFileSync(promptFile, "utf8").trim());
   const rest = flags.positionals.slice(positionalStartIdx);
-  if (rest.length === 1 && rest[0] === "-") {
-    return readFileSync(0, "utf8").trim();
+  if ((rest.length === 1 && rest[0] === "-") || (!rest.length && !process.stdin.isTTY)) {
+    return requirePrompt(readFileSync(0, "utf8").trim());
   }
-  if (rest.length > 0) {
-    return rest.join(" ").trim();
-  }
-  if (!process.stdin.isTTY) {
-    return readFileSync(0, "utf8").trim();
-  }
+  if (rest.length) return requirePrompt(rest.join(" ").trim());
   throw new Error("Missing prompt text (pass inline prompt, --prompt-file <path>, or `-` on stdin)");
 }
 
@@ -174,13 +170,13 @@ async function main(): Promise<void> {
   let jsonOut = hasPreSeparatorJsonFlag(subArgv);
   try {
     if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help" || cmd === "manual") {
-      console.log(help(subArgv[0], cmd === "manual"));
+      console.log(terminalText(help(subArgv[0], cmd === "manual")));
       return;
     }
     const flags = parseArgs(subArgv);
     jsonOut = flags.booleans.has("--json");
     if (flags.booleans.has("-h") || flags.booleans.has("--help")) {
-      console.log(help(cmd));
+      console.log(terminalText(help(cmd)));
       return;
     }
     validateFlags(cmd, flags.values, flags.booleans, VALUE_FLAGS);
@@ -200,7 +196,7 @@ async function main(): Promise<void> {
     }
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
-      const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--allow-privileged-target"]
+      const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--parent", "--lease-id", "--allow-privileged-target"]
         : ["--model", "--effort", "--write-dir", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
@@ -208,6 +204,22 @@ async function main(): Promise<void> {
       throw new Error("--split targets the caller and conflicts with --session and --window.");
     }
     if (has("--ratio") && !has("--split")) throw new Error("--ratio requires --split.");
+    if (cmd === "adapters") {
+      if (flags.positionals.length && !subArgv.includes("--")) throw new Error("Use adapters --check FILE to validate a manifest.");
+      const path = flags.values.get("--check");
+      if (path) {
+        const result = checkAdapterFile(path);
+        if (jsonOut) console.log(JSON.stringify(result, null, 2));
+        else {
+          console.log(terminalFields(`${result.id} manifest valid`, [
+            `executable=${result.installed ? "found" : "missing"}`, `interactive=${result.interactive}`,
+            `headless=${result.headless}`, `composer=${result.composer}`,
+          ]));
+          for (const warning of result.warnings) console.error("Warning: " + warning);
+        }
+        return;
+      }
+    }
     const registry = new AdapterRegistry();
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
@@ -255,12 +267,21 @@ async function main(): Promise<void> {
       if (jsonOut) {
         console.log(JSON.stringify({ adapters: items, warnings: registry.warnings }, null, 2));
       } else {
+        for (const warning of registry.warnings) console.error("Warning: " + warning);
         for (const it of items) {
           const dm = it.capabilities.dangerousMode;
           const dmLabel = dm.interactiveFlags.length > 0 ? dm.interactiveFlags.join(" ") : "(none/override)";
-          console.log(
-            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported} | effort=${it.capabilities.effortLevels?.join(",") ?? "-"} | write-dir=${it.capabilities.writeDirectory ? "local" : "-"} | dangerous=${dmLabel}`,
-          );
+          const c = it.capabilities;
+          const status = it.installed ? "installed" : "missing";
+          const header = process.stdout.columns
+            ? `${it.id}  ${it.displayName}  (${status})`
+            : `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${status.padEnd(9)}`;
+          console.log(terminalFields(header, [
+            `interactive=${c.interactiveTui}`, `headless=${c.headlessExec}`,
+            `osc7501=${c.osc7501Support}`, `tx=${c.structuredTranscript}`,
+            `subagents=${c.subagents.supported}`, `effort=${c.effortLevels?.join(",") ?? "-"}`,
+            `write-dir=${c.writeDirectory ? "local" : "-"}`, `dangerous=${dmLabel}`,
+          ]));
         }
       }
       return;
@@ -787,6 +808,8 @@ async function main(): Promise<void> {
         waitIdleMs: parseSecondsToMs(flags.values.get("--wait-idle"), 120_000),
         waitReplyMs: waitMs,
         noWait: flags.booleans.has("--no-wait"),
+        parentRequestId: flags.values.get("--parent"),
+        leaseId: flags.values.get("--lease-id"),
         maxDepth: flags.values.get("--max-depth") ? Number(flags.values.get("--max-depth")) : undefined,
         sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
         redact,
@@ -810,6 +833,11 @@ async function main(): Promise<void> {
     if (cmd === "spawn") {
       const harnessName = flags.positionals[0];
       if (!harnessName) throw new Error("Usage: rex-agents spawn <harness> [options]");
+      const promptOpt =
+        flags.values.has("--prompt-file") || flags.positionals.length > 1
+          ? readPromptArg(flags, 1)
+          : undefined;
+
       const splitDir = flags.values.get("--split") as "right" | "left" | "above" | "below" | undefined;
       const spawnAlias = flags.values.get("--as") ?? flags.values.get("--alias");
       const rex = getRex();
@@ -832,11 +860,6 @@ async function main(): Promise<void> {
             name: flags.values.get("--window") || (spawnAlias ? `@${normalizeAliasName(spawnAlias)}` : `Peer: ${harnessName}`),
             sessionId: flags.values.get("--session") ?? (isSameLocal ? who.session_id : undefined),
           };
-
-      const promptOpt =
-        flags.values.has("--prompt-file") || flags.positionals.length > 1
-          ? readPromptArg(flags, 1)
-          : undefined;
 
       const permissionProfile = resolveLaunchPermissionProfile({
         readOnly: flags.booleans.has("--read-only"),

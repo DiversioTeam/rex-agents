@@ -17,6 +17,25 @@ const block_id = "block:target";
 const pid = Number(process.env.FAKE_PID) || process.ppid;
 const pasted = fs.existsSync(LOG + ".paste");
 switch (args[0]) {
+  case "do":
+    if (FAULT !== "batch") reject("no scripting");
+    out({ session_id, windows: {}, blocks: [{ block_id }], panes: {
+      [block_id]: { process: { ancestors: {} }, status: {}, resume: {}, title: "" }
+    } });
+    break;
+  case "events": {
+    if (FAULT !== "stream") reject("no streaming");
+    const event = { type: "session_event", payload: { session_id, event: {
+      type: "block_event", payload: { name: "program_status_changed", block_id }
+    } } };
+    const line = JSON.stringify(event);
+    console.log("invalid json");
+    console.log(line.replace(block_id, "block:other"));
+    process.stdout.write(line.slice(0, 12));
+    setTimeout(() => console.log(line.slice(12)), 100);
+    setTimeout(() => process.exit(0), 5000);
+    break;
+  }
   case "whoami": out({ instance_id: "test", host_id: "home", session_id }); break;
   case "ls": out({ sessions: [{ session_id }] }); break;
   case "session": out({ session_id }); break;

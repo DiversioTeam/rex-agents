@@ -2,6 +2,24 @@
 
 All notable changes to `@diversio/rex-agents` are documented in this file.
 
+## Unreleased
+
+- Restore the default depth of one for an empty `REX_AGENTS_MAX_DEPTH`. Explicit zero and invalid numeric limits remain errors.
+- Keep nested consultations in the original recipient’s repository, including after a directory change.
+- Keep approval and busy indicators visible to the OpenCode delivery check on tall terminals.
+- Recover an earlier marked answer with `wait` even if a later turn is running or waiting for approval.
+
+- Reject empty questions before starting a worker. Check linked adapter manifests by file identity and wrap terminal help at the available width.
+- Add replayable terminal walkthroughs and a local Rex gate with six concurrent requests to one peer.
+
+- Add `adapters --check FILE`, SDK `checkAdapterFile` and a working example with headless and live Rex tests. Support one-shot tools with `interactiveTui: false`. Reject unknown manifest fields, invalid flag arrays, name collisions and malformed JSON replies. Binary overrides require an absolute file path.
+- Exclude nested HERDR panes, check the foreground PID for marked screen replies and persist queue timeouts. Release the delivery queue if initial request storage fails.
+
+- Let an existing local peer consult another pane with an explicit depth budget and a parent request ID. Support process-pinned local asks when the operating system hides a leased process’s working directory.
+- Group discovery reads through Rex Lua and wake waiting callers on native status events. Older Rex clients retain individual reads and polling.
+- Collect request-marked advisory replies when no private transcript is mapped. Recognize OpenCode’s editor and collapsed paste, plus Aider’s repeated prompt and startup dialog. Refuse unknown editors.
+- Add editor parsing and request correlation to the adapter SDK, model and effort options to JSON manifests, and reasoning effort to Aider. Preserve session IDs and secondary transcript paths across waits.
+
 ## 0.5.0 - 2026-12-19
 
 ### Added

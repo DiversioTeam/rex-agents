@@ -41,9 +41,9 @@ test("CLI-2 effort is independent of permissions and fanout validates before lau
   const log = join(dir, "log");
   const binary = join(dir,"agy");
   writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$LOG"\necho \'{"status":"SUCCESS","response":"answer"}\'\n', {mode: 0o755});
-  const env = { AGY_CLI_PATH: binary, AIDER_CLI_PATH: binary, LOG: log };
+  const env = { AGY_CLI_PATH: binary, OPENCODE_CLI_PATH: binary, LOG: log };
   const opts = ["--headless","--effort","high","--json","test"];
-  for (const args of [["fanout","--harnesses","agy,aider",...opts], ["ask","new:agy",...opts,"--effort","bad"]]) {
+  for (const args of [["fanout","--harnesses","agy,opencode",...opts], ["ask","new:agy",...opts,"--effort","bad"]]) {
     const res = cli(args,env);
     assert.equal(res.status, 1);
     assert.match(JSON.parse(res.stdout).error, /effort/i);
@@ -153,4 +153,25 @@ test("CLI-3 explicit writeDir selects scoped permissions in headless SDK and fan
   const group = await fanoutPeers(null as never, registry, { ...opts, harnesses: ["pi"], mode: "headless" });
   assert.equal(group.results[0]?.ok, true);
   assert.equal(group.writeDir, process.cwd());
+});
+
+test("CLI-4 empty prompts never launch a peer or send the permission instructions alone", t => {
+  const root = mkdtempSync(join(tmpdir(), "empty-question-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "question");
+  writeFileSync(file, " \r\n");
+  const marker = join(root, "launched");
+  const binary = join(root, "spy");
+  writeFileSync(binary, '#!/bin/sh\ntouch "$MARKER"\necho "irrelevant reply"\n', { mode: 0o700 });
+  for (const args of [
+    ["ask", "new:aider", "--headless", "-"],
+    ["ask", "@existing", "  "],
+    ["spawn", "aider", "--prompt-file", file],
+    ["fanout", "--headless", "--harnesses", "aider", "-"],
+  ]) {
+    const out = cli([...args, "--json"], { MARKER: marker, REX_CLI_PATH: binary, AIDER_CLI_PATH: binary });
+    assert.equal(existsSync(marker), false, args.join(" "));
+    assert.equal(out.status, 1);
+    assert.match(JSON.parse(out.stdout).error, /non-empty prompt/);
+  }
 });

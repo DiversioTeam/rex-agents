@@ -9,3 +9,7 @@
 
 - Run command help with an unavailable server. Select launch-only flags from the displayed help, then test a read-only group across the installed harnesses.
 - For output testing use disposable folders only. Verify distinct results, check that an outside sentinel is unchanged and inspect effective tool names. Never enable permission bypass to make the test succeed.
+- Read the top-level and command help at 39, 76, 144 and 192 columns. Check label alignment, error recovery text and complete flags against JSON. Keep shell examples copyable. Confirm redirected output remains usable.
+- Replay the four README recordings. Inspect the opening line, the transition to each answer, the final frame and the loop. Verify the text alternative, paths, explicit provider costs and synthetic examples. No private roots, session IDs, account data or raw tool output may appear.
+- In a private session, ask the example twice and resume by request ID. Check six concurrent replies against their distinct inputs and verify the queue is empty. Never treat a fixture as a live provider.
+- Change one manifest field, check it before launch and repeat with the source file symlinked into the config directory. Confirm a distinct file cannot claim the same ID.

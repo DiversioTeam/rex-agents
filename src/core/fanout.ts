@@ -1,3 +1,4 @@
+import { requirePrompt } from "./prompt.js";
 import { checkEffort } from "../adapters/helpers.js";
 import { randomBytes } from "node:crypto";
 import type { AdapterRegistry } from "../adapters/registry.js";
@@ -81,6 +82,7 @@ export async function fanoutPeers(
   registry: AdapterRegistry,
   opts: FanoutOptions,
 ): Promise<FanoutResult> {
+  requirePrompt(opts.prompt);
   const env = opts.env ?? process.env;
   const fanoutId = randomBytes(4).toString("hex");
   const mode = opts.mode ?? "pane";
@@ -125,6 +127,9 @@ export async function fanoutPeers(
     const ad = registry.get(h);
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
+    }
+    if (mode === "pane" && !ad.capabilities.interactiveTui) {
+      throw new Error(`${ad.id} only supports --headless execution`);
     }
     writeDir = checkedWriteDir(ad, { ...opts, permissionProfile, subagentPolicy: subagents }, isRemoteServer);
     checkEffort(ad, opts.effort);

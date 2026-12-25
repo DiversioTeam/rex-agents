@@ -6,6 +6,7 @@ import {
   getRemoteBinaryEnvVar,
   isGenericInterpreterName,
   isSshForeground,
+  isMultiplexerName,
   matchesActiveBinaryOverride,
   matchProcessInHierarchy,
   resolveDangerousModeFlags,
@@ -209,34 +210,126 @@ function matchesConfiguredScript(configuredScript: string, entryScript: string, 
   return normalizedEntry === normalizedConfigured;
 }
 
+function validateManifest(manifest: DeclarativeAdapterManifest): void {
+  if (!manifest || manifest.schemaVersion !== 1 || typeof manifest.id !== "string" ||
+      !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(manifest.id)) {
+    throw new Error("Expected schemaVersion 1 and a lowercase adapter id (1–32 letters, digits, underscores or hyphens)");
+  }
+  const keys = new Set<keyof DeclarativeAdapterManifest>([
+    "schemaVersion", "id", "displayName", "aliases", "binaryNames", "envOverrideVar",
+    "osc7501AppNames", "scriptPath", "interactiveTui", "interactiveArgs", "promptPrefix", "modelFlag",
+    "effortFlag", "effortLevels", "readOnlyArgs", "dangerousArgs", "dangerousHeadlessArgs",
+    "dangerousModeSummary", "headless", "readyPromptRegex", "dialogBlockedRegex", "supportsSubagents",
+  ]);
+  for (const key of Object.keys(manifest)) {
+    if (!keys.has(key as keyof DeclarativeAdapterManifest)) throw new Error("Unknown adapter field: " + key);
+  }
+  const valid = (value: unknown): value is string =>
+    typeof value === "string" && Boolean(value.trim()) && !/[\0\r\n]/.test(value);
+  for (const key of ["displayName", "scriptPath", "dangerousModeSummary", "readyPromptRegex", "dialogBlockedRegex"] as const) {
+    if ((manifest[key] !== undefined || key === "displayName") && !valid(manifest[key])) {
+      throw new Error(key + " must be a non-empty string");
+    }
+  }
+  if (!Array.isArray(manifest.binaryNames) || !manifest.binaryNames.length ||
+      !manifest.binaryNames.every(b => valid(b) && b.trim() === b && (!b.includes("/") || b.startsWith("/")))) {
+    throw new Error("binaryNames requires executable names or absolute paths");
+  }
+  if (manifest.binaryNames.some(isMultiplexerName)) {
+    throw new Error("A terminal multiplexer hosts multiple panes. Target the agent CLI directly in a Rex block.");
+  }
+  for (const key of ["interactiveArgs", "readOnlyArgs", "dangerousArgs", "dangerousHeadlessArgs", "osc7501AppNames"] as const) {
+    const value = manifest[key];
+    if (value !== undefined && (!Array.isArray(value) || !value.every(valid))) {
+      throw new Error(key + " must be an array of non-empty strings");
+    }
+  }
+  if (manifest.envOverrideVar !== undefined && (!valid(manifest.envOverrideVar) ||
+      !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(manifest.envOverrideVar))) {
+    throw new Error("Invalid envOverrideVar");
+  }
+  if (manifest.supportsSubagents !== undefined && typeof manifest.supportsSubagents !== "boolean") {
+    throw new Error("supportsSubagents must be boolean");
+  }
+  if (manifest.interactiveTui !== undefined && typeof manifest.interactiveTui !== "boolean") {
+    throw new Error("interactiveTui must be boolean");
+  }
+  const spec = manifest.headless;
+  if (manifest.interactiveTui === false && !spec) {
+    throw new Error("A headless launch is required when interactiveTui is false");
+  }
+  if (spec !== undefined) {
+    if (!spec || !Array.isArray(spec.args) || !spec.args.every(valid)) {
+      throw new Error("headless.args must be an array of strings");
+    }
+    for (const key of Object.keys(spec)) {
+      if (!["args", "promptMode", "outputFormat", "jsonField"].includes(key)) throw new Error("Unknown headless field: " + key);
+    }
+    if (!["stdin", "last_arg"].includes(spec.promptMode)) throw new Error("Invalid headless.promptMode");
+    const count = spec.args.reduce((n, token) => n + token.split("{prompt}").length - 1, 0);
+    if (count > 1 || (count && spec.promptMode === "stdin")) {
+      throw new Error("Use {prompt} at most once and only with last_arg");
+    }
+    if (!["text", "json_field"].includes(spec.outputFormat)) throw new Error("Invalid headless.outputFormat");
+    if (spec.outputFormat === "json_field" ? !valid(spec.jsonField) : spec.jsonField !== undefined) {
+      throw new Error("headless.jsonField is required only for json_field output");
+    }
+  }
+  for (const flag of [manifest.modelFlag, manifest.effortFlag]) {
+    if (flag !== undefined && (typeof flag !== "string" || !/^--?[a-zA-Z][a-zA-Z0-9_-]*$/.test(flag))) {
+      throw new Error("Expected a single model or effort option flag");
+    }
+  }
+  if (manifest.aliases !== undefined && (!Array.isArray(manifest.aliases) ||
+      !manifest.aliases.every(name => valid(name) && name.trim() === name))) {
+    throw new Error("Expected nonempty adapter aliases");
+  }
+  const levels = manifest.effortLevels;
+  if (manifest.effortFlag || levels !== undefined) {
+    if (!manifest.effortFlag || !Array.isArray(levels) || !levels.length ||
+        !levels.every(level => typeof level === "string" && /^[a-z0-9][a-z0-9_-]*$/i.test(level))) {
+      throw new Error("Provide effortFlag and a non-empty effortLevels array together");
+    }
+  }
+  if (manifest.promptPrefix !== undefined && (!valid(manifest.promptPrefix) ||
+      manifest.promptPrefix.trimEnd() !== manifest.promptPrefix)) {
+    throw new Error("promptPrefix must be a nonempty single line without trailing whitespace");
+  }
+}
+
 /**
  * Compile a pure JSON `DeclarativeAdapterManifest` into a full `HarnessAdapter`
  * without executing any untrusted JavaScript code.
  */
 export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): HarnessAdapter {
-  if (manifest.schemaVersion !== 1 || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(manifest.id)) {
-    throw new Error(`Invalid declarative adapter manifest id/version: ${JSON.stringify(manifest.id)}`);
+  validateManifest(manifest);
+  const levels = manifest.effortLevels;
+  const interactiveTui = manifest.interactiveTui !== false;
+  function selectionArgs(opts: InteractiveLaunchOptions): string[] {
+    const args: string[] = [];
+    if (opts.model !== undefined) {
+      if (!manifest.modelFlag || !opts.model.trim() || opts.model.startsWith("-")) {
+        throw new Error(`Invalid or unsupported --model for ${manifest.id}`);
+      }
+      args.push(manifest.modelFlag, opts.model);
+    }
+    if (opts.effort !== undefined) {
+      if (!manifest.effortFlag || !levels?.includes(opts.effort)) {
+        throw new Error(`Unsupported --effort for ${manifest.id}`);
+      }
+      args.push(manifest.effortFlag, opts.effort);
+    }
+    return args;
   }
-  if (
-    !Array.isArray(manifest.binaryNames) ||
-    manifest.binaryNames.length === 0 ||
-    !manifest.binaryNames.every((b) => typeof b === "string" && b.trim().length > 0)
-  ) {
-    throw new Error(`Declarative adapter "${manifest.id}" must declare at least one non-empty string binaryName`);
-  }
-  if (
-    manifest.scriptPath !== undefined &&
-    (typeof manifest.scriptPath !== "string" || manifest.scriptPath.trim().length === 0)
-  ) {
-    throw new Error(`Declarative adapter "${manifest.id}" scriptPath must be a non-empty string when provided`);
-  }
-  if (
-    manifest.interactiveArgs !== undefined &&
-    (!Array.isArray(manifest.interactiveArgs) || !manifest.interactiveArgs.every((a) => typeof a === "string"))
-  ) {
-    throw new Error(`Declarative adapter "${manifest.id}" interactiveArgs must be an array of strings when provided`);
-  }
-
+  const prefix = manifest.promptPrefix;
+  const parseComposer = prefix ? (screen: string) => {
+    const rows = screen.replace(/(?:\r?\n)+$/, "").split(/\r?\n/);
+    let last = rows.length - 1;
+    while (last >= 0 && !rows[last]!.startsWith(prefix)) last--;
+    if (last < 0) return { text: "", outside: screen };
+    rows[last] = rows[last]!.slice(prefix.length).replace(/^ /, "");
+    return { text: rows.slice(last).join("\n"), outside: rows.slice(0, last).join("\n") };
+  } : undefined;
   const readyRe = manifest.readyPromptRegex ? new RegExp(manifest.readyPromptRegex, "m") : null;
   const blockedRe = manifest.dialogBlockedRegex ? new RegExp(manifest.dialogBlockedRegex, "im") : null;
   const oscApps = new Set(manifest.osc7501AppNames ?? []);
@@ -274,7 +367,8 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
     primaryBinaryName: manifest.binaryNames[0],
     testedVersions: "declarative-v1",
     capabilities: {
-      interactiveTui: true,
+      effortLevels: levels,
+      interactiveTui,
       headlessExec: Boolean(manifest.headless),
       structuredTranscript: "none",
       osc7501Support: oscApps.size > 0 ? "native" : "none",
@@ -304,6 +398,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
     },
 
     detectProcess(snapshot: BlockInspectionSnapshot): DetectedHarness | null {
+      if (!interactiveTui) return null;
       if (isSshForeground(snapshot.process)) {
         const st = evaluateProgramStatusTree(snapshot.statusRecords);
         if (st.effectiveApp && oscApps.has(st.effectiveApp)) {
@@ -429,7 +524,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
         adapterId: manifest.id,
         status: "unavailable",
         confidence: "none",
-        evidence: "declarative_adapter_uses_reply_file_contract",
+        evidence: "declarative_adapter_has_no_private_transcript",
       };
     },
 
@@ -437,22 +532,30 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
       return { cursor: {}, turns: [], isIdle: true, hasPendingSubagents: false };
     },
 
+    readComposer: interactiveTui ? parseComposer : undefined,
     classifyScreen(screenText: string): ScreenClassification {
-      const tail = screenText.split(/\r?\n/).slice(-15).join("\n");
+      if (!interactiveTui) return { state: "unknown", hasUnsentDraft: false };
+      const tail = screenText.trimEnd().split(/\r?\n/).slice(-15).join("\n");
       if (blockedRe && blockedRe.test(tail)) {
         return { state: "dialog_blocked", hasUnsentDraft: false };
+      }
+      if (prefix && parseComposer) {
+        const editor = parseComposer(screenText);
+        if (editor.outside === screenText) return { state: "unknown", hasUnsentDraft: false };
+        return { state: "ready", hasUnsentDraft: editor.text.length > 0 };
       }
       if (readyRe && readyRe.test(tail)) {
         return { state: "ready", hasUnsentDraft: false };
       }
-      return { state: tail.trim() ? "ready" : "unknown", hasUnsentDraft: false };
+      return { state: "unknown", hasUnsentDraft: false };
     },
 
     buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
+      if (!interactiveTui) throw new Error(`${manifest.id} only supports --headless execution`);
       const bin = this.resolveBinary(opts.env);
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
       const interactiveArgs = manifest.interactiveArgs ?? [];
-      const extraProfileArgs: string[] = [];
+      const extraProfileArgs = selectionArgs(opts);
       let readOnlyEnforced = false;
       let dangerousModeApplied = false;
       let dangerousFlagsUsed: string[] = [];
@@ -495,7 +598,7 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
     adapter.buildHeadlessExec = (opts: HeadlessExecOptions): HeadlessExecPlan => {
       const bin = adapter.resolveBinary(opts.env);
       if (!bin) throw new Error(`${manifest.displayName} binary not found`);
-      const extraProfileArgs: string[] = [];
+      const extraProfileArgs = selectionArgs(opts);
       let readOnlyEnforced = false;
       let dangerousModeApplied = false;
       let dangerousFlagsUsed: string[] = [];
@@ -585,14 +688,18 @@ export function createDeclarativeAdapter(manifest: DeclarativeAdapterManifest): 
           const trimmed = stdout.trim();
           if (hSpec.outputFormat === "json_field" && hSpec.jsonField) {
             try {
-              const obj = JSON.parse(trimmed) as Record<string, unknown>;
-              const val = obj[hSpec.jsonField];
-              if (typeof val === "string") {
-                return { ok: exitCode === 0, replyMarkdown: val };
+              const obj = JSON.parse(trimmed);
+              const value = obj?.[hSpec.jsonField];
+              if (typeof value === "string" && value.trim() && exitCode === 0) {
+                return { ok: true, replyMarkdown: value };
               }
             } catch {
-              // Fall back to text.
+              // Malformed output is a protocol failure. Never return the raw payload.
             }
+            return {
+              ok: false, replyMarkdown: "",
+              error: exitCode ? `${manifest.id} exited with ${exitCode}` : `Expected non-empty JSON string field ${hSpec.jsonField}`,
+            };
           }
           return {
             ok: exitCode === 0 && trimmed.length > 0,

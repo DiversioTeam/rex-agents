@@ -1088,3 +1088,246 @@ test("PEER-5 late Pi shutdown keeps the replacement registration active", () => 
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+const editors: Record<string, string> = {
+  claude: "❯ ", agy: "> ", codex: "› Ask Codex to do anything",
+  pi: "────────────\n\n────────────\nfooter", opencode: "opencode >", aider: "ask> ",
+};
+
+function mockConversation(t: import("node:test").TestContext) {
+  const fake = new FakeRexClient();
+  const dir = mkdtempSync(join(tmpdir(), "rex-roundtrip-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  // Keep synthetic panes out of the developer's real transcript directories.
+  const isolated = new AdapterRegistry(registry.list().map(a => ({
+    ...a,
+    resolveTranscript: () => ({ adapterId: a.id, confidence: "none" as const,
+      status: "unavailable" as const, evidence: "test" }),
+  })));
+  const add = (name: string, block: string, cwd: string | undefined) => {
+    fake.blocks.push({ block_id: block, creator_name: "com.superlogical.terminal" });
+    fake.processes.set(block, { foreground: { name, cwd, pid: process.pid } });
+    fake.screens.set(block, editors[name]!);
+    fake.statuses.set(block, name === "aider" ? [] : [{ state: "idle", app: name, owner: { pid: process.pid } }]);
+  };
+  const env = (block: string) => ({ REX_BLOCK: block, REX_AGENTS_STATE_DIR: dir });
+  return { fake, registry: isolated, add, env };
+}
+
+test("Each built-in caller addresses each existing harness, including a second instance of itself", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { readRequestRecord } = await import("../src/rex/state.js");
+  const { extractFramedReply, waitForPeerRequest } = await import("../src/core/ask.js");
+  const turns: { requestId: string; caller: string; target: string; answer: string }[] = [];
+  for (const { id } of registry.list()) {
+    add(id, "block:from-" + id, process.cwd());
+    add(id, "block:to-" + id, process.cwd());
+  }
+  let delivered = 0;
+  for (const { id: from } of registry.list()) {
+    for (const { id: to } of registry.list()) {
+      const caller = "block:from-" + from;
+      const target = "block:to-" + to;
+      const opts = { target, env: env(caller), prompt: "ping", noWait: true, waitIdleMs: 1000 };
+      fake.onSubmit = (block, text) => {
+        assert.equal(block, target);
+        assert.ok(text.includes("caller: " + from + " (" + caller + ")"));
+        assert.match(text, /Do NOT call/);
+        assert.equal(extractFramedReply(text, text.match(/request_id=(\w+)/)![1]!), null);
+        delivered++;
+      };
+      const res = await askPeer(fake, registry, opts);
+      assert.equal(res.status, "delivered", from + " -> " + to + " " + res.error);
+      const saved = readRequestRecord(res.requestId, opts.env)!;
+      assert.equal(saved.callerHarness, from);
+      assert.equal(saved.targetHarness, to);
+      assert.equal(saved.relay, undefined);
+      assert.equal(saved.screenReply, true);
+      turns.push({ requestId: res.requestId, caller, target, answer: to + " answered " + from });
+    }
+  }
+  assert.equal(delivered, registry.list().length ** 2);
+  // Make all six replies visible in each pane. Resume out of order to prove
+  // a waiter cannot pick the most recent answer or a different caller's turn.
+  for (const { id } of registry.list()) {
+    const target = "block:to-" + id;
+    const history = turns.filter(t => t.target === target).map(t =>
+      `BEGIN-${t.requestId}\n${t.answer}\nEND-${t.requestId}\n`).join("");
+    fake.screens.set(target, history + editors[id]);
+  }
+  await Promise.all(turns.reverse().map(async turn => {
+    const result = await waitForPeerRequest(fake, registry, turn.requestId, { env: env(turn.caller), waitMs: 5000 });
+    assert.equal(result.status, "completed", turn.answer);
+    assert.equal(result.fidelity, "screen_advisory");
+    assert.equal(result.replyMarkdown, turn.answer);
+    assert.equal(result.targetBlockId, turn.target);
+  }));
+});
+
+test("Parent consultation binds recipient process, scope, depth and request lineage", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { readRequestRecord } = await import("../src/rex/state.js");
+  const { waitForPeerRequest } = await import("../src/core/ask.js");
+  add("claude", "block:a", process.cwd());
+  add("codex", "block:b", process.cwd());
+  add("aider", "block:c", process.cwd());
+  const base = { target: "block:b", prompt: "ask C", env: env("block:a"), noWait: true };
+  await assert.rejects(askPeer(fake, registry, { ...base, maxDepth: NaN }), /positive integer/);
+  await assert.rejects(askPeer(fake, registry, { ...base, env: { ...base.env, REX_AGENTS_DEPTH: "1" }, maxDepth: 2 }), /increase/);
+  let envelope = "";
+  fake.onSubmit = (_, text) => { envelope = text; };
+  const first = await askPeer(fake, registry, { ...base, maxDepth: 2 });
+  assert.ok(envelope.includes("--parent " + first.requestId));
+  const child = { ...base, target: "block:c", parentRequestId: first.requestId, env: env("block:b") };
+  await assert.rejects(askPeer(fake, registry, { ...child, env: base.env }), /recipient pane/);
+  await assert.rejects(askPeer(fake, registry, { ...child, target: "block:a" }), /cyclic/);
+  for (const changes of [{ maxDepth: 9 }, { allowCrossRepo: true }, { readOnly: false }]) {
+    await assert.rejects(askPeer(fake, registry, { ...child, ...changes }), /scoped and read-only/);
+  }
+  const proc = fake.processes.get("block:b")!;
+  fake.processes.set("block:b", {});
+  await assert.rejects(askPeer(fake, registry, child), /original recipient/);
+  fake.processes.set("block:b", proc);
+  const second = await askPeer(fake, registry, child);
+  assert.equal(second.status, "delivered");
+  assert.match(envelope, /depth=2\/2.*Do NOT call/);
+  const record = readRequestRecord(second.requestId, child.env)!;
+  assert.equal(record.parentRequestId, first.requestId);
+  assert.equal(record.relay, undefined);
+  await assert.rejects(askPeer(fake, registry, { ...child, parentRequestId: second.requestId }), /remaining depth/);
+  fake.screens.set(child.target, 'BEGIN-' + second.requestId + '\nPONG\nEND-' + second.requestId + '\nask> ');
+  const result = await waitForPeerRequest(fake, registry, second.requestId, { env: child.env, waitMs: 3000 });
+  assert.equal(result.replyMarkdown, "PONG");
+  assert.equal(result.fidelity, "screen_advisory");
+});
+
+test("Hidden cwd requires an explicit local pin matching the exact lease and live process", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const target = "block:hidden";
+  add("codex", target, undefined);
+  const opts = { env: env("block:caller"), target, prompt: "hello", noWait: true };
+  const { leaseId } = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: true }, opts.env);
+  await updateLease(leaseId, { status: "active", blockId: target, spawnedPid: process.pid,
+    spawnedStartSig: getProcessStartSignature(process.pid) }, opts.env);
+  await assert.rejects(askPeer(fake, registry, opts), /No peer/);
+  await assert.rejects(askPeer(fake, registry, { ...opts, leaseId: "wrong" }), /No peer/);
+  await assert.rejects(askPeer(fake, registry, { ...opts, leaseId, allowCrossRepo: true }), /exact local/);
+  const pinned = { ...opts, leaseId };
+  assert.equal((await askPeer(fake, registry, pinned)).status, "delivered");
+  fake.screens.set(target, "unrecognized editor");
+  assert.equal((await askPeer(fake, registry, pinned)).status, "failed");
+  await updateLease(leaseId, { spawnedStartSig: "stale" }, opts.env);
+  await assert.rejects(askPeer(fake, registry, pinned), /No peer/);
+});
+
+test("A queued timeout is retrievable and removes only its own edge", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { reserveWaitEdge, readRequestRecord, releaseWaitEdge, readJsonIfExists } = await import("../src/rex/state.js");
+  add("aider", "block:busy", process.cwd());
+  const e = env("block:caller");
+  const graph = join(e.REX_AGENTS_STATE_DIR, "wait-graph.json");
+  const ids = () => readJsonIfExists<{ edges: { requestId: string }[] }>(graph)!.edges.map(v => v.requestId);
+  await reserveWaitEdge({ requestId: "first", callerNode: "block:other", targetBlockId: "block:busy", state: "queued" }, e);
+  const out = await askPeer(fake, registry, { target: "block:busy", prompt: "ping", waitIdleMs: 0, env: e });
+  assert.equal(out.status, "timed_out");
+  assert.match(out.error!, /queue/);
+  assert.equal(out.resumeCommand, undefined);
+  assert.equal(readRequestRecord(out.requestId, e)?.deliveredAt, null);
+  assert.deepEqual(ids(), ["first"]);
+  await releaseWaitEdge("first", e);
+  assert.deepEqual(ids(), []);
+});
+
+test("A failed initial ledger write releases the delivery queue", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { readJsonIfExists } = await import("../src/rex/state.js");
+  add("aider", "block:busy", process.cwd());
+  const e = env("block:caller");
+  writeFileSync(join(e.REX_AGENTS_STATE_DIR, "requests"), "");
+  await assert.rejects(askPeer(fake, registry, { target: "block:busy", prompt: "ping", env: e }), /EEXIST|ENOTDIR/);
+  assert.deepEqual(readJsonIfExists(join(e.REX_AGENTS_STATE_DIR, "wait-graph.json")), { edges: [] });
+});
+
+test("Nested HERDR is excluded even when the inner agent reports idle via OSC", t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  add("codex", "block:nested", process.cwd());
+  for (const entry of [{ name: "herdr" }, { name: "wrapper", invoked_path: "/opt/bin/herdr" }]) {
+    fake.processes.get("block:nested")!.ancestors = [{ ...entry, pid: 10 }];
+    const discovery = discoverAgents(fake, registry, { env: env("block:caller") });
+    assert.ok(!discovery.agents.some(a => a.blockId === "block:nested"));
+  }
+});
+
+test("Screen replies require the original foreground PID and complete request-specific markers", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { waitForPeerRequest, extractFramedReply } = await import("../src/core/ask.js");
+  const target = "block:demo";
+  add("aider", target, process.cwd());
+  const e = env("block:caller");
+  const { requestId: id } = await askPeer(fake, registry, { target, prompt: "hello", env: e, noWait: true });
+  for (const malformed of [
+    `BEGIN-${id}\nanswer`, `BEGIN-${id}\nanswer\nEND-wrong`, `BEGIN-${id}\n \nEND-${id}`,
+    `quoted BEGIN-${id}\nanswer\nEND-${id}`, `BEGIN-${id}\nanswer\nEND-${id} more`,
+  ]) assert.equal(extractFramedReply(malformed, id), null);
+  fake.screens.set(target, `BEGIN-${id}\nold answer\nEND-${id}\nask> `);
+  fake.processes.get(target)!.foreground!.pid++;
+  const pending = await waitForPeerRequest(fake, registry, id, { env: e, waitMs: 900 });
+  assert.equal(pending.status, "running");
+  assert.equal(pending.replyMarkdown, undefined);
+});
+
+test("SESSION-6 resume a framed answer despite a later approval, running turn, error or draft", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { waitForPeerRequest } = await import("../src/core/ask.js");
+  const e = env("block:caller");
+  for (const state of ["blocked", "working", "error", "idle", "replaced", "partial", "nested"]) {
+    const target = "block:" + state;
+    add("opencode", target, process.cwd());
+    const { requestId: id } = await askPeer(fake, registry, { target, prompt: "hello", env: e, noWait: true });
+    const reject = ["replaced", "partial", "nested"].includes(state);
+    const proc = fake.processes.get(target)!;
+    if (state === "replaced") proc.foreground!.pid++;
+    if (state === "nested") proc.ancestors = [{ name: "herdr", pid: 1 }];
+    fake.statuses.set(target, [{ state: reject ? "blocked" : state, app: "opencode", owner: { pid: proc.foreground!.pid } }]);
+    const screen = `BEGIN-${id}\nfirst answer\nEND-${state === "partial" ? "wrong" : id}\nopencode > later draft`;
+    fake.screens.set(target, screen);
+    const result = await waitForPeerRequest(fake, registry, id, { env: e, waitMs: 1200 });
+    assert.equal(result.status, reject ? "blocked" : "completed", state);
+    assert.equal(result.replyMarkdown, reject ? undefined : "first answer", state);
+    assert.equal(fake.screens.get(target), screen);
+  }
+});
+
+test("SESSION-7 a child cannot change repository by starting in another directory", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const e = env("block:a");
+  // The outer caller deliberately selected a different repository. The recipient
+  // runs its child CLI back in the first checkout, where C would be discoverable.
+  const other = join(e.REX_AGENTS_STATE_DIR, "other");
+  mkdirSync(other);
+  execFileSync("git", ["init", "-q", other]);
+  add("claude", "block:a", process.cwd());
+  add("codex", "block:b", other);
+  add("aider", "block:c", process.cwd());
+  const first = await askPeer(fake, registry, { target: "block:b", prompt: "consult", env: e,
+    noWait: true, allowCrossRepo: true, maxDepth: 2 });
+  assert.equal(first.status, "delivered");
+  let sent = false;
+  fake.onSubmit = () => { sent = true; };
+  await assert.rejects(askPeer(fake, registry, { target: "block:c", prompt: "hello", env: env("block:b"),
+    noWait: true, parentRequestId: first.requestId }), /parent.*repository/i);
+  assert.equal(sent, false);
+});
+
+test("SESSION-8 empty max depth defaults to one without accepting zero or invalid limits", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const target = "block:depth";
+  add("aider", target, process.cwd());
+  const ask = (limit: string, depth = "0") => askPeer(fake, registry, { target, prompt: "hello", noWait: true,
+    env: { ...env("block:caller"), REX_AGENTS_MAX_DEPTH: limit, REX_AGENTS_DEPTH: depth } });
+  for (const bad of ["0", "-1", "abc", "1.5"]) await assert.rejects(ask(bad), /positive integer/);
+  assert.equal((await ask("")).status, "delivered");
+  await assert.rejects(ask("", "1"), /Refusing nested/);
+});

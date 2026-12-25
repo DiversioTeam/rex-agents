@@ -19,7 +19,7 @@ interface Topic {
 const topics: Record<string, Topic> = {
   doctor: { usage: "doctor", flags: host, summary: "Check Rex, pane delivery, local harnesses and skills without typing.",
     example: "doctor --json", details: "Exit 1 if Rex or pane delivery is unavailable. Missing optional harnesses are listed separately." },
-  adapters: { usage: "adapters", flags: "", summary: "Inspect installed harnesses and permission capabilities.",
+  adapters: { usage: "adapters [--check FILE]", flags: "--check", summary: "Inspect installed harnesses and permission capabilities.",
     example: "adapters --json" },
   hosts: { usage: "hosts", flags: "", summary: "List configured Rex endpoints and the local server.", example: "hosts --json" },
   list: { usage: "list", flags: scope + " " + sessions + " --harness --idle-only",
@@ -29,7 +29,7 @@ const topics: Record<string, Topic> = {
     summary: "Read recent turns without sending input.", example: 'peek @reviewer --turns 4 --search "tests|risk"',
     details: "Defaults to six turns. Local screen fallback requires --allow-screen. Remote captures are advisory." },
   ask: { usage: "ask <target|new:harness> <question|->", flags: prompt + " " + mode + " " + sessions +
-      " --model --no-wait --wait-idle --max-depth --allow-privileged-target " + raw,
+      " --model --no-wait --wait-idle --parent --lease-id --max-depth --allow-privileged-target " + raw,
     summary: "Ask a running peer or start a new one for a question.",
     example: 'ask new:claude --headless --read-only --cwd . --model sonnet "Review the tests"',
     details: [
@@ -114,6 +114,7 @@ export function validateFlags(name: string, values: Map<string,string>, booleans
 
 // The same list that validates input selects the option rows for each topic.
 const options: Record<string, [string, string]> = {
+  "--check": ["--check FILE", "Validate one JSON adapter without launching it. A missing binary is a warning."],
   "--json": ["--json", "Write a structured result to stdout."],
   "--host": ["--host, -H, --server LABEL", "Choose a Rex server. Defaults to local."],
   "--cwd": ["--cwd, -c DIR", "Launch here or narrow discovery. Defaults to the current directory."],
@@ -141,6 +142,8 @@ const options: Record<string, [string, string]> = {
   "--keep": ["--keep", "Preserve successful new panes after the reply."],
   "--no-wait": ["--no-wait", "Return after pane delivery. Resume with wait."],
   "--prompt-file": ["--prompt-file PATH", "Read the question from a file. Use positional - for stdin."],
+  "--parent": ["--parent REQUEST", "Continue a local peer request as its recipient. Inherits its depth and read-only limits."],
+  "--lease-id": ["--lease-id ID", "Pin an exact local block and process to its launch directory when Rex cannot see its cwd."],
   "--max-depth": ["--max-depth N", "Set the recursion limit. Default 1 unless configured."],
   "--allow-privileged-target": ["--allow-privileged-target", "Allow actions on a privileged, unleased target."],
   "--as": ["--as, --alias @NAME", "Bind a server-scoped alias when ready."],

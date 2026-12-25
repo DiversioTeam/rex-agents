@@ -4,7 +4,7 @@
 
 # rex-agents
 
-**Let AI coding agents running inside [Rex](https://www.superlogical.com/rex) discover, read, interview, spawn, and fan out across each other — out of the box.**
+**Connect coding agents across [Rex](https://www.superlogical.com/rex) tabs, splits and sessions.** The CLI, TypeScript SDK and MCP server share the same delivery checks. No extra daemon or runtime packages are required.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
@@ -18,36 +18,65 @@
 
 ## Why `rex-agents`?
 
-Engineers using **Rex** frequently run **Claude Code**, **Codex**, **Antigravity CLI (`agy`)**, **Pi**, **OpenCode**, or **Aider** side by side across tabs and split panes. Rex's built-in `rex skill setup` teaches agents raw terminal mechanics (`rex window new`, `rex split`, `rex send`, `rex capture`), **not** cross-agent coordination.
+Ask a running Claude Code session for context from Codex, return to that conversation later, or compare several answers in parallel. The receiving agent keeps its own conversation history. Both agents need a way to run the CLI or call MCP to initiate requests in both directions.
 
-Without a coordination layer, asking one session to consult another means manually copying pane IDs, session UUIDs, and transcript file paths — or risking mid-turn keystroke collisions, clobbered human drafts, and accidentally closed tabs.
+```sh
+rex-agents doctor
+rex-agents list
+# Pick an authorized block from the list and set BLOCK to its ID.
+rex-agents alias set @reviewer "$BLOCK"
+rex-agents ask @reviewer --read-only "Which test covers retries?"
+rex-agents ask @reviewer --read-only "What would catch duplicate delivery?"
+```
 
-`@diversio/rex-agents` adds a zero-daemon, zero-runtime-dependency coordination CLI, adapter SDK, and universal agent skill:
+A name gives you a stable way to address a pane. It grants no extra permissions. If the pane has an unsent draft or needs approval, inspect it before continuing. An existing session keeps its launch permissions, so read-only requests to it can be advisory.
 
-- **Instant peer discovery (`list` & `hosts`):** Identifies every live coding harness across local or remote Rex hosts (`--host <label|all>`), its OSC 7501 state (`idle` / `done` / `working` / `blocked`), permission posture, working directory, `@aliases`, and exact on-disk transcript.
-- **Named `@alias` mentions (`alias` & `spawn --as`):** Bind friendly names like `@reviewer`, `@backend`, or `@qa` to any pane (`rex-agents spawn claude --as @reviewer` or `rex-agents alias set @backend block:<uuid>`), address them naturally across `peek`, `ask`, and `close`, and let leased aliases clean up automatically on close.
-- **Zero-interruption context reads (`peek`):** Reads recent user/assistant turns directly from a peer's structured session log without touching its TUI (with automatic remote capture fallback over `--host`).
-- **Collision-free two-way messaging (`ask` / `wait` / `result`):** Enforces a 4-part sendable predicate (live foreground PID check, OSC 7501 status tree, dialog detection, and human draft protection), atomic `A -> B -> C -> A` deadlock detection, and resumable request ledgers.
-- **Parallel multi-harness fan-out (`fanout`):** Boots e.g. `claude,codex,agy` inside one dedicated unfocused Rex tab (`--focus=false`) or `--headless`, runs them concurrently in enforced `--read-only` mode, collects clean markdown replies, and auto-closes temporary panes when done.
-- **Optional zero-daemon stdio MCP server (`rex-agents mcp`):** Exposes all 11 core tools (`list_agents`, `peek_agent`, `ask_agent`, `fanout_agents`, `spawn_agent`, `close_agents`, `manage_alias`, `list_hosts`, and more) to any MCP-compatible host with zero extra dependencies or background daemon (`rex-agents mcp --print-config`).
-- **Two-sided subagent awareness:** Teaches every harness how to delegate slow peer consultations to its own subagents, and how to encourage or forbid subagents inside the target peer (`--subagents allow|encourage|forbid`).
-- **Opt-in autonomous mode (`--dangerous`):** For multi-agent write/test workflows where per-tool prompts across 3–5 panes would stall parallelism, agents ask the user once—showing exact per-harness flags from `rex-agents adapters`—before passing `--dangerous` (with env/config overrides if upstream CLIs rename flags).
-
----
+| Goal | Command |
+| --- | --- |
+| Find peers on the current machine or configured hosts | `list`, `hosts` |
+| Read a busy peer’s recent turns without sending input | `peek` |
+| Keep a worker open for follow-ups | `spawn --as`, `leases`, `close` |
+| Hand off a question and come back later | `ask --no-wait`, `wait`, `result` |
+| Compare several answers | `fanout` |
+| Connect another client or validate a harness | `mcp --print-config`, `adapters --check` |
 
 ## See It in Action
 
-### 1. Discover open agents & peek at a busy tab without interrupting it
+The recordings use the built CLI and `jq` to show selected JSON fields. Commands are scripted and pauses shortened. The first three clips use [a deterministic demo peer](./examples/rex-demo) that reverses the last line and counts turns. The fourth uses two model providers.
 
-<p align="center">
-  <img src="./docs/assets/demo-discover-and-peek.gif" alt="rex-agents list, zero-interruption transcript peek, and adapter capability discovery recorded with asciinema" width="960" />
-</p>
+### 1. Ask the same peer twice
 
-### 2. Parallel 3-harness council review (`fanout`) & opt-in `--dangerous` parallel workers
+The test starts a peer with `spawn rex-demo --as @notes --read-only` in a private Rex session. The second answer is **Turn 2** because both requests reached the same process.
 
-<p align="center">
-  <img src="./docs/assets/demo-fanout-and-autonomous.gif" alt="rex-agents parallel 3-harness read-only fanout and opt-in --dangerous parallel workers recorded with asciinema" width="960" />
-</p>
+![List the notes alias and reverse orbit twice in the same Rex pane](./docs/assets/conversation.gif)
+
+[Replay the conversation](./docs/assets/conversation.cast) · [Run it locally](./CONTRIBUTING.md#start-with-a-working-peer)
+
+### 2. Resume a request and close the peer
+
+`delivered` means the question was submitted. Use `wait` with the saved request ID to collect the answer. `result` reads the stored state immediately. Here, the owner closes its one leased block after the third reply.
+
+![Save a delivered request, resume it to completion, and verify one closed block](./docs/assets/resume.gif)
+
+[Replay the handoff](./docs/assets/resume.cast)
+
+### 3. Verify a custom adapter
+
+The preflight checks the manifest without launching the executable. Follow it with an actual question to verify the input and output contract.
+
+![Check the example manifest and receive a headless answer](./docs/assets/adapter.gif)
+
+[Replay the adapter check](./docs/assets/adapter.cast) · [Add your own harness](./CONTRIBUTING.md#add-a-json-adapter)
+
+### 4. Compare Claude and Codex
+
+This read-only headless run asks both peers the same question. Check each worker’s `ok` and `status` fields before using the results. A partial success can exit zero.
+
+![Claude and Codex each return HTTP status 429 for Too Many Requests](./docs/assets/fanout.gif)
+
+[Replay the fanout](./docs/assets/fanout.cast) · [Recording instructions](./docs/quality/gates.md#readme-recordings)
+
+Download a linked `.cast` and run `asciinema play FILE.cast` for keyboard playback and pause controls. The [copyable examples](#progressive-examples-in-rex) cover real harnesses, nested requests and remote hosts.
 
 ---
 
@@ -181,14 +210,14 @@ Whenever you open a new tab or split in Rex and launch **any** of those harnesse
 
 ## Progressive Examples in Rex
 
-Below are six real workflows ordered from a 2-second lookup to full multi-harness subagent orchestration. Every prompt works identically whether you type it into **Claude Code**, **Codex**, **Antigravity CLI**, or **Pi**.
+Start with discovery and a read-only question. For delegation and multi-host examples, check the installed harness capabilities and your current permissions first.
 
 ### Example 1 — Discover what agents are open in your repo (Beginner)
 
 > **You say:** *"What other coding agents are running in this repo right now, and which ones are idle?"*
 
 - **What triggers:** Your agent runs `rex-agents list --json`.
-- **What happens in Rex:** Nothing is interrupted or opened. In `<1s`, your agent sees every active peer pane in the current repository scope (`block_id`, harness, tab name, `idle`/`done`/`working`/`blocked` state, permission posture, and whether transcript binding is `exact`).
+- **What happens in Rex:** Nothing is interrupted or opened. Your agent sees every active peer pane in the current repository scope (`block_id`, harness, tab name, `idle`/`done`/`working`/`blocked` state, permission posture, and whether transcript binding is `exact`).
 
 ### Example 2 — Pull context from a busy tab without interrupting it (Beginner)
 
@@ -209,7 +238,33 @@ Below are six real workflows ordered from a 2-second lookup to full multi-harnes
   rex-agents ask block:01a28556-f4b6-7ae9-b1d1-273ca4fbf1d8 \
     "What GPU burn rate and train/val split counts did we measure in Round 3?" --read-only
   ```
-- **What happens in Rex:** `rex-agents` verifies the target pane's live PID, waits if it is mid-turn, confirms you don't have an unsent draft typed in its input box, delivers a tagged `[REX-AGENTS PEER REQUEST]` via stdin, waits for OSC 7501 + transcript completion, and returns the exact markdown answer.
+- **What happens in Rex:** `rex-agents` verifies the target pane's live PID, waits if it is mid-turn, confirms you don't have an unsent draft typed in its input box, delivers a tagged `[REX-AGENTS PEER REQUEST]` via stdin, waits for OSC 7501 + transcript completion, and returns the answer with its reported source.
+
+#### Keep the conversation in the same panes
+
+Run these commands inside an agent’s Rex pane. Use the exact block ID from `list` or an alias you have already assigned. Each ask creates a request ID. Ask the same pane again to continue its session.
+
+```bash
+rex-agents list --session all --json
+rex-agents ask @reviewer --read-only "Which test covers the retry?"
+rex-agents ask @reviewer --read-only "What assertion would catch a duplicate?"
+```
+
+To let the reviewer consult an existing local peer while answering, opt into two hops. The reviewer needs permission to invoke the CLI. The second request is read-only. Its recipient must answer directly at depth two.
+
+```bash
+# In the initiating pane
+rex-agents ask @reviewer --read-only --max-depth 2 "Ask @tester which retry cases passed, then summarize."
+
+# In the reviewer pane, using the incoming request ID from the envelope
+rex-agents ask @tester --read-only --parent "$REQUEST_ID" "Which retry cases passed?"
+```
+
+A waiting caller cannot also receive a synchronous callback. Return the answer in the current turn, then start another ask once both panes are idle. Use `wait` on a running request. Never replay a partial paste. The SDK equivalents on `askPeer` are `maxDepth`, `parentRequestId` and `leaseId`. MCP `ask_agent` accepts `max_depth`, `parent_request_id` and `lease_id`.
+
+**Hidden process directory.** Some Linux processes omit their current directory from Rex. Scoped discovery leaves them out. For a known local test pane, get the block and lease IDs from `spawn --json` or `leases --json`. Run `rex-agents ask "$BLOCK" --lease-id "$LEASE" --read-only "Question"` only if you trust its launch directory. This explicitly accepts the lease directory when the live directory is unavailable. Rex Agents checks the original process, server, session, lease and repository before delivery. It refuses a visible directory change, an expired lease or a replacement process. This option excludes remote hosts, aliases, `--cwd` and `--allow-cross-repo`.
+
+**Reply quality.** Check `fidelity` in JSON. For a local pane with no mapped transcript, Rex Agents requests a plain-text answer between unique markers. `screen_advisory` can contain terminal wrapping or decoration. Missing markers leave the request resumable. A harness needs shell or MCP access to initiate a consultation itself.
 
 ### Example 4 — Spin up a fresh read-only peer for a second opinion & auto-close (Intermediate)
 
@@ -249,18 +304,19 @@ Below are six real workflows ordered from a 2-second lookup to full multi-harnes
      # 1. Open persistent split on the right in enforced plan/read-only mode
      rex-agents spawn claude --split right --read-only --json
 
+     # Set BLOCK to the returned blockId.
      # 2. Turn 1: encourage the peer Claude pane to fan out its own read-only subagents
-     rex-agents ask block:<spawned_id> \
-       "Audit src/auth/ and src/billing/ for privilege-escalation bugs." \
+     rex-agents ask "$BLOCK" \
+       "Audit retry limits in src/auth/ and src/billing/." \
        --read-only --subagents encourage
 
      # 3. Turn 2: follow-up challenge in the same peer session
-     rex-agents ask block:<spawned_id> \
+     rex-agents ask "$BLOCK" \
        "Verify finding #1 against middleware/session.ts — is it reachable by non-admin callers?" \
        --read-only
 
      # 4. Cleanly close the leased split
-     rex-agents close block:<spawned_id>
+     rex-agents close "$BLOCK"
      ```
   3. Your subagent returns a concise, verified summary to your main thread.
 
@@ -298,8 +354,10 @@ Run `rex-agents adapters` at any time to see which harnesses are detected on you
 | `codex` | Codex | Native | JSONL (`rollout-*.jsonl`, subagent-filtered + TUI UUIDv7) | `codex exec --json -` | `-s read-only` / `--sandbox read-only` | `--dangerously-bypass-approvals-and-sandbox` | Yes |
 | `agy` | Antigravity CLI | Native | Dual JSONL (`transcript.jsonl` + `transcript_full.jsonl`) | `agy --output-format json -p` | `--mode plan` | `--dangerously-skip-permissions` | Yes (`invoke_subagent`) |
 | `pi` | Pi (`@earendil-works/pi-coding-agent`) | Native (`1.7+`) | Tree JSONL (`parentId` active-leaf walk) + registry | `pi -p --no-session` | `--tools read,grep,find,ls --exclude-tools edit,write,bash` | `--approve` | Yes (`pi-subagents`) |
-| `opencode` | OpenCode | Native | Reply-file drop contract | `opencode run --format json` | Advisory | Headless 1.4.0+ uses `--dangerously-skip-permissions`, otherwise config or `REX_AGENTS_DANGEROUS_ARGS_OPENCODE` | Yes |
-| `aider` | Aider | Screen classifier | Shared markdown (reply-file drop contract) | `aider --no-auto-commits --message` | Advisory (`--chat-mode ask --no-auto-commits`) | `--yes-always` | No |
+| `opencode` | OpenCode | Native when present, otherwise editor checks | Marked screen reply | `opencode run --format json` | Advisory | Headless 1.4.0+ uses `--dangerously-skip-permissions`, otherwise config or `REX_AGENTS_DANGEROUS_ARGS_OPENCODE` | Yes |
+| `aider` | Aider | Screen classifier | Marked screen reply | `aider --no-auto-commits --message` | Advisory (`--chat-mode ask --no-auto-commits`) | `--yes-always` | No |
+
+Try the [working demo and contributor guide](./CONTRIBUTING.md#start-with-a-working-peer) to validate a manifest and exchange two messages in a private Rex session without model credentials. The guide also covers [calling from HERDR](./CONTRIBUTING.md#example-with-herdr).
 
 Need another CLI harness (such as **Goose**, **Gemini CLI**, **Crush**, **Copilot CLI**, or an internal company agent)? Drop a 15-line JSON manifest into `~/.config/rex-agents/adapters/<id>.json` with zero code changes, or contribute a TypeScript adapter via [`CONTRIBUTING.md`](./CONTRIBUTING.md). If an upstream CLI ever renames its autonomous-mode flag, override it immediately via `REX_AGENTS_DANGEROUS_ARGS_<ID>` or `~/.config/rex-agents/config.json` without waiting for a release.
 
@@ -325,11 +383,11 @@ The Pi profile enables read, find, grep, ls and a dedicated `write_output` tool.
 
 ## Command Reference
 
-Every command supports `--json` for structured machine output.
+Use `--json` for machine-readable command results. Help, version and the offline manual print text. The MCP server uses JSON-RPC on stdio.
 
 ```bash
 # Discover live agent panes (local or across all configured remote Rex hosts)
-rex-agents list [--host <label|all>] [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
+rex-agents list [--cwd <dir>] [--host <label|all>] [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
 rex-agents hosts [--json]
 
 # Manage friendly @name pane aliases (scoped per Rex server)
@@ -340,7 +398,10 @@ rex-agents peek <@alias|target> [--host <label>] [--turns <n>] [--search <regex>
 
 # Ask an existing peer pane or a fresh peer (`new:<harness>`).
 # --model selects a new peer's model. --cwd filters existing panes or sets a new peer's directory.
-rex-agents ask <@alias|target|new:harness> <prompt|--prompt-file <path>|-> [--host <label>] \
+rex-agents ask <@alias|target> <prompt|-> [--host <label>] [--session <id>] \
+  [--max-depth <n>|--parent <request_id>] [--lease-id <id>] [--wait-idle <sec>] \
+  [--read-only|--allow-actions] [--wait <sec>] [--no-wait] [--json]
+rex-agents ask new:<harness> <prompt|--prompt-file <path>|-> [--host <label>] \
   [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] \
   [--cwd <dir>] [--model <model>] [--effort <level>] [--write-dir <dir>] [--wait <sec>] [--no-wait] [--keep] [--headless] [--allow-cross-repo] [--json]
 
@@ -364,7 +425,7 @@ rex-agents mcp [--print-config]
 # One-time setup, adapter inventory & diagnostics
 rex-agents setup [--dry-run] [--force] [--json]
 rex-agents status [--json]
-rex-agents adapters [--json]
+rex-agents adapters [--check FILE] [--json]
 rex-agents doctor [--host <label>] [--json]
 rex-agents remove [--dry-run] [--json]
 ```

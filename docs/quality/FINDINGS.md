@@ -34,3 +34,41 @@ D06 (breaking, F009, PASTE-2). Comparing editor text after dropping all whitespa
 D11 (breaking, F009, PASTE-2). A short request on Pi stayed expanded and displayed a scroll count in the top editor border. Commit 8137c1a recognizes that border and supports soft wraps without a two-column gutter. The original one-line request passed on a fresh Pi pane. The live gate now includes a third, short turn on every installed harness. Trailing whitespace that cannot be verified remains a fail-closed follow-up in #15.
 
 D12 (breaking, F009, PASTE-2). The new third turn exposed a second Pi rendering path in run 20261219T080945Z-6d66b87d. Pi reports UTF-16 units for its character badge. Commit 3559e9d verifies that count, including supplementary Unicode characters.
+
+## Peer conversations, pass 1
+
+| ID | Severity and flow | Reproduction or evidence | Resolution | Guard |
+| --- | --- | --- | --- | --- |
+| P01 | Breaking, F021 | Load an adapter with malformed read-only arguments or use a directory as its executable. Return broken JSON from a one-shot peer. | Fixed in 4126bc1 | ADAPTER-1, ADAPTER-2 |
+| P02 | Breaking, F009 | Change an editor after paste, or show a partial editor in a custom harness. Verify that no Enter follows an unverified paste. | Fixed in 6822ffd | PASTE-2 |
+| P03 | Breaking, F018–F020 | Replace a foreground process while waiting, fail a ledger write after reserving a slot, or report an idle editor under a nested multiplexer. See the orchestration tests. | Fixed in 79d239f | SESSION-1 through SESSION-4 |
+| P04 | Breaking, F021 | Pipe empty stdin into `ask new:rex-demo --headless -`. The peer answered the permission instructions. A marker executable confirmed that the CLI launched a process. | Fixed in 2b66fdd | CLI-4 |
+| P05 | Breaking, F021 | Symlink a manifest into the adapter directory and check its original path. The checker reported a collision with itself. | Fixed in f7b962e | ADAPTER-3 |
+| P06 | Presentation, command help | Compare `--help`, `ask --help` and `adapters` at 39 columns. Capability fields and descriptions ran across several rows. | Addressed in f1c1065 as part of terminal layout work | TERM-1 |
+
+The batch reader and status watcher in f29de2f have failure fixtures for old servers and interrupted event streams (SESSION-5). The real HERDR test confirmed a caller can use explicit paths to reach a separate Rex peer. An outer terminal cannot safely select an inner receiver.
+
+## Peer conversations, pass 2
+
+P07 (presentation, command help, TERM-2). At 76 columns the wrapped doctor summary started at offset 32 and the hosts summary at 20. The failing alignment assertion recorded `32 !== 20`. Fixed in cb56308.
+
+The six-caller test in a5b85e3 checks all answers, turn numbers and the queue after the last reply. Recording and inventory tests in bbc163d reject corrupt example data, including an input event, a private marker, an oversized row, a missing command and a duplicate feature ID (DOC-1, DOC-2).
+
+## Peer conversations, pass 3
+
+Recaptured top-level and ask help, adapter output, missing binary warnings, empty lease and alias lists, MCP configuration and invalid model and request ID errors at 39, 76, 144 and 192 columns. Compared all four README recordings with their text examples. No new findings on these surfaces. Shell commands remain copyable and wrap in the terminal. See the [status](../STATUS.md) for live coverage and the PR checks for the exact snapshot.
+
+## PR #31, pass 1
+
+P08 (breaking, F020, SESSION-6). Start an OpenCode request with `--no-wait`, leave its complete marked answer visible, then report a later approval. The first regression run returned `blocked` instead of `completed`. Fixed in 86661b1. The related suites passed 47 tests, including changed PID, incomplete answer, nested terminal and later draft cases.
+
+## PR #31, pass 2
+
+| ID | Severity and flow | Evidence | Resolution | Guard |
+| --- | --- | --- | --- | --- |
+| P09 | Breaking, F018 | A nested CLI launched in another Git checkout could send a child question there. The original test reported a missing rejection. | Fixed in b2ca91d | SESSION-7 |
+| P10 | Breaking, F009 | Append 20 blank lines below an OpenCode approval. The classifier returned ready. | Fixed in 10b65ff | PASTE-5 |
+| P11 | Breaking, F018 | An empty max depth variable rejected a top-level request accepted on main. | Fixed in ff39e18 | SESSION-8 |
+| P12 | Non-breaking, F009 and F020 | A blockquote above an Aider prompt, a different Codex model footer or a later tool in the foreground can withhold delivery or delay recovery. | Deferred to [#32](https://github.com/DiversioTeam/rex-agents/issues/32) pending terminal evidence | PASTE-2, SESSION-6 |
+
+SESSION-6 also exercises an OSC error on a later turn. A complete earlier reply still wins when the original process owns the foreground.

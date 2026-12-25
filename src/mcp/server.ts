@@ -159,6 +159,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         wait_seconds: { type: "number", minimum: 1, maximum: 600, description: "Bounded wait timeout in seconds (default 240)." },
         no_wait: { type: "boolean", description: "Return immediately after delivery with a resumable request_id (pane mode only; cannot combine with headless=true)." },
         allow_cross_repo: { type: "boolean", description: "Allow cross-repository targeting." },
+        parent_request_id: { type: "string", description: "Continue a local request as its recipient, read-only." },
+        lease_id: { type: "string", description: "Pin an exact local block to its leased process." },
+        max_depth: { type: "integer", minimum: 1, description: "Existing local peer consultation depth." },
         allow_privileged_target: { type: "boolean", description: "Explicit opt-in to send action requests to an unleased bypass-permissions pane." },
       },
       additionalProperties: false,
@@ -569,7 +572,12 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const waitMs = parseWaitSecondsMs(args.wait_seconds, 240, "ask_agent");
       const host = parseOptionalHostArg(args.host, "ask_agent");
 
+      const leaseId = parseOptionalString(args.lease_id, "lease_id", "ask_agent");
+      const parentRequestId = parseOptionalString(args.parent_request_id, "parent_request_id", "ask_agent");
+      const maxDepth = args.max_depth;
+      if (maxDepth !== undefined && typeof maxDepth !== "number") throw new Error("Invalid max_depth");
       if (target.startsWith("new:")) {
+        if (leaseId || parentRequestId || maxDepth !== undefined) throw new Error("Lease and depth options require existing peers");
         const harness = target.slice(4).trim();
         const profile: PermissionProfile = dangerous
           ? "dangerous"
@@ -662,6 +670,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         subagents,
         allowCrossRepo,
         allowPrivilegedTarget,
+        leaseId, parentRequestId, maxDepth,
         waitReplyMs: waitMs,
         noWait,
         sessionId: "all",

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "rex-demo",
+  "displayName": "Demo peer",
+  "binaryNames": ["rex-demo"],
+  "envOverrideVar": "REX_DEMO_BIN",
+  "promptPrefix": "demo>",
+  "headless": {
+    "args": ["--stdio"],
+    "promptMode": "stdin",
+    "outputFormat": "json_field",
+    "jsonField": "answer"
+  }
+}

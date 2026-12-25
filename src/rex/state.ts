@@ -275,6 +275,8 @@ export async function reserveWaitEdge(
   });
 }
 
+export class DeliveryQueueTimeout extends Error {}
+
 export async function waitForTargetTurnOrder(
   requestId: string,
   targetBlockId: string,
@@ -298,7 +300,7 @@ export async function waitForTargetTurnOrder(
     });
     if (isHead) return;
     if (Date.now() >= deadline) {
-      throw new Error(`Timed out waiting in delivery queue for ${targetBlockId}`);
+      throw new DeliveryQueueTimeout(`Timed out waiting in delivery queue for ${targetBlockId}`);
     }
     await new Promise((r) => setTimeout(r, 150));
   }
@@ -461,6 +463,13 @@ export interface PeerRequestRecord {
   targetHarness: string;
   targetCwd: string;
   transcriptPath?: string | null;
+  screenReply?: boolean;
+  targetPid?: number;
+  transcriptSessionId?: string;
+  transcriptSecondaryPath?: string;
+  targetSessionId?: string;
+  parentRequestId?: string;
+  relay?: { depth: number; maxDepth: number; chain: string[]; serverInstanceId: string; pid: number; start: string };
   transcriptConfidence: "exact" | "inferred" | "none";
   preSendCursor?: Record<string, unknown> | null;
   preSendStatus?: {

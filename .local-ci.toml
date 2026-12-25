@@ -38,7 +38,7 @@ github_context = "local/tarball"
 [[steps]]
 id = "scripts"
 name = "Shell and helper script checks"
-command = ["sh", "-c", "sh -n scripts/install.sh && for f in scripts/*.sh; do bash -n \"$f\" || exit 1; done && shellcheck scripts/*.sh && node --check scripts/check-tarball.mjs"]
+command = ["sh", "-c", "sh -n scripts/install.sh && for f in scripts/*.sh; do bash -n \"$f\" || exit 1; done && shellcheck scripts/*.sh && for f in scripts/*.mjs examples/rex-demo; do node --check \"$f\" || exit 1; done"]
 github_context = "local/scripts"
 
 [[steps]]

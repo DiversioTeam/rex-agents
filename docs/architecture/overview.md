@@ -22,6 +22,12 @@
 2. **Two-Way Request (`ask` / `wait` / `result`):** check `REX_AGENTS_DEPTH` & `REX_AGENTS_CHAIN` -> reserve edge in `wait-graph.json` (DFS cycle check) -> wait per-target queue order -> verify 4-part Sendable Predicate -> snapshot transcript cursor -> paste one tagged request via JSON stdin -> verify the rendered editor and live target -> send Enter -> watch reply drop file (`replies/<id>.md` + sentinel) AND structured transcript + OSC 7501 quiescence -> redact & frame output.
 3. **Parallel Fan-Out (`fanout`):** pre-journal leases -> open one unfocused `rex-fanout:<id>` window (`--focus=false`) and tile peers with `--shell=none` (or spawn detached POSIX process groups under `--headless` with scrubbed env vars) -> run `askPeer` concurrently -> auto-close clean ephemeral panes while preserving failed/blocked panes for diagnosis.
 
+## Native Rex calls
+
+Discovery uses a fixed `rex do` Lua script with session IDs supplied as JSON on stdin. It combines `session.view`, `session.list_blocks` and read-only `block.method` queries on one connection per session. A failed batch falls back to individual reads. The snapshot can race changes, so delivery rechecks the live process and scope independently. The terminal’s `pwd` is a last report and cannot establish current scope.
+
+For local OSC peers, `rex events --session … --json` can wake a waiting caller on a matching `program_status_changed` event. A bounded timer covers missed events. Only the request ledger, transcript, reply file or marked answer can establish completion. The watcher closes on return. Screen-only adapters use polling. A complete request-specific answer from the original foreground process remains readable after a later turn starts. Sending a new question still requires a ready, empty editor.
+
 ## Pane delivery and recovery
 
 After reserving the per-target queue, `askPeer` checks the live harness, repository scope, terminal modes, status and draft. `CliRexClient.submitText` takes a block ID, text and a delivery context containing the session ID and a confirmation callback. It sends one `block.event` paste on the selected server. The caller awaits completion before recording delivery.

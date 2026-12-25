@@ -15,7 +15,7 @@ import type { RexBlockProcess, RexProcessEntry } from "../rex/client.js";
 import type { BlockInspectionSnapshot, ResolvedBinary } from "./types.js";
 
 const SHELL_NAMES = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "login", "-zsh", "-bash", "-fish"]);
-const MULTIPLEXER_NAMES = new Set(["tmux", "zellij", "screen"]);
+const MULTIPLEXER_NAMES = new Set(["tmux", "zellij", "screen", "herdr"]);
 
 const GENERIC_INTERPRETER_NAMES = new Set([
   "python",
@@ -141,9 +141,13 @@ export function isShellProcessName(name?: string | null): boolean {
   return SHELL_NAMES.has(basename(name).toLowerCase());
 }
 
+export function isMultiplexerName(name: string): boolean {
+  return MULTIPLEXER_NAMES.has(basename(name).toLowerCase());
+}
+
 export function hasNestedMultiplexer(proc: RexBlockProcess): boolean {
   const entries = [proc.foreground, ...(proc.ancestors ?? [])].filter(Boolean) as RexProcessEntry[];
-  return entries.some((e) => MULTIPLEXER_NAMES.has(basename(e.name || "").toLowerCase()));
+  return entries.some((e) => extractProcessTokens(e).some(isMultiplexerName));
 }
 
 export function isSshForeground(proc: RexBlockProcess): boolean {
@@ -195,7 +199,7 @@ export function matchProcessInHierarchy(
 export function isExecutableFile(filePath: string): boolean {
   try {
     accessSync(filePath, constants.X_OK);
-    return true;
+    return statSync(filePath).isFile();
   } catch {
     return false;
   }
@@ -239,14 +243,31 @@ export function resolveHarnessBinary(opts: {
   const env = opts.env ?? process.env;
   if (opts.envOverrideVar) {
     const explicit = env[opts.envOverrideVar]?.trim();
-    if (explicit && existsSync(explicit)) {
-      return { ...wrapJsEntryIfNeeded(explicit), source: "env_override" };
+    if (explicit) {
+      if (!explicit.startsWith("/")) return null;
+      try {
+        const bin = wrapJsEntryIfNeeded(explicit);
+        if (bin.prefixArgs.length) {
+          accessSync(explicit, constants.R_OK);
+          if (!statSync(explicit).isFile()) return null;
+        } else if (!isExecutableFile(explicit)) return null;
+        return { ...bin, source: "env_override" };
+      } catch {
+        return null;
+      }
     }
   }
 
+  for (const candidate of opts.binaryNames) {
+    if (candidate.startsWith("/") && isExecutableFile(candidate)) {
+      return { ...wrapJsEntryIfNeeded(candidate), source: "standard_location" };
+    }
+  }
+  const names = opts.binaryNames.filter(name => !name.includes("/"));
+
   // Check sibling of current Node binary first (mirrors @diversio/pi-cmux).
   const nodeSiblingDir = dirname(process.execPath);
-  for (const name of opts.binaryNames) {
+  for (const name of names) {
     const sibling = join(nodeSiblingDir, name);
     if (existsSync(sibling) && isExecutableFile(sibling)) {
       return { ...wrapJsEntryIfNeeded(sibling), source: "sibling_node" };
@@ -255,7 +276,7 @@ export function resolveHarnessBinary(opts: {
 
   // Check current PATH directories directly (ignores shell aliases and cwd-relative entries).
   for (const dir of (env.PATH || "").split(delimiter).filter((d) => d.startsWith("/"))) {
-    for (const name of opts.binaryNames) {
+    for (const name of names) {
       const candidate = join(dir, name);
       if (existsSync(candidate) && isExecutableFile(candidate)) {
         return { ...wrapJsEntryIfNeeded(candidate), source: "path" };
@@ -279,7 +300,7 @@ export function resolveHarnessBinary(opts: {
     }
   }
   for (const dir of standardDirs) {
-    for (const name of opts.binaryNames) {
+    for (const name of names) {
       const candidate = join(dir, name);
       if (existsSync(candidate) && isExecutableFile(candidate)) {
         return { ...wrapJsEntryIfNeeded(candidate), source: "standard_location" };

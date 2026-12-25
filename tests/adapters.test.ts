@@ -57,6 +57,9 @@ test("Claude adapter passes conformance and extracts final end_turn reply ignori
         path: txPath,
       },
       expectedMinTurns: 2,
+      draftScreenSample: "❯ unsent",
+      blockedScreenSample: "Yes, proceed",
+      reply: { requestId: "req_abc", sinceCursor: { lineCount: 0 }, markdown: "Final verified answer from Claude." },
       readyScreenSample: "❯ Try \"edit app.ts\"\n",
     });
 
@@ -234,7 +237,7 @@ test("Pi adapter walks active parentId branch (ignoring abandoned fork branches)
         path: txPath,
       },
       expectedMinTurns: 2,
-      readyScreenSample: "pi ready\n",
+      readyScreenSample: "──────────\n\n──────────\nfixture",
     });
 
     const res = piAdapter.readTranscript(
@@ -1231,5 +1234,85 @@ test("Paste-wrapped Claude turns, startup modal classifiers, Codex launch flags,
     assert.match(piErrRead.matchedReplyError ?? "", /stopReason="error"/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("A declarative harness forwards selection flags and verifies its own editor", async () => {
+  const { confirmPaste } = await import("../src/core/paste.js");
+  const manifest = {
+    schemaVersion: 1 as const, id: "acme", displayName: "Acme", binaryNames: ["acme"],
+    envOverrideVar: "ACME_BIN", promptPrefix: "acme>", dialogBlockedRegex: "Allow tool",
+    modelFlag: "-m", effortFlag: "--thinking", effortLevels: ["high", "low"],
+    interactiveArgs: ["chat", "--", "data"],
+    headless: { args: ["run", "--query", "{prompt}"], promptMode: "last_arg" as const, outputFormat: "text" as const },
+  };
+  const adapter = createDeclarativeAdapter(manifest);
+  const options = { cwd: process.cwd(), env: { ACME_BIN: process.execPath }, permissionProfile: "default" as const,
+    subagentPolicy: "allow" as const, model: "provider/large", effort: "high" };
+  const selection = ["-m", "provider/large", "--thinking", "high"];
+  assert.deepEqual(adapter.buildInteractiveLaunch(options).command.slice(1), ["chat", ...selection, "--", "data"]);
+  assert.deepEqual(adapter.buildHeadlessExec!({ ...options, prompt: "question" }).args,
+    ["run", ...selection, "--query", "question"]);
+  assert.throws(() => adapter.buildInteractiveLaunch({ ...options, effort: "bad" }), /effort/);
+  assert.throws(() => createDeclarativeAdapter({ ...manifest, modelFlag: "--flag value" }), /option flag/);
+  assert.throws(() => createDeclarativeAdapter({ ...manifest, effortLevels: [] }), /effortLevels/);
+  assert.equal(adapter.classifyScreen("starting").state, "unknown");
+  assert.equal(adapter.classifyScreen("acme> draft").hasUnsentDraft, true);
+  assert.equal(adapter.classifyScreen("Allow tool").state, "dialog_blocked");
+  const text = "new question\nsecond line";
+  const capture = () => "acme> old\nold response\nacme> " + text;
+  const paste = { harness: adapter.id, parseComposer: adapter.readComposer, text, before: "acme> ", capture };
+  await confirmPaste({ ...paste, recheck: capture });
+  await assert.rejects(confirmPaste({ ...paste, recheck: () => capture() + "!" }), /changed/);
+});
+
+test("Aider and OpenCode recognize their own unsubmitted drafts and collapsed/wrapped input", async () => {
+  const { confirmPaste } = await import("../src/core/paste.js");
+  const text = "hello world\nnext line";
+  const frame = (content: string) => "   ┃\n   ┃  " + content + "\n   ┃\n   ┃  Build · Small fixture\n   ╹▀▀▀▀▀▀▀\nfooter";
+  for (const [adapter, before, after] of [
+    [aiderAdapter, "ask>" + "\n".repeat(20), "ask> hello\nask> world\nask> next line"],
+    [opencodeAdapter, frame('Ask anything… "Example"'), frame("[Pasted ~2 lines]")],
+  ] as const) {
+    assert.equal(adapter.classifyScreen(before).state, "ready");
+    assert.equal(adapter.classifyScreen(before).hasUnsentDraft, false);
+    assert.equal(adapter.classifyScreen(after).hasUnsentDraft, true);
+    const capture = () => after;
+    const args = { harness: adapter.id, text, before, capture, recheck: capture, parseComposer: adapter.readComposer };
+    await confirmPaste(args);
+    await assert.rejects(confirmPaste({ ...args, text: text + "\nextra", timeoutMs: 0 }), /verify/);
+  }
+  assert.equal(opencodeAdapter.classifyScreen("loading").state, "unknown");
+  assert.equal(aiderAdapter.classifyScreen("Continue? (Y)es/(N)o" + "\n".repeat(20)).state, "dialog_blocked");
+  const opts = { permissionProfile: "read-only" as const, subagentPolicy: "allow" as const,
+    env: { AIDER_CLI_PATH: process.execPath }, cwd: process.cwd(), effort: "high" };
+  for (const flags of [aiderAdapter.buildInteractiveLaunch(opts).command,
+    aiderAdapter.buildHeadlessExec!({ ...opts, prompt: "test" }).args]) {
+    assert.ok(flags.includes("--reasoning-effort"));
+    assert.equal(flags[flags.indexOf("--reasoning-effort") + 1], "high");
+  }
+});
+
+test("Manifest aliases cannot shadow an installed harness or another manifest", t => {
+  const root = mkdtempSync(join(tmpdir(), "rex-alias-test-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "rex-agents", "adapters");
+  mkdirSync(path, { recursive: true });
+  for (const [id, alias] of [["one", "worker"], ["two", "CODEX"], ["worker", "another"]] as const) {
+    writeFileSync(join(path, id + ".json"), JSON.stringify({
+      schemaVersion: 1, id, displayName: id, aliases: [alias], binaryNames: [id],
+    }), { mode: 0o600 });
+  }
+  const registry = new AdapterRegistry(undefined, { env: { XDG_CONFIG_HOME: root } });
+  assert.equal(registry.get("worker")?.id, "one");
+  assert.equal(registry.get("codex")?.id, "codex");
+  assert.equal(registry.warnings.length, 2);
+});
+
+test("PASTE-5 blank rows cannot hide OpenCode approval or active work", () => {
+  for (const [indicator, expected] of [["Allow access? [y/n]", "dialog_blocked"], ["esc to interrupt", "working"]]) {
+    for (const padding of ["", "\n".repeat(20), "\r\n   ".repeat(25)]) {
+      assert.equal(opencodeAdapter.classifyScreen("opencode >\n" + indicator + padding).state, expected);
+    }
   }
 });

@@ -193,13 +193,16 @@ export const agyAdapter: HarnessAdapter = {
     const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
     const prevStepIndex = Number(opts?.sinceCursor?.lastStepIndex ?? -1);
 
+    // Older request records saved the compact path alone.
+    const secondary = ref.secondaryPath ?? (/transcript\.jsonl$/.test(ref.path)
+      ? ref.path.replace(/transcript\.jsonl$/, "transcript_full.jsonl") : undefined);
     let fullByStep: Map<number, Record<string, unknown>> | null = null;
     const loadFullRecord = (stepIndex: number): Record<string, unknown> | undefined => {
-      if (!ref.secondaryPath || !existsSync(ref.secondaryPath)) return undefined;
+      if (!secondary || !existsSync(secondary)) return undefined;
       if (!fullByStep) {
         fullByStep = new Map();
         try {
-          const fullLines = readFileSync(ref.secondaryPath, "utf8").split(/\r?\n/);
+          const fullLines = readFileSync(secondary, "utf8").split(/\r?\n/);
           for (const fl of fullLines) {
             if (!fl.trim()) continue;
             try {

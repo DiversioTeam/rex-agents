@@ -60,6 +60,10 @@ rex-agents ask @reviewer "What assumptions did you verify on the auth flow?" --r
 rex-agents ask new:codex "Review the current unstaged diff for edge cases." --read-only
 rex-agents ask new:claude "Audit src/api.ts for race conditions." --headless --read-only
 
+# Explicitly allow a reviewer to consult another existing local pane.
+rex-agents ask @reviewer --read-only --max-depth 2 "Ask @tester which cases passed, then summarize."
+# Only the recipient may follow the incoming guard with --parent <request_id>.
+
 # Resume waiting if `ask` returns status="running" after its bounded --wait window (default 240s):
 rex-agents wait <request_id> --for 180
 rex-agents result <request_id>

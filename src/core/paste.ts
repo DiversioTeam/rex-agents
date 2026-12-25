@@ -1,3 +1,4 @@
+import type { ComposerSnapshot } from "../adapters/types.js";
 import { piEditorFrame } from "../adapters/helpers.js";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -6,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 export function readComposer(screen: string, harness: string): { text: string; outside: string; piScroll?: string } {
   const lines = screen.trimEnd().split(/\r?\n/);
   const glyph = harness === "claude" ? /^❯/ : harness === "codex" ? /^›/
-    : harness === "agy" ? /^>/ : /^(?:ask|architect|code)?>/i;
+    : harness === "agy" ? /^>/ : /^(?:ask|architect|code|aider)?>/i;
   const stripPrompt = (line: string) => line.replace(glyph, "").replace(/^[ \u00a0]/, "");
   // Use the actual frame width and prompt column. Quoted Markdown and
   // horizontal rules in the text can look like a new prompt or a border.
@@ -20,8 +21,23 @@ export function readComposer(screen: string, harness: string): { text: string; o
       outside: [...lines.slice(0, top + 1), "", ...lines.slice(bottom)].join("\n"),
     };
   }
+  if (harness === "codex") {
+    // Wide Codex layouts omit rules. Match only a standalone chip followed
+    // by the empty separator and a model footer at the end of the viewport.
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (!glyph.test(lines[i]!)) continue;
+      if (i + 2 < lines.length && i + 4 >= lines.length && !lines[i+1] &&
+          /^  GPT-[\w.-]+ .* · /i.test(lines[i+2]!) &&
+          (!lines[i+3] || /^\s+(?:⚠|←|\?)/.test(lines[i+3]!)) &&
+          /^› \[Pasted Content \d+ chars\]$/.test(lines[i]!)) {
+        return { text: stripPrompt(lines[i]!), outside: [...lines.slice(0, i), ...lines.slice(i+1)].join("\n") };
+      }
+      break;
+    }
+  }
   const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
-  for (let top = bottom - 2; top >= 0; top--) {
+  const newerPrompt = lines.slice(bottom + 1).some(line => glyph.test(line));
+  for (let top = bottom - 2; !newerPrompt && top >= 0; top--) {
     if (lines[top] !== lines[bottom] || !glyph.test(lines[top + 1]!)) continue;
     const rows = lines.slice(top + 1, bottom);
     rows[0] = stripPrompt(rows[0]!);
@@ -43,6 +59,8 @@ export function readComposer(screen: string, harness: string): { text: string; o
 function matchesPaste(editor: string, text: string, harness: string, piScroll?: string): boolean {
   // A collapsed bracketed paste appears as one chip. Match the entire editor
   // and verify the count, including the harness-specific treatment of newlines.
+  const openCode = editor.match(/^\[Pasted ~(\d+) lines\]$/);
+  if (harness === "opencode" && openCode) return Number(openCode[1]) === text.split("\n").length;
   const badge = editor.match(/^\[Pasted text #\d+ \+(\d+) lines?\]$/);
   if (badge && (harness === "claude" || harness === "agy")) {
     // Claude counts line breaks. Antigravity and Pi count logical lines.
@@ -96,15 +114,17 @@ export async function confirmPaste(opts: {
   capture: () => string;
   recheck: () => string;
   timeoutMs?: number;
+  parseComposer?: (screen: string) => ComposerSnapshot;
 }): Promise<void> {
-  const before = readComposer(opts.before, opts.harness).text;
+  const parse = opts.parseComposer ?? ((screen: string) => readComposer(screen, opts.harness));
+  const before = parse(opts.before).text;
   const deadline = Date.now() + (opts.timeoutMs ?? 2000);
   do {
-    const { text: editor, piScroll } = readComposer(opts.capture(), opts.harness);
+    const { text: editor, piScroll } = parse(opts.capture());
     if (editor !== before && matchesPaste(editor, opts.text, opts.harness, piScroll)) {
       // Check live identity, scope, OSC and dialogs again, with a final capture
       // after those probes. A user edit in the meantime cancels submission.
-      const final = readComposer(opts.recheck(), opts.harness);
+      const final = parse(opts.recheck());
       if (final.text !== editor || final.piScroll !== piScroll) {
         throw new Error("Composer changed after paste");
       }
