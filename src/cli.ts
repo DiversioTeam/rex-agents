@@ -1,4 +1,14 @@
 #!/usr/bin/env node
+import {
+  ACCOUNT_SHELL_FUNCTION,
+  accountShellLines,
+  addAccount,
+  adoptAccount,
+  listProfiles,
+  removeAccount,
+  signInHint,
+  whichAccounts,
+} from "./core/accounts.js";
 import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
@@ -60,6 +70,8 @@ const VALUE_FLAGS = new Set([
   "-H",
   "--as",
   "--alias",
+  "--account",
+  "--label",
 ]);
 
 const HYPHEN_VALUE_FLAGS = new Set(["--search"]);
@@ -154,6 +166,76 @@ function resolveLaunchPermissionProfile(opts: {
   if (opts.readOnly) return "read-only";
   if (opts.allowActions) return "default";
   return opts.defaultProfile;
+}
+
+const SIGN_IN_WORDS: Record<string, string> = {
+  ok: "signed in",
+  other: "ANOTHER SIGN-IN",
+  signed_out: "not signed in",
+  unrecorded: "signed in, not recorded",
+  unchecked: "can't be checked",
+  unnamed: "no name",
+};
+
+function accountRows(rows: readonly { account: string | null; label: string | null; harness: string; home: string; state: string; signedInAs: string | null }[]): string {
+  const cells = rows.map((row) => [
+    row.harness,
+    row.account ?? "-",
+    row.label ?? "-",
+    SIGN_IN_WORDS[row.state] + (row.state === "other" ? ` (${row.signedInAs ?? "no name"})` : ""),
+    row.home,
+  ]);
+  const head = ["harness", "account", "label", "sign-in", "folder"];
+  const widths = head.map((title, i) => Math.max(title.length, ...cells.map((cell) => cell[i]!.length)));
+  return [head, ...cells].map((cell) => cell.map((value, i) => (i === cell.length - 1 ? value : value.padEnd(widths[i]!))).join("  ")).join("\n");
+}
+
+/** `rex-agents account ...`: names for sign-ins. Never starts, stops or signs in anything itself. */
+function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
+  const sub = flags.positionals[0] ?? "which";
+  const name = flags.positionals[1];
+  const harnesses = [...(flags.values.get("--harness")?.split(",") ?? []), ...flags.positionals.slice(2)].map((h) => h.trim()).filter(Boolean);
+  const say = (value: unknown, plain: string) => console.log(jsonOut ? JSON.stringify(value, null, 2) : plain);
+  if (sub === "which") {
+    const rows = whichAccounts();
+    say({ harnesses: rows }, accountRows(rows) + (rows.every((row) => row.state === "unnamed") ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : ""));
+    if (rows.some((row) => row.state === "other")) process.exitCode = 1;
+    return;
+  }
+  if (sub === "list" || sub === "ls") {
+    const rows = listProfiles();
+    say({ accounts: rows }, rows.length ? accountRows(rows) : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    if (rows.some((row) => row.state === "other")) process.exitCode = 1;
+    return;
+  }
+  if (sub === "add") {
+    const rows = addAccount(name, { label: flags.values.get("--label"), harnesses, usual: flags.booleans.has("--usual") });
+    const todo = rows.filter((row) => row.state === "signed_out");
+    say({ accounts: rows }, accountRows(rows) + (todo.length
+      ? "\n\nSign in once in each folder, then record it:\n" + todo.map((row) => `  ${signInHint(row.harness, row.usual ? null : row.home)}`).join("\n") + `\n  rex-agents account adopt ${name}`
+      : ""));
+    return;
+  }
+  if (sub === "adopt") {
+    const rows = adoptAccount(name, harnesses);
+    say({ accounts: rows }, accountRows(rows));
+    return;
+  }
+  if (sub === "env") {
+    const lines = accountShellLines(name, harnesses);
+    say({ lines }, lines.join("\n"));
+    return;
+  }
+  if (sub === "shell") {
+    say({ function: ACCOUNT_SHELL_FUNCTION }, ACCOUNT_SHELL_FUNCTION);
+    return;
+  }
+  if (sub === "rm" || sub === "remove") {
+    const kept = removeAccount(name);
+    say({ removed: name, kept }, `Forgot "${name}".` + (kept.length ? ` Its folders and sign-ins are still there:\n${kept.map((home) => `  ${home}`).join("\n")}` : ""));
+    return;
+  }
+  throw new Error(`Unknown account command "${sub}". See rex-agents account --help.`);
 }
 
 async function main(): Promise<void> {
@@ -475,6 +557,11 @@ async function main(): Promise<void> {
           console.log("(No remote Rex hosts configured. Run `rex hosts add` to connect remote machines.)");
         }
       }
+      return;
+    }
+
+    if (cmd === "account") {
+      runAccountCommand(flags, jsonOut);
       return;
     }
 

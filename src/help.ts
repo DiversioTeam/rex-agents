@@ -4,7 +4,7 @@ const host = "--host --server -H";
 const scope = host + " --cwd -c --allow-cross-repo";
 const sessions = "--session -s";
 const permissions = "--read-only --allow-actions --dangerous --subagents";
-const prompt = scope + " " + permissions + " --wait --prompt-file --effort --write-dir";
+const prompt = scope + " " + permissions + " --wait --prompt-file --effort --write-dir --account";
 const mode = "--mode --headless --keep";
 const raw = "--raw-unredacted";
 
@@ -54,6 +54,18 @@ const topics: Record<string, Topic> = {
   alias: { usage: "alias <list|set @name [target|self]|rm @name>", flags: host,
     summary: "Manage names on one Rex server.", example: "alias set @reviewer block:ID",
     details: "Defaults to list. Setting an alias without a target uses the current local pane. Aliasing never grants ownership." },
+  account: { usage: "account [which|list|add NAME|adopt NAME [HARNESS]|env NAME|shell|rm NAME]", flags: "--harness --label --usual",
+    summary: "Name your sign-ins, see which one a harness uses, and start peers on another.",
+    example: "account add personal --label Personal",
+    details: [
+      "An account is a name for one sign-in, with its own folder on Claude, Codex and Pi. Nothing switches on its own.",
+      "which (default): the account each harness starts on from this shell, and whether the recorded sign-in is still the one there.",
+      "add NAME: make the folders, then sign in there once. With --usual it names what is signed in in the usual folders instead.",
+      "adopt NAME: after signing in, record who is signed in. A sign-in can only have one name.",
+      "env NAME: lines for eval. shell: an `acct` function, so `acct use NAME` changes the shell it is typed in.",
+      "Start a peer on an account with --account NAME on spawn, ask new: or fanout. A folder with another sign-in than the recorded one is refused.",
+      "rm NAME forgets the name. Folders and sign-ins are never deleted. Labels are never addresses.",
+    ].join("\n") },
   leases: { usage: "leases", flags: host, summary: "List active leases for the selected server.", example: "leases --json" },
   close: { usage: "close <@alias|block:ID ...|--mine>", flags: host + " --mine --include-needs-human",
     summary: "Close only leased panes after checking ownership.", example: "close block:ID --include-needs-human",
@@ -146,6 +158,9 @@ const options: Record<string, [string, string]> = {
   "--lease-id": ["--lease-id ID", "Pin an exact local block and process to its launch directory when Rex cannot see its cwd."],
   "--max-depth": ["--max-depth N", "Set the recursion limit. Default 1 unless configured."],
   "--allow-privileged-target": ["--allow-privileged-target", "Allow actions on a privileged, unleased target."],
+  "--account": ["--account NAME", "New local peers only. Start on this named account. See rex-agents account."],
+  "--label": ["--label TEXT", "What screens show for the account. Never an address."],
+  "--usual": ["--usual", "Name the sign-ins in the usual folders instead of making new ones."],
   "--as": ["--as, --alias @NAME", "Bind a server-scoped alias when ready."],
   "--window": ["--window NAME", "Set the name of a new tab."],
   "--split": ["--split SIDE", "Split right, left, above or below the caller."],
