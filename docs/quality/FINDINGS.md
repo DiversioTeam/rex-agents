@@ -193,6 +193,35 @@ Two reviewers from different model families read `d8afd38`. Both said not to mer
 - Nothing was tried against a real sign-in: every check used invented files, and no pane was opened in a real Rex with a named account.
 - The first-time users and the tester saw `740102d` only. The words on screen changed since.
 
+## Accounts, run 2, pass 1 (2026-12-25)
+
+Two reviewers from different model families and a tester on `be53966`, and three first-time users in fresh invented homes. Both reviewers said not to merge, and one named what the others' findings had in common: where the tool lost the means to tell whose sign-in it was looking at, it let the work go on. All three first-time users finished.
+
+| ID | Severity | What was wrong | Who found it | Fixed in | Guarded by |
+| --- | --- | --- | --- | --- | --- |
+| A33 | Breaking | A settings folder that is a link to nowhere, a record of peers that can't be read, a record in the note that my own stricter check no longer accepted: each switched a check off instead of refusing. | Both reviewers | cb95870 | "where the note can't be, nobody is asked anything; where it can't be reached, that is said", "what was recorded and can't be used is neither trusted nor thrown away", "a record of peers that can't be read is not the same as no record" |
+| A34 | Breaking | At Claude the credential itself is in another file of the folder, which was not looked at. A folder that may not be entered read as "not signed in". | Reviewer, tester | cb95870 | "a sign-in that can't be reached is not nobody, also at Claude and through links" |
+| A35 | Breaking | The screen said "ANOTHER SIGN-IN… Nothing starts there" for a folder nobody had recorded, and a launch from that shell started. | Reviewer | cb95870 | "what the screen says starts nothing, starts nothing" |
+| A36 | Breaking | `account add` wrote over an entry it had not understood, and over a record whose account was gone from the note. A list where names belong was rewritten into something else. | Tester (ran it), reviewer | cb95870 | "what was recorded and can't be used is neither trusted nor thrown away" |
+| A37 | Hurts | A path that can hold no note (`XDG_CONFIG_HOME=/dev/null`) stopped every launch, also for people who never named an account. A pane's command changed for them when their shell had the folder variable set. | Both reviewers | cb95870 | "where the note can't be, …", "what the screen says starts nothing, starts nothing" |
+| A38 | Hurts | An abandoned lock without an owner could be taken by two waiters, and a lock could be removed after its owner had finished and another command taken the place. | Both reviewers | cb95870 | The lock is looked at once and removed only if it is still that one; no test forces the interleaving |
+| A39 | Hurts | The name of the shell's account and what that name held came from two readings of the note. A live lease's check was dropped when the process number differed. | Both reviewers | cb95870 | One reading; a live lease always counts. Not forced by a test |
+| A40 | Hurts | `acct use --harness claude personal` printed the lines, moved nothing and said it succeeded. `account rm personal codex` forgot all of it. A folder reached through a link was "no name". Claude's federation variables were not named. | Tester (ran it) | cb95870 | "the switch takes its options in any order, and works in a strict shell", "the commands say all of it, and take only what they are given", "a sign-in that can't be reached…", "what the screen says starts nothing…" |
+| A41 | Minor | Words: a switch that could not happen named only the first harness and said "Nothing was started"; the advice sent people to `adopt` where it refuses; the list did not name a key in the shell; `account` looked all clear while another name was broken; the help did not say Pi is named along. | Three first-time users, tester | cb95870 | "the commands say all of it, and take only what they are given" |
+| A42 | Minor | No test sent a prompt through the ask path. | Both reviewers, three rounds running | cb95870 | ACCT-1 in `tests/orchestration.test.ts` |
+
+### Left open after run 2, pass 1
+
+- The checks before the paste and before Enter are in the pane check that ACCT-1 passes through, but no test changes the sign-in between the two.
+- An account's name can still be anything that fits the pattern and is not shaped like a key.
+- A large number written by hand in a field this version doesn't know loses digits when the note is rewritten.
+- The longer lists above still stand.
+
+### Not reviewed
+
+- `cb95870` was read by nobody but its author.
+- Nothing was tried against a real sign-in.
+
 ### Verdict
 
-NOT READY. Three rounds each found new ways for work to land on another plan than the one named or shown. The gate passes and every finding above has a test, but the last fixes are unreviewed, and the pattern says a fourth round would find more. Do not merge or release before two families pass the head, and before the account commands were used once with real sign-ins on a machine whose owner agreed.
+NOT READY. Four rounds each found new ways for work to land on another plan than the one named or shown, the last one mostly where the tool could not tell and went on. The gate passes and every finding above has a test, but the last fixes are unreviewed. Do not merge or release before two families pass the head, and before the account commands were used once with real sign-ins on a machine whose owner agreed.
