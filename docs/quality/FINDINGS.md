@@ -314,6 +314,14 @@ Two reviewers from different model families read `4ff7d4b`. One: "At launch, yes
 | A64 | A folder written relative to the shell's directory meant another place when the peer started elsewhere. | Reviewer | same test |
 | A65 | Claude: an older `.config.json` in the folder was not read, and the usual folder's two files could name two accounts for its one credential. `CLAUDE_SECURESTORAGE_CONFIG_DIR` was not taken away from a proven peer. | Reviewer | same test; the variable only by the list |
 
+One more read of that commit, by one model family only (the other was past the share of its weekly allowance that the delegating guide allows): three blockers, all fixed in the commit after it.
+
+| ID | What was wrong | Guarded by |
+| --- | --- | --- |
+| A66 | My fix for A63 put `HOME=…` before `-u` in the pane's command. `env` takes an option after an assignment for the program to run, so a pane on the usual account did not start at all (exit 127). My test had only looked for the words. | "what the reviewers of the rebuild found stays found" now runs the command and reads what the program finds |
+| A67 | A pane's record was cleared away a day after its first program ended, though a restarted program in that pane is still held to it. | Each prompt renews the record and notes the program that runs there; cleared only after two months without a prompt and with that program gone. Same test, and ACCT-1 |
+| A68 | A restarted program's folder written relative to its own directory was resolved against the asking shell's. | Same test (a child process with a relative folder) |
+
 Left open from that review, on purpose:
 
 - A pane on a folder without a name gets whatever key the Rex server itself was started with. The screen can't know that server's environment.
@@ -322,4 +330,4 @@ Left open from that review, on purpose:
 
 ### Verdict
 
-NOT READY YET, and close. Six rounds found ways for work to land on another plan than the one named or shown. The rebuild removes the place that fault lived in at launch, by both reviewers' reading of it. What they found after it is fixed, with tests, and that last commit is unreviewed. Before anything is merged or released: one more read of that commit by two families, and one try with real sign-ins on a machine whose owner agreed. Until then the branch stays local.
+NOT READY YET, and close. Six rounds found ways for work to land on another plan than the one named or shown. The rebuild removes the place that fault lived in at launch, by both reviewers' reading of it. What was found after it is fixed, with tests; the last commit was read by nobody but its author. A66 is the reminder of why that matters: a fix of mine broke the most ordinary launch, and only a reviewer who ran the command saw it. Before anything is merged or released: one more read by two families, and one try with real sign-ins and a real pane on a machine whose owner agreed. Until then the branch stays local.

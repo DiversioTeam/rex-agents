@@ -9,6 +9,7 @@ import { confirmPaste, readComposer } from "./paste.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   readAccountBinding,
+  writeAccountBinding,
   DeliveryQueueTimeout,
   getProcessStartSignature,
   getReplyFilePath,
@@ -535,6 +536,14 @@ export async function askPeer(
   const startedWith =
     bound.state === "found" && bound.binding.harness === peer.harness && stillThatPeer(peer.harness, bound.binding, peer.harnessPid, callerEnv) ? bound.binding : null;
   recheckAccount(peer.harness, startedWith, callerEnv);
+  // The record is renewed with every prompt, and names the program that runs in the pane now.
+  if (startedWith && bound.state === "found") {
+    try {
+      writeAccountBinding({ ...bound.binding, ...(peer.harnessPid ? { pid: peer.harnessPid } : {}) }, callerEnv);
+    } catch {
+      // The check was made. Not being able to renew the record is no reason to hold the prompt back.
+    }
+  }
   // A peer that was started on a named account keeps its conversation in that account's folder.
   env = accountFolderEnv(peer.harness, peer.lease?.account, env);
   if (opts.leaseId && (peer.blockId !== opts.target || peer.lease?.leaseId !== opts.leaseId)) {

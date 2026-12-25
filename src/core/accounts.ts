@@ -16,7 +16,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
@@ -1221,7 +1221,17 @@ export function stillThatPeer(harness: string, started: { folder: string; pid?: 
   const entries = raw.split("\0");
   const value = (name: string) => entries.find((entry) => entry.startsWith(`${name}=`))?.slice(name.length + 1).trim();
   const told = value(known.variable);
-  const folder = told ? resolve(told) : join(value("HOME") || env.HOME?.trim() || homedir(), known.usual);
+  let folder: string;
+  if (!told) folder = join(value("HOME") || env.HOME?.trim() || homedir(), known.usual);
+  else if (isAbsolute(told)) folder = told;
+  else {
+    // A folder written relative to where that program stands. Where that can't be seen, nothing is concluded.
+    try {
+      folder = resolve(readlinkSync(`/proc/${pid}/cwd`), told);
+    } catch {
+      return true;
+    }
+  }
   return real(folder) === real(started.folder);
 }
 
@@ -1263,7 +1273,8 @@ export function accountCommandPrefix(launch: AccountLaunch): string[] {
   // Also what the caller's own shell carries under a newer name: the Rex server may well carry the same.
   const without = stripped(launch.harness, process.env).flatMap((name) => ["-u", name]);
   // The usual folder is the usual folder of the caller's home, whatever home the Rex server was started with.
-  const usual = [...(launch.userHome ? [`HOME=${launch.userHome}`] : []), "-u", launch.variable];
+  // Every option of `env` comes before the first assignment: after one, `-u` would be taken for the program.
+  const usual = ["-u", launch.variable, ...(launch.userHome ? [`HOME=${launch.userHome}`] : [])];
   return ["/usr/bin/env", ...without, ...(launch.home === null ? usual : [`${launch.variable}=${launch.home}`])];
 }
 

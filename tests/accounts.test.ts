@@ -227,7 +227,13 @@ test("a pane gets the account's folder in its command, and its conversations are
   for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"]) {
     assert.equal(personal[personal.indexOf(key) - 1], "-u", key);
   }
-  assert.deepEqual(accountCommandPrefix(resolveAccountLaunch("claude", "company", env)).slice(-2), ["-u", "CLAUDE_CONFIG_DIR"]);
+  // The usual folder: the variable is taken away, and every option stands before the first assignment, or `env`
+  // would take the option for the program to run.
+  const usual = accountCommandPrefix(resolveAccountLaunch("claude", "company", env));
+  assert.equal(usual[usual.indexOf("CLAUDE_CONFIG_DIR") - 1], "-u");
+  const firstAssignment = usual.findIndex((word) => word.includes("="));
+  assert.ok(usual.slice(firstAssignment).every((word) => word.includes("=")), usual.join(" "));
+  assert.equal(usual.at(-1), `HOME=${env.HOME}`);
   assert.equal(accountFolderEnv("claude", "personal", env).CLAUDE_CONFIG_DIR, folder);
   assert.equal(accountFolderEnv("claude", "company", { ...env, CLAUDE_CONFIG_DIR: "/else" }).CLAUDE_CONFIG_DIR, undefined);
   // No account on the lease, an account that was forgotten, or a harness without accounts: nothing changes.
@@ -1401,6 +1407,18 @@ test("what the reviewers of the rebuild found stays found", async () => {
   const usual = paneLaunch("codex", { account: "company" }, env).prefix;
   assert.ok(usual.includes(`HOME=${env.HOME}`), usual.join(" "));
   assert.ok(!paneLaunch("codex", { account: "personal" }, env).prefix.some((word) => word.startsWith("HOME=")));
+  // The words are run as Rex runs them, from a server with another home and another folder set: what counts is
+  // what the program then finds, not which words are there.
+  const started = (prefix: string[]) =>
+    spawnSync(prefix[0]!, [...prefix.slice(1), process.execPath, "-e", "console.log(process.env.HOME + '|' + (process.env.CODEX_HOME ?? 'unset') + '|' + (process.env.CODEX_API_KEY ?? 'no key'))"], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: "/the/servers/home", CODEX_HOME: "/the/servers/own", CODEX_API_KEY: "invented-key-never-shown" },
+    });
+  const onUsual = started(usual);
+  assert.equal(onUsual.status, 0, onUsual.stderr);
+  assert.equal(onUsual.stdout.trim(), `${env.HOME}|unset|no key`);
+  assert.equal(started(paneLaunch("codex", { account: "personal" }, env).prefix).stdout.trim(), `/the/servers/home|${folder}|no key`);
+  assert.equal(started(paneLaunch("codex", {}, { ...env, CODEX_HOME: "/the/callers/own" }).prefix).stdout.trim(), "/the/servers/home|/the/callers/own|invented-key-never-shown");
 
   // A folder written relative to where the shell stands still means that place when the peer starts elsewhere.
   const elsewhere = { ...env, CODEX_HOME: "profiles/current" };
@@ -1438,6 +1456,17 @@ test("what the reviewers of the rebuild found stays found", async () => {
     assert.equal(stillThatPeer("codex", record, process.pid, env), false, "this test runs with another folder than the record's");
   }
   assert.equal(stillThatPeer("codex", record, 2 ** 30, env), true, "a program whose folder can't be seen is still held to it");
+  // A program that was restarted in that pane with the same folder, whole or relative to where it stands.
+  if (existsSync(`/proc/${process.pid}/environ`)) {
+    for (const [cwd, told] of [[process.cwd(), folder], [join(folder, ".."), "personal"]] as const) {
+      const child = spawnSync(process.execPath, ["-e", `const { stillThatPeer } = await import(${JSON.stringify(join(process.cwd(), "dist", "src", "core", "accounts.js"))}); console.log(stillThatPeer("codex", { folder: ${JSON.stringify(folder)}, pid: 1 }, process.pid));`, "--input-type=module"], {
+        encoding: "utf8",
+        cwd,
+        env: { PATH: process.env.PATH, HOME: env.HOME, CODEX_HOME: told },
+      });
+      assert.equal(child.stdout.trim(), "true", `${told}: ${child.stderr}`);
+    }
+  }
   assert.equal(stillThatPeer("codex", { folder }, process.pid, env), true);
   assert.equal(stillThatPeer("codex", { folder, pid: process.pid }, process.pid, env), true);
 
@@ -1450,9 +1479,12 @@ test("what the reviewers of the rebuild found stays found", async () => {
   const dir = join(getStateRoot(env), "account-bindings");
   const longAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
   for (const name of ["block_alive.json", "block_gone.json"]) utimesSync(join(dir, name), longAgo, longAgo);
+  writeAccountBinding({ ...base, blockId: "block:recent", pid: 2 ** 30 }, env);
   writeAccountBinding({ ...base, blockId: "block:new", pid: process.pid }, env);
   assert.equal(readAccountBinding("block:alive", env).state, "found");
   assert.equal(readAccountBinding("block:gone", env).state, "none");
+  // A record whose first program is gone stays while its pane was used lately: the program may have been restarted.
+  assert.equal(readAccountBinding("block:recent", env).state, "found");
   if (process.getuid?.() !== 0) {
     chmodSync(dir, 0o000);
     try {

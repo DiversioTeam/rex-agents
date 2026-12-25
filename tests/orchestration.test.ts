@@ -1302,12 +1302,23 @@ test("ACCT-1 no prompt reaches a peer whose sign-in changed since it started, al
   signIn("acct-somebody");
   writeAccountBinding({ ...started, pid: undefined }, callerEnv);
   await assert.rejects(askPeer(fake, registry, opts), /Nothing was sent/);
-  // Another program in that pane is not that peer, and a peer started as it is has nothing to compare with.
+  // Another program in that pane that can be seen to use another folder is not that peer. (This test's own
+  // process stands in for it, and it runs with another folder. Where that can't be seen, the record still counts.)
   writeAccountBinding({ ...started, pid: process.pid + 1 }, callerEnv);
-  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  if (existsSync(`/proc/${process.pid}/environ`)) assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  else await assert.rejects(askPeer(fake, registry, opts), /Nothing was sent/);
+  // A peer started as it is has nothing to compare with.
   writeAccountBinding({ ...started, identity: null, unchecked: true }, callerEnv);
+  const before = pastes;
   assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
-  assert.equal(pastes, 4);
+  assert.equal(pastes, before + 1);
+  // A prompt renews the record and notes the program that runs in the pane now.
+  signIn("acct-personal");
+  writeAccountBinding({ ...started, pid: undefined }, callerEnv);
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  const { readAccountBinding } = await import("../src/rex/state.js");
+  const renewed = readAccountBinding(target, callerEnv);
+  assert.equal(renewed.state === "found" ? renewed.binding.pid : null, process.pid);
 });
 
 test("A queued timeout is retrievable and removes only its own edge", async t => {

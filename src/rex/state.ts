@@ -467,18 +467,16 @@ export function writeAccountBinding(binding: Omit<AccountBinding, "at">, env?: N
   const path = bindingPath(binding.blockId, env);
   const folder = ensurePrivateDir(join(getStateRoot(env), "account-bindings"));
   writePrivateJson(path, { ...binding, at: new Date().toISOString() });
-  // Panes come and go, and a pane's name is never used twice. A record is cleared away only when the program it
-  // was written for is gone and a day has passed, or, where no program was ever noted, after two months.
+  // Panes come and go, and a pane's name is never used twice. A record is cleared away only when nothing was
+  // sent to its pane for two months and the program it names is gone. Each prompt to a pane renews its record,
+  // and notes the program that runs there by then, so a pane that is in use keeps its record through restarts.
   try {
-    const day = 24 * 60 * 60 * 1000;
+    const old = 60 * 24 * 60 * 60 * 1000;
     for (const name of readdirSync(folder)) {
       const file = join(folder, name);
-      if (file === path) continue;
-      const age = Date.now() - statSync(file).mtimeMs;
-      if (age < day) continue;
+      if (file === path || Date.now() - statSync(file).mtimeMs < old) continue;
       const pid = (readJsonIfExists<Partial<AccountBinding>>(file) ?? {}).pid;
-      const gone = typeof pid === "number" ? getProcessStartSignature(pid) === null : age > 60 * day;
-      if (gone) unlinkSync(file);
+      if (typeof pid !== "number" || getProcessStartSignature(pid) === null) unlinkSync(file);
     }
   } catch {
     // Tidying is never a reason to fail a launch.
