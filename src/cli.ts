@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { requirePrompt } from "./core/prompt.js";
+import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -169,13 +170,13 @@ async function main(): Promise<void> {
   let jsonOut = hasPreSeparatorJsonFlag(subArgv);
   try {
     if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help" || cmd === "manual") {
-      console.log(help(subArgv[0], cmd === "manual"));
+      console.log(terminalText(help(subArgv[0], cmd === "manual")));
       return;
     }
     const flags = parseArgs(subArgv);
     jsonOut = flags.booleans.has("--json");
     if (flags.booleans.has("-h") || flags.booleans.has("--help")) {
-      console.log(help(cmd));
+      console.log(terminalText(help(cmd)));
       return;
     }
     validateFlags(cmd, flags.values, flags.booleans, VALUE_FLAGS);
@@ -210,7 +211,10 @@ async function main(): Promise<void> {
         const result = checkAdapterFile(path);
         if (jsonOut) console.log(JSON.stringify(result, null, 2));
         else {
-          console.log(`${result.id} manifest valid | executable=${result.installed ? "found" : "missing"} | interactive=${result.interactive} | headless=${result.headless} | composer=${result.composer}`);
+          console.log(terminalFields(`${result.id} manifest valid`, [
+            `executable=${result.installed ? "found" : "missing"}`, `interactive=${result.interactive}`,
+            `headless=${result.headless}`, `composer=${result.composer}`,
+          ]));
           for (const warning of result.warnings) console.error("Warning: " + warning);
         }
         return;
@@ -267,9 +271,17 @@ async function main(): Promise<void> {
         for (const it of items) {
           const dm = it.capabilities.dangerousMode;
           const dmLabel = dm.interactiveFlags.length > 0 ? dm.interactiveFlags.join(" ") : "(none/override)";
-          console.log(
-            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | interactive=${it.capabilities.interactiveTui} | headless=${it.capabilities.headlessExec} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported} | effort=${it.capabilities.effortLevels?.join(",") ?? "-"} | write-dir=${it.capabilities.writeDirectory ? "local" : "-"} | dangerous=${dmLabel}`,
-          );
+          const c = it.capabilities;
+          const status = it.installed ? "installed" : "missing";
+          const header = process.stdout.columns
+            ? `${it.id}  ${it.displayName}  (${status})`
+            : `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${status.padEnd(9)}`;
+          console.log(terminalFields(header, [
+            `interactive=${c.interactiveTui}`, `headless=${c.headlessExec}`,
+            `osc7501=${c.osc7501Support}`, `tx=${c.structuredTranscript}`,
+            `subagents=${c.subagents.supported}`, `effort=${c.effortLevels?.join(",") ?? "-"}`,
+            `write-dir=${c.writeDirectory ? "local" : "-"}`, `dangerous=${dmLabel}`,
+          ]));
         }
       }
       return;
