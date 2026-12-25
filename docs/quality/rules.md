@@ -50,3 +50,5 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 - CLI-6 passes both advertised session spellings through the compiled spawn command, checks the selected window and rejects each spelling with a split.
 - CLI-7 tests missing extension, MCP and tool controls against a launch marker and checks the exact exclusion list on both compatible Pi paths.
 - PEER-2 also exercises a repeated @ prefix with mixed case, valid ownership and a stale lease.
+- PEER-6 simulates a remote trust prompt with an apostrophe and space in the host. Both output formats must quote the cleanup target and omit local advice.
+- PEER-7 supplies valid, missing, control-bearing, oversized, sensitive and wrong-type session IDs to failed headless asks and fanouts. Only safe IDs appear in text.

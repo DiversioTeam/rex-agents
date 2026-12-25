@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { redactSecrets } from "./security/redact.js";
 import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
@@ -114,6 +115,13 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
     booleans.add(arg);
   }
   return { positionals, booleans, values };
+}
+
+// A session identifier comes from provider output. Never turn arbitrary
+// metadata into terminal text or print a misleading partial identifier.
+function sessionHint(id: unknown): string {
+  return typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(id) && redactSecrets(id) === id
+    ? ` (session=${id})` : "";
 }
 
 function readPromptArg(flags: ParsedFlags, positionalStartIdx: number): string {
@@ -719,7 +727,7 @@ async function main(): Promise<void> {
           } else if (hRes.ok) {
             console.log(hRes.framedReply);
           } else {
-            console.error(`Headless ${hRes.harness} failed: ${hRes.error ?? "unknown error"}`);
+            console.error(`Headless ${hRes.harness} failed${sessionHint(hRes.sessionId)}: ${hRes.error ?? "unknown error"}`);
           }
           process.exitCode = hRes.ok ? 0 : 1;
           return;
@@ -968,7 +976,7 @@ async function main(): Promise<void> {
           if (r.ok) {
             console.log(r.framedReply);
           } else {
-            console.log(`ERROR: ${r.error ?? "failed"}`);
+            console.log(`ERROR: ${r.error ?? "failed"}${sessionHint(r.sessionId)}`);
           }
         }
       }

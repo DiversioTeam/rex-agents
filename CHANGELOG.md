@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Show a safe session ID on headless ask and fanout failures when the provider supplies one.
 - Match repeated @ prefixes consistently when a registered alias targets a leased sibling worktree.
 - Exclude subagents once for scoped Pi launches with explicit subagent restrictions.
 - Accept the advertised `spawn -s ID` shortcut and reject it with a split.
