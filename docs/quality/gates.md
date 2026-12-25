@@ -22,6 +22,10 @@ local-ci run --no-github
 - Unpinned GitHub Action tag (e.g. `actions/checkout@v4`) -> blocked by `pinact run --check` and `.github/workflows/workflow-security.yml`; pin full 40-char commit SHAs.
 - Writing machine-specific paths in examples or tests under `src/` or `skills/` -> blocked by `scripts/check-constraints.sh`; use `os.homedir()`, `$HOME`, or `mkdtempSync(tmpdir())`.
 
+## Adapter smoke test without model credentials
+
+After `pnpm build`, run `REX_AGENTS_LIVE_DEMO=1 node --test dist/tests/demo.test.js` with a local Rex server. Expect two passes and zero skips. This tests the example JSON adapter, the real CLI and two turns in one Rex pane. The offline suite runs only the headless portion. See the [contributor walkthrough](../../CONTRIBUTING.md#start-with-a-working-peer).
+
 ## Live pane delivery
 
 Run the whole snapshot gate with a trusted working directory where the installed harnesses can start without onboarding. This opt-in test makes three real model requests per installed built-in harness. It creates a private Rex session, uses a separate lease directory, passes test text over stdin and checks the matching user turns locally. Only the newly created leases are closed. No browser or port is involved.
@@ -36,3 +40,9 @@ Use an absolute path. Inspect the test log for `Live Rex pane delivery` and each
 The harness gate verifies structured user turns where the adapter maps a pane to its own transcript. OpenCode and Aider instead require a new visible answer for each question. The gate reports these as screen evidence only. If cleanup encounters an unreachable server, the private `rex-live-*` state directory under the system temp directory retains the leases. Inspect the matching directory before recovering its exact leases with `REX_AGENTS_STATE_DIR` and `rex-agents close`. Never kill a session containing an unrelated pane.
 
 The Pi viewport check was exercised at 40 columns by 75 rows. In a separate expanded editor, Rex's trimmed capture dropped Markdown line-ending spaces and the untrimmed capture padded the screen to its width. Neither representation distinguished authored trailing spaces. Verification therefore withholds Enter for ambiguous whitespace.
+
+## Live peer consultations
+
+Use a dedicated Rex session and fresh leases. Build once with `pnpm build`. Run `node scripts/live-roundtrip.mjs LEASE_A LEASE_B` from their owner block and directory, adding further lease IDs to exercise all ordered pairs. Each sender needs permission to run a shell command. The runner checks the child request’s parent ID, sender, target and returned challenge. Never point this at someone’s working session. After a partial paste, inspect the request and leave the draft untouched.
+
+The offline suite covers routing for every pair of built-in IDs, including two instances of one harness. It sends all 36 simulated requests and resumes them in reverse order with multiple replies visible per pane. This checks adapter selection, envelope generation, the request ledger and request-specific answer matching. It cannot demonstrate model behavior, provider authentication or whether a harness permits outbound tool calls.
