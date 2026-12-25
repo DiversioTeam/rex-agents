@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -40,9 +40,23 @@ import {
 } from "../src/core/accounts.js";
 import { createPreSpawnLease, getStateRoot, listActiveLeases, readAccountBinding, updateLease, writeAccountBinding } from "../src/rex/state.js";
 
+/** Every folder these tests make is taken away again when they are done, also the ones a test shut on purpose. */
+const made: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  made.push(dir);
+  return dir;
+}
+process.on("exit", () => {
+  for (const dir of made) {
+    spawnSync("chmod", ["-R", "u+rwx", dir]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /** A home folder where a company account is signed in to Claude and Codex in the usual places. */
 function home(): NodeJS.ProcessEnv {
-  const dir = mkdtempSync(join(tmpdir(), "rex-agents-accounts-"));
+  const dir = tempDir("rex-agents-accounts-");
   mkdirSync(join(dir, ".claude"));
   mkdirSync(join(dir, ".codex"));
   writeFileSync(join(dir, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-company", emailAddress: "someone@example.com" } }));
@@ -394,7 +408,7 @@ test("only a provider's number is recorded and shown, whatever the files hold", 
 
 test("a link in place of an account's folder or sign-in is refused", () => {
   const env = home();
-  const elsewhere = mkdtempSync(join(tmpdir(), "rex-agents-elsewhere-"));
+  const elsewhere = tempDir("rex-agents-elsewhere-");
   const folder = getAccountHome("codex", "client", env);
   mkdirSync(join(folder, ".."), { recursive: true });
   symlinkSync(elsewhere, folder);
@@ -502,7 +516,7 @@ test("a fanout starts nobody when one harness has the wrong sign-in", async () =
 });
 
 test("the switch function runs only lines that switch, and survives any folder name", () => {
-  const dir = mkdtempSync(join(tmpdir(), "rex-agents-acct-"));
+  const dir = tempDir("rex-agents-acct-");
   const odd = join(dir, "it's $HOME `x` \"q\"");
   mkdirSync(odd, { recursive: true });
   const env: NodeJS.ProcessEnv = { ...home(), XDG_DATA_HOME: odd };
@@ -602,7 +616,7 @@ test("two commands at once both keep what they changed", async () => {
 
 test("a note that is a link is written where it points, and the link stays", () => {
   const env = home();
-  const kept = mkdtempSync(join(tmpdir(), "rex-agents-settings-"));
+  const kept = tempDir("rex-agents-settings-");
   const real = join(kept, "accounts.json");
   writeFileSync(real, JSON.stringify({ version: 1, accounts: {}, profiles: {} }));
   mkdirSync(join(env.XDG_CONFIG_HOME!, "rex-agents"), { recursive: true });
@@ -831,7 +845,7 @@ test("a note that is there and can't be reached is not the same as no note", () 
   const env = home();
   addAccount("company", { usual: true }, env);
   // The note is a link into a folder of settings that is not there right now.
-  const kept = mkdtempSync(join(tmpdir(), "rex-agents-away-"));
+  const kept = tempDir("rex-agents-away-");
   const note = getAccountsPath(env);
   spawnSync("mv", [note, join(kept, "accounts.json")]);
   symlinkSync(join(kept, "accounts.json"), note);
@@ -928,14 +942,14 @@ test("where the note can't be, nobody is asked anything; where it can't be reach
   // The settings folder itself is a link to a place that is not there right now.
   const env = home();
   addAccount("company", { usual: true }, env);
-  const away = mkdtempSync(join(tmpdir(), "rex-agents-away-"));
+  const away = tempDir("rex-agents-away-");
   spawnSync("mv", [join(env.XDG_CONFIG_HOME!, "rex-agents"), join(away, "kept")]);
   symlinkSync(join(away, "kept"), join(env.XDG_CONFIG_HOME!, "rex-agents"));
   assert.equal(shellAccount("codex", env), "company");
   spawnSync("mv", [join(away, "kept"), join(away, "moved")]);
   assert.throws(() => shellAccount("codex", env), /can't be read/);
   // Relative settings still give whole paths, and an account that works.
-  const dir = mkdtempSync(join(tmpdir(), "rex-agents-acct-"));
+  const dir = tempDir("rex-agents-acct-");
   const rel = spawnSync(process.execPath, [join(process.cwd(), "dist", "src", "cli.js"), "account", "add", "me", "--harness", "codex", "--json"], {
     encoding: "utf8",
     cwd: dir,
@@ -1080,7 +1094,7 @@ test("the commands say all of it, and take only what they are given", () => {
 });
 
 test("the switch takes its options in any order, and works in a strict shell", () => {
-  const dir = mkdtempSync(join(tmpdir(), "rex-agents-acct-"));
+  const dir = tempDir("rex-agents-acct-");
   const env: NodeJS.ProcessEnv = { ...home() };
   addAccount("personal", { harnesses: ["codex"] }, env);
   signIn(env, "codex", "personal", "acct-personal");
@@ -1209,7 +1223,7 @@ test("two names for one place, a peer's record without its number, and a folder 
   spawnSync("rmdir", [getAccountHome("pi", "personal", env)]);
   assert.throws(() => resolveAccountLaunch("pi", "personal", env), /The pi folder of "personal" is not there, is not a folder or can't be opened/);
   // A folder without a name that holds a sign-in with one says which plan that is.
-  const somewhere = mkdtempSync(join(tmpdir(), "rex-agents-elsewhere-"));
+  const somewhere = tempDir("rex-agents-elsewhere-");
   writeFileSync(join(somewhere, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-personal" } }));
   const row = whichAccounts({ ...env, CODEX_HOME: somewhere }).find((one) => one.harness === "codex");
   assert.deepEqual([row?.account, row?.state, row?.signedInAs], [null, "unnamed", "personal"]);
