@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -118,7 +118,47 @@ export interface PaneDelivery {
   confirmPaste: () => Promise<void>;
 }
 
+export interface SessionDiscovery {
+  view: RexSessionInspect;
+  blocks: RexBlockSummary[];
+  terminals: Map<string, {
+    process: RexBlockProcess;
+    status: Osc7501Record[];
+    resume: RexResumeRecord[];
+    title: string;
+  }>;
+}
+
+// One connection per session. Keep all selectors in stdin JSON and all method
+// names fixed. Never reuse discovery data as authorization to type or close.
+const DISCOVER_SESSION = `
+local s = rex.args.session_id
+local view = rex.call("session.view", {session_id=s})
+local blocks = rex.call("session.list_blocks", {session_id=s}).blocks
+local function read(b, method)
+  return rex.call("block.method", {session_id=s, block_id=b, method=method})
+end
+local panes = {}
+for _, b in ipairs(blocks) do
+  if b.creator_name == "com.superlogical.terminal" then
+    local id = b.block_id
+    panes[id] = {
+      process=read(id, "process"), status=read(id, "program_status").records,
+      resume=read(id, "program_resume_records").records, title=read(id, "title").title
+    }
+  end
+end
+return {session_id=s, windows=view.windows, active_window_id=view.active_window_id, blocks=blocks, panes=panes}
+`;
+
+export interface StatusWatch {
+  wait(maxMs: number): Promise<void>;
+  close(): void;
+}
+
 export interface RexClient {
+  watchStatus?(sessionId: string, blockId: string): StatusWatch;
+  discoverSession?(sessionId: string): SessionDiscovery | undefined;
   readonly binaryPath: string;
   readonly server?: string;
   listHosts?(): RexHostsResponse;
@@ -378,6 +418,91 @@ export class CliRexClient implements RexClient {
       "--json",
     ]);
     return res.blocks ?? [];
+  }
+
+  watchStatus(sessionId: string, blockId: string): StatusWatch {
+    const args = ["events", "--session", sessionId, "--json"];
+    if (this.server) args.unshift("--server", this.server);
+    const stream = spawn(this.binaryPath, args, { env: this.env, stdio: ["ignore", "pipe", "ignore"] });
+    let pending = false;
+    let wake: (() => void) | undefined;
+    let buffer = "";
+    let stopped = false;
+    const changed = () => {
+      if (wake) wake();
+      else pending = true;
+    };
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      changed();
+    };
+    stream.on("error", stop);
+    stream.on("close", stop);
+    stream.stdout.setEncoding("utf8");
+    stream.stdout.on("data", (data: string) => {
+      buffer += data;
+      if (buffer.length > 1024 * 1024) {
+        buffer = "";
+        stream.kill();
+        return;
+      }
+      const lines = buffer.split("\n");
+      buffer = lines.pop()!;
+      for (const line of lines) {
+        try {
+          const message = JSON.parse(line);
+          const event = message?.payload?.event;
+          if (message?.type === "session_event" && message.payload.session_id === sessionId &&
+              event?.type === "block_event" && event.payload?.block_id === blockId &&
+              event.payload.name === "program_status_changed") changed();
+        } catch {
+          // Events only accelerate polling. Never trust them as reply evidence.
+        }
+      }
+    });
+    return {
+      wait(maxMs) {
+        if (pending) {
+          pending = false;
+          return Promise.resolve();
+        }
+        return new Promise<void>(resolve => {
+          const timer = setTimeout(() => wake?.(), stopped ? Math.min(maxMs, 450) : maxMs);
+          wake = () => { clearTimeout(timer); wake = undefined; resolve(); };
+        });
+      },
+      close() {
+        if (!stopped) stream.kill();
+        stop();
+      },
+    };
+  }
+
+  discoverSession(sessionId: string): SessionDiscovery | undefined {
+    try {
+      // Lua serializes empty tables as {} even for array fields.
+      const raw = this.runRaw(["do", "-e", DISCOVER_SESSION, "--args", "-", "--json"],
+        JSON.stringify({ session_id: sessionId }));
+      const result = JSON.parse(raw, (key, value) => {
+        if (["windows", "blocks", "status", "resume", "ancestors", "command"].includes(key) &&
+            value && typeof value === "object" && !Object.keys(value).length) return [];
+        return value;
+      });
+      if (result?.session_id !== sessionId || !Array.isArray(result.windows) ||
+          !Array.isArray(result.blocks) || !result.panes) return undefined;
+      const terminals: SessionDiscovery["terminals"] = new Map();
+      for (const block of result.blocks) {
+        const pane = result.panes[block.block_id];
+        if (pane?.process && Array.isArray(pane.status) && Array.isArray(pane.resume) &&
+            typeof pane.title === "string") terminals.set(block.block_id, pane);
+      }
+      return { view: result, blocks: result.blocks, terminals };
+    } catch (err) {
+      if (err instanceof RexSandboxError) throw err;
+      // Older Rex, a moving block, or a reply too large for one call.
+      return undefined;
+    }
   }
 
   getBlockProcess(blockId: string): RexBlockProcess {
