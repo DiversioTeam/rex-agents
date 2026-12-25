@@ -14,7 +14,9 @@ After any change, run the [gate](gates.md), and verify the reviewed commit befor
 
 ## Accounts (branch `accounts`, not pushed)
 
-Read "Accounts, pass 1 to 3" in [findings](FINDINGS.md) first. Three review rounds on 2026-12-25, each by two model families, plus one tester and three first-time users in invented homes. Verdict: **not ready**. A second run started at 10:39 UTC on the same day after the owner sent the guide again: `cb95870` answers its first pass and was read by nobody else. The gate (`local-ci run --no-github`) passed on it. Next: a fourth round by two families on the head; a delivery test through `askPeer`; one try with real sign-ins on the owner's machine with their yes. Pushing this branch needs the owner's yes ([AGENTS.md](../../AGENTS.md)); the repository is public.
+Read "Accounts" in [findings](FINDINGS.md) first, from pass 1 to "run 2, pass 3" and the verdict. Six review rounds on 2026-12-25, each by two model families, three testers and eleven first-time users in invented homes. Verdict: **not ready**, and both last reviewers say: stop patching and rebuild the launch decision as one function with explicit answers (not in use, proven, key, refused). Eight findings of the last pass are open on purpose. Head: `1b1cbcb` plus notes; the gate (`local-ci run --no-github`) passed on it. Pushing this branch needs the owner's yes ([AGENTS.md](../../AGENTS.md)); the repository is public.
+
+What works for a person today, in invented homes: naming the usual sign-ins, adding a second account, moving a shell to it and back, seeing which account each harness is on, being told and refused when somebody else is signed in to a folder. All eleven first-time users finished those jobs, the last five without a wrong turn.
 
 To try the commands without touching a real home, point `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` at an empty folder and unset `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`. Leaving one out writes into the real one.
 

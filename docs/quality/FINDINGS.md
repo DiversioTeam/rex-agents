@@ -250,6 +250,36 @@ Two reviewers from different model families and a tester on `cb95870`, three fir
 - `1b1cbcb` was read by nobody but its author. The gate passed on it.
 - Nothing was tried against a real sign-in.
 
+## Accounts, run 2, pass 3 (2026-12-25), the last of this run
+
+Two reviewers from different model families and a tester on `1b1cbcb`, two first-time users on its build (both finished without a wrong turn). The tester: "the main protections held: a folder with somebody else signed in was refused every time, and no commands run at once lost a change." Both reviewers: don't merge. One: "the triggers are narrower, but the consequences aren't… the patches are now creating findings themselves." Nothing was changed after this pass: more patches of the same kind are not the answer.
+
+### Open, found in this pass
+
+| ID | Severity | What is wrong | Who found it |
+| --- | --- | --- | --- |
+| A51 | Breaking | A recorded account whose sign-in is gone from its file (Codex keeps it in the system keyring, or signs in with a personal access token) counts as "nobody", and a launch from that shell goes on. | Reviewer (ran it) |
+| A52 | Breaking | `OPENAI_API_KEY` in the shell excuses a Codex launch, and Codex reads only `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` from the environment. | Reviewer (from Codex's source) |
+| A53 | Breaking | An ordinary ChatGPT sign-in whose file also holds a key (`auth_mode: "chatgpt"`) is "can't tell who" and is refused with no way out. New in `1b1cbcb`. | Reviewer (ran it) |
+| A54 | Breaking | The check before a prompt is skipped when the peer's record has no process number, and after a damaged record of peers was put aside by an unrelated spawn. | Both reviewers |
+| A55 | Hurts | `account add NAME` writes over text kept under that name in `accounts`. | Both reviewers |
+| A56 | Hurts | Any `.credentials.json` counts as a Claude sign-in, also one that holds something else. New in `1b1cbcb`. | Reviewer |
+| A57 | Hurts | Two names can hold one sign-in when the note was edited by hand, and every screen calls both fine. | Tester (ran it) |
+| A58 | Minor | The fake Rex in the tests ignores the callback before Enter, so no test shows that the last check protects it. | Reviewer |
+
+### What both reviewers proposed instead of more patches
+
+One function decides every launch, from one reading of the note, and returns one of a few answers that can't be mistaken for each other:
+
+1. **Not in use:** the note says nothing about this harness. The command stays as it always was.
+2. **Proven:** the folder has one name and the sign-in's number is the recorded one. Start there, without keys, and keep what was checked with the peer.
+3. **Key:** a key that this harness really reads reaches this peer.
+4. **Refused:** everything else, with the reason: signed out, never recorded, not understood, two names for one place.
+
+The screens, `acct use`, pane launches, headless launches and fanout all use that one function, and a launch needs one of the first three answers to start. Today "nothing to say" and "can't tell" are both `undefined` in several places, and most findings of the last three passes went through one of those. What a running peer was started with is kept apart from the lease that runs out, and a record that is lost stays distinguishable from a peer that never had one.
+
+What it costs: a shell on a named account that is signed out or was never recorded is refused, so it needs an explicit way to say "start here anyway". What it doesn't solve: reading each harness's sign-in files correctly. That needs one small table per harness taken from its source, tested with every kind of login, or asking the harness itself who is signed in.
+
 ### Verdict
 
-NOT READY. Five rounds each found new ways for work to land on another plan than the one named or shown, the last one mostly where the tool could not tell and went on. The gate passes and every finding above has a test, but the last fixes are unreviewed. Do not merge or release before two families pass the head, and before the account commands were used once with real sign-ins on a machine whose owner agreed.
+NOT READY, and not to be made ready by more of the same. Six rounds found ways for work to land on another plan than the one named or shown. The first three were ordinary use (a key in the shell, a switched shell, `add` run twice) and are closed with tests. The last three needed a damaged note, an expired record or an unusual sign-in file, and each round's fixes opened one or two new ones. The gate passes on `1b1cbcb` with 154 tests. Before anything is merged or released: rebuild the launch decision in the shape above, have two families read that, and try the commands once with real sign-ins on a machine whose owner agreed. Until then the branch stays local.
