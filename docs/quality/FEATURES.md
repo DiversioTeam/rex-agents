@@ -23,3 +23,33 @@ The CLI owns text, JSON and exit status. Rex owns the terminal, and each harness
 | F017 | Save direct text files with local Pi in pi-extension/output.ts and store-output.ts | Allowed output, link, directory replacement, attempted escape, incompatible profiles | launch-cli |
 
 Privileged actions require separate authorization. Use synthetic fixtures for unsafe profiles, other owners' panes, network failures and credentials. See [status](../STATUS.md) for the boundary between live and simulated coverage.
+
+## Peer sessions and extension points
+
+These rows extend the original command inventory. Paths are relative to `src/`. Test names refer to `tests/*.test.ts` unless a script is named.
+
+| ID | Action and implementation | Observable states | Coverage |
+| --- | --- | --- | --- |
+| F018 | Continue a conversation or consult a third local peer, `core/ask.ts` | First and subsequent turns, incoming parent, depth exhausted, wrong caller, cycle, replaced process | orchestration, scripts/live-roundtrip.mjs |
+| F019 | Pin an existing local block with a known lease, `core/discovery.ts` and `core/ask.ts` | Missing directory, matching PID and start, moved checkout, expired or wrong lease, foreign server | orchestration |
+| F020 | Collect a marked answer without a private log, `core/ask.ts` | Complete, partial, wrong ID, old text, another foreground PID, draft, advisory fidelity | orchestration, rex-delivery, demo |
+| F021 | Check an adapter file without launching it, `adapters/registry.ts` and `adapters/declarative.ts` | Valid, warning, missing executable, invalid mode or fields, alias collision, one-shot command | manifest, demo |
+| F022 | Implement a typed adapter and test its editor and reply contract, `sdk.ts` and `adapters/types.ts` | Matching and unrelated process, ready, draft, blocked, correlated and unrelated reply | adapters, rex-delivery |
+| F023 | Discover via a Rex batch and wake on events, `rex/client.ts` | Batch, fallback, partial event, unrelated event, watcher closed, timed poll | rex-delivery |
+| F024 | Install or upgrade a launcher, `scripts/install.sh` and `scripts/build-release-archive.sh` | Archive, checksum error, install directory, setup skipped, existing launcher | scripts/check-constraints.sh, release |
+| F025 | Filter and frame peer content, `security/redact.ts` and `security/policy.ts` | Control sequences, sample credentials, embedded delimiters, raw opt-in, repository boundaries | osc-and-security, mcp-aliases-hosts |
+
+## Terminal and state inventory
+
+The product surfaces are the text stream, JSON stream, stderr and exit code. There is no browser, theme toggle or pointer interaction in this package. The terminal owns scrolling, selection, focus, colors and text size. Harnesses own their editors. Check terminal wrapping with 39, 76, 144 and 192 columns at ten logical pixels per cell. Use ordinary and redirected output. Use fabricated data for captures.
+
+| Surface | Cases to inspect | Access and recovery |
+| --- | --- | --- |
+| Help, manual, version and usage errors | Empty invocation, command topic, many flags, long examples, bad topic, missing option value | Offline caller, no setup, keyboard navigation in a pager |
+| Setup, status, remove, doctor and adapters | No tools, one or six tools, custom ID, long executable path, stale copy, warning, dry run, malformed manifest | Unmanaged directory, read-only storage, sandbox denial, unavailable or older Rex |
+| Hosts, list, alias, leases and close | Empty, one, many, long multilingual labels, duplicate, expired, busy, blocked, partially reachable | Owner, peer, human pane, remote host, wrong server or process, reconnect |
+| Peek and register-session | No transcript, first turn pending, one or many turns, long text, no search hit, invalid search | Self, missing registration, filtered tool text, advisory screen, inaccessible file |
+| Ask and spawn | Booting, queued, idle, active tool, draft, permission dialog, clipped paste, verified Enter, lost connection, cancelled process | Existing, fresh, headless, read-only, default, explicit bypass, hidden directory, scope refusal |
+| Wait and result | Unknown ID, delivered, running, blocked before or after delivery, timed out, completed, failed | Read saved result, resume a delivered ID after reconnect, preserve an uncertain paste |
+| Fanout | No selection, one or many workers, long response, progress, early exit, mixed failure, complete, kept panes | Unsupported flags, blocked worker, ownership checked on cleanup |
+| MCP and Pi | Config, initialization, tool listing, malformed frame, tool error, EOF, reload, silent RPC | Stdio client, scoped output tool, denied path, replaced directory |
