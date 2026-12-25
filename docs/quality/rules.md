@@ -48,3 +48,4 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 - LIVE-4 supplies malformed close responses, missing block lists and transport failures during both cleanup phases. Uncertain cleanup stops only the anchor, keeps private recovery state and reports a generic hint.
 - CLI-5 supplies blank values both ways and checks each combination of permission flags against the diagnostic before any launch.
 - CLI-6 passes both advertised session spellings through the compiled spawn command, checks the selected window and rejects each spelling with a split.
+- CLI-7 tests missing extension, MCP and tool controls against a launch marker and checks the exact exclusion list on both compatible Pi paths.

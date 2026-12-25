@@ -216,3 +216,27 @@ test("CLI-6 spawn routes both advertised session flags and rejects either with a
     assert.match(readFileSync(env.LOG, "utf8"), /"window".*"session:chosen"/);
   }
 });
+
+test("CLI-7 scoped Pi rejects old controls before launch and excludes subagents once", async t => {
+  const { piAdapter } = await import("../src/adapters/pi.js");
+  const dir = mkdtempSync(join(tmpdir(), "pi-old-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "pi");
+  const marker = join(dir, "launched");
+  writeFileSync(bin, '#!/bin/sh\ncase "$*" in *--help*) echo "$SUPPORT";; *) touch "$MARKER";; esac\n', { mode: 0o700 });
+  const required = ["--no-extensions", "--no-mcp", "--tools", "--exclude-tools", "--rex-output-scope"];
+  for (const missing of ["old", ...required]) {
+    const support = missing === "old" ? "--tools" : required.filter(f => f !== missing).join(" ");
+    const env = { PI_CLI_PATH: bin, MARKER: marker, SUPPORT: support };
+    const res = cli(["ask","new:pi","--write-dir",process.cwd(),"--headless","--json","test"], env);
+    assert.equal(existsSync(marker), false);
+    assert.match(JSON.parse(res.stdout).error, /requires local Pi/);
+  }
+  const opts = { env: { ...process.env, PI_CLI_PATH: bin, MARKER: marker, SUPPORT: required.join(" ") },
+    cwd: dir, writeDir: dir, permissionProfile: "default" as const, subagentPolicy: "forbid" as const };
+  for (const argv of [piAdapter.buildInteractiveLaunch(opts).command, piAdapter.buildHeadlessExec!({ ...opts, prompt: "test" }).args]) {
+    assert.equal(argv.filter(f => f === "--exclude-tools").length, 1);
+    assert.deepEqual(argv[argv.indexOf("--exclude-tools")+1]!.split(",").sort(), ["bash", "edit", "subagent", "write"]);
+  }
+  assert.equal(existsSync(marker), false);
+});

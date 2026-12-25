@@ -501,7 +501,7 @@ export const piAdapter: HarnessAdapter = {
       dangerousFlagsUsed = resolved.flags;
       dangerousModeApplied = resolved.flags.length > 0;
     }
-    if (opts.subagentPolicy === "forbid") {
+    if (opts.subagentPolicy === "forbid" && !subagentPolicyEnforced) {
       excluded.push("subagent");
       subagentPolicyEnforced = true;
     }
@@ -550,7 +550,7 @@ export const piAdapter: HarnessAdapter = {
       dangerousFlagsUsed = resolved.flags;
       dangerousModeApplied = resolved.flags.length > 0;
     }
-    if (opts.subagentPolicy === "forbid") {
+    if (opts.subagentPolicy === "forbid" && !subagentPolicyEnforced) {
       excluded.push("subagent");
       subagentPolicyEnforced = true;
     }
