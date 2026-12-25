@@ -100,6 +100,11 @@ export interface ScreenClassification {
 export interface InteractiveLaunchOptions {
   cwd: string;
   sessionUuid?: string;
+  /**
+   * Start as a copy of this conversation: everything said so far, under a new conversation id. The conversation
+   * it was copied from is never written to.
+   */
+  forkOf?: string;
   model?: string;
   effort?: string;
   writeDir?: string;

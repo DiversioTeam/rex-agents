@@ -24,6 +24,7 @@ import { AdapterRegistry, checkAdapterFile } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
 import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
+import { moveToAccount } from "./core/move.js";
 import { fanoutPeers } from "./core/fanout.js";
 import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
@@ -749,6 +750,33 @@ async function main(): Promise<void> {
           console.log("(No remote Rex hosts configured. Run `rex hosts add` to connect remote machines.)");
         }
       }
+      return;
+    }
+
+    if (cmd === "account" && flags.positionals[0] === "move") {
+      const [, target, name, ...more] = flags.positionals;
+      const stray = ["--harness", "--label"].find((flag) => flags.values.has(flag)) ?? (flags.booleans.has("--usual") ? "--usual" : undefined);
+      if (stray) throw new Error(`account move doesn't take ${stray}. Nothing was changed.`);
+      if (!target || !name || more.length > 0) {
+        throw new Error("account move takes the pane and the account: rex-agents account move TARGET NAME. Nothing was changed.");
+      }
+      if (hostOpt) throw new Error("account move works on this machine only. Accounts are folders on this machine. Nothing was changed.");
+      const moved = await moveToAccount(getRex(), registry, {
+        target,
+        account: name,
+        keep: flags.booleans.has("--keep"),
+        allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+        leaseId: flags.values.get("--lease-id"),
+      });
+      const names = moved.to.aliases.map((alias) => `@${alias}`).join(", ");
+      const old = moved.oldPane === "closed"
+        ? "The pane it came from is closed."
+        : `The pane it came from (${moved.from.blockId}) is still open${moved.from.account ? ` on "${moved.from.account}"` : ""}${moved.oldPaneNote ? `: ${moved.oldPaneNote}` : "."} What is said there from now on is not in the copy.`;
+      console.log(jsonOut ? JSON.stringify(moved, null, 2) : [
+        `The conversation continues on "${moved.to.account}" in ${moved.to.blockId}${names ? ` (${names})` : ""}.`,
+        "Its first reply there reads the whole conversation again, at that account's cost.",
+        old,
+      ].join("\n"));
       return;
     }
 

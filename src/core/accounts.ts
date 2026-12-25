@@ -206,6 +206,11 @@ function usualHome(harness: string, env: NodeJS.ProcessEnv): string {
   return join(env.HOME?.trim() || homedir(), ACCOUNT_HARNESSES[harness]!.usual);
 }
 
+/** The harness's usual folder: what an account's own folder shares with. */
+export function usualFolder(harness: string, env: NodeJS.ProcessEnv = process.env): string {
+  return usualHome(harness, env);
+}
+
 function emptyNote(): AccountsNote {
   return { version: 1, accounts: bare(), profiles: bare() };
 }

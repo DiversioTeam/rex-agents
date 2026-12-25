@@ -44,6 +44,8 @@ export interface SpawnOptions {
   account?: string;
   /** Start in the account's folder as it is, whoever is signed in there. */
   asIs?: boolean;
+  /** Start as a copy of this conversation, under a new conversation id. Only what `account move` asks for. */
+  forkOf?: string;
   permissionProfile?: PermissionProfile;
   subagentPolicy?: SubagentPolicy;
   ephemeral?: boolean;
@@ -287,6 +289,7 @@ export async function openPeerPaneInRex(
     writeDir,
     permissionProfile,
     subagentPolicy,
+    ...(opts.forkOf ? { forkOf: opts.forkOf } : {}),
     env,
   });
   // The pane inherits nothing from the caller, so the account's folder goes into the command itself.

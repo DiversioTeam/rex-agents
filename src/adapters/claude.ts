@@ -64,15 +64,20 @@ function findClaudeTranscriptByUuid(sessionUuid: string, cwd?: string, env?: Nod
   return { expectedPath };
 }
 
-function extractResumeUuidFromCommand(cmd?: readonly string[]): string | undefined {
+export function extractResumeUuidFromCommand(cmd?: readonly string[]): string | undefined {
   if (!cmd) return undefined;
+  // A fork is a new conversation: the one it resumes is the one it was copied from, not the one it writes. Its
+  // own id is the one it was given, and not known from the command when it was given none.
+  const fork = cmd.includes("--fork-session");
+  const names = fork ? ["--session-id"] : ["--resume", "-r", "--session-id"];
+  const joined = fork ? /^--session-id=([0-9a-f-]{36})$/i : /^--(?:resume|session-id)=([0-9a-f-]{36})$/i;
   for (let i = 0; i < cmd.length; i++) {
     const arg = cmd[i] ?? "";
-    if ((arg === "--resume" || arg === "-r" || arg === "--session-id") && i + 1 < cmd.length) {
+    if (names.includes(arg) && i + 1 < cmd.length) {
       const next = cmd[i + 1] ?? "";
       if (UUID_RE.test(next)) return next;
     }
-    const eq = arg.match(/^--(?:resume|session-id)=([0-9a-f-]{36})$/i);
+    const eq = arg.match(joined);
     if (eq?.[1]) return eq[1];
   }
   return undefined;
@@ -375,7 +380,7 @@ export const claudeAdapter: HarnessAdapter = {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("Claude Code (`claude`) binary not found");
     const sessionUuid = opts.sessionUuid ?? randomUUID();
-    const args: string[] = [...bin.prefixArgs, "--session-id", sessionUuid];
+    const args: string[] = [...bin.prefixArgs, ...(opts.forkOf ? ["--resume", opts.forkOf, "--fork-session"] : []), "--session-id", sessionUuid];
     if (opts.effort) args.push("--effort", opts.effort);
     if (opts.model) args.push("--model", opts.model);
 

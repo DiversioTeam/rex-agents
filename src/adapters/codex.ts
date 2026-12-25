@@ -494,6 +494,11 @@ export const codexAdapter: HarnessAdapter = {
       dangerousFlagsUsed = resolved.flags;
       dangerousModeApplied = resolved.flags.length > 0;
     }
+    // `codex fork ID` takes the same options as a plain start, after the word and before the id.
+    if (opts.forkOf) {
+      args.splice(bin.prefixArgs.length, 0, "fork");
+      args.push(opts.forkOf);
+    }
     return {
       command: [bin.executable, ...args],
       readOnlyEnforced,
