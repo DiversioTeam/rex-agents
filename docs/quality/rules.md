@@ -53,3 +53,4 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 - PEER-6 simulates a remote trust prompt with an apostrophe and space in the host. Both output formats must quote the cleanup target and omit local advice.
 - PEER-7 supplies valid, missing, control-bearing, oversized, sensitive and wrong-type session IDs to failed headless asks and fanouts. Only safe IDs appear in text.
 - PASTE-6 uses a quote followed by a named Aider prompt and a multiline draft. Bare and interleaved prompts still block delivery.
+- PASTE-7 verifies the observed o3 footer and rejects changes to the chip, count, separator, model token or last prompt.
