@@ -225,8 +225,11 @@ test("CLI-7 scoped Pi rejects old controls before launch and excludes subagents 
   const marker = join(dir, "launched");
   writeFileSync(bin, '#!/bin/sh\ncase "$*" in *--help*) echo "$SUPPORT";; *) touch "$MARKER";; esac\n', { mode: 0o700 });
   const required = ["--no-extensions", "--no-mcp", "--tools", "--exclude-tools", "--rex-output-scope"];
-  for (const missing of ["old", ...required]) {
-    const support = missing === "old" ? "--tools" : required.filter(f => f !== missing).join(" ");
+  for (const support of [
+    "--tools",
+    ...required.map(missing => required.filter(f => f !== missing).join(" ")),
+    required.join(" ").replace("--no-mcp", "--no-mcp-cache"),
+  ]) {
     const env = { PI_CLI_PATH: bin, MARKER: marker, SUPPORT: support };
     const res = cli(["ask","new:pi","--write-dir",process.cwd(),"--headless","--json","test"], env);
     assert.equal(existsSync(marker), false);

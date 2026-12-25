@@ -8,7 +8,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Separate leading Markdown quotes from named Aider editors while preserving ambiguous drafts.
 - Show a safe session ID on headless ask and fanout failures when the provider supplies one.
 - Match repeated @ prefixes consistently when a registered alias targets a leased sibling worktree.
-- Exclude subagents once for scoped Pi launches with explicit subagent restrictions.
+- Require exact Pi control flags for scoped output. Exclude subagents once when explicit restrictions overlap.
 - Accept the advertised `spawn -s ID` shortcut and reject it with a split.
 - Reject blank launch options consistently and name the conflicting permissions in the error.
 - Verify Homebrew updates on the same branch the tap clone selected, including taps whose default branch has changed.
