@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { promisify } from "node:util";
+import { execFile, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -40,7 +41,7 @@ test("The contributor example validates and exchanges a headless message offline
 
 test("The contributor example holds a two-turn conversation in an isolated Rex session", {
   skip: process.env.REX_AGENTS_LIVE_DEMO !== "1" && "set REX_AGENTS_LIVE_DEMO=1 to run",
-}, (t: TestContext) => {
+}, async (t: TestContext) => {
   const binary = resolveRexBinary();
   const { env, root, run, cli, remove } = demo();
   const sentinel = join(root, "anchor");
@@ -70,5 +71,26 @@ test("The contributor example holds a two-turn conversation in an isolated Rex s
   assert.notEqual(first.requestId, second.requestId);
   const resumed = cli(["wait", second.requestId, "--for", "15"]);
   assert.equal(resumed.replyMarkdown, "Turn 2 | olleh");
+  // Six processes share one delivery queue. Drain every child before cleanup,
+  // even if a sibling fails. Turn numbers may arrive in any order.
+  const send = promisify(execFile);
+  const workers = await Promise.allSettled(Array.from({ length: 6 }, async (_, index) => {
+    const { stdout } = await send(process.execPath, [
+      resolve("dist/src/cli.js"), "ask", peer.blockId, "line one\n\ncafé🐈" + index, "--session", sid,
+      "--wait-idle", "90", "--wait", "20", "--read-only", "--json",
+    ], { env, encoding: "utf8", timeout: 140000 });
+    const result = JSON.parse(stdout);
+    assert.equal(result.status, "completed");
+    const expected = new RegExp("^Turn ([3-8]) [|] " + index + "🐈éfac$");
+    assert.match(result.replyMarkdown, expected);
+    return { id: result.requestId, turn: expected.exec(result.replyMarkdown)![1] };
+  }));
+  const answers = workers.map(worker => {
+    if (worker.status === "rejected") throw worker.reason;
+    return worker.value;
+  });
+  assert.equal(new Set(answers.map(a => a.id)).size, 6);
+  assert.equal(new Set(answers.map(a => a.turn)).size, 6);
+  assert.deepEqual(JSON.parse(readFileSync(join(env.REX_AGENTS_STATE_DIR, "wait-graph.json"), "utf8")).edges, []);
   assert.equal(cli(["result", first.requestId]).replyMarkdown, first.replyMarkdown);
 });
