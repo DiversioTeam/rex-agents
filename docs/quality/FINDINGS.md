@@ -72,3 +72,26 @@ P08 (breaking, F020, SESSION-6). Start an OpenCode request with `--no-wait`, lea
 | P12 | Non-breaking, F009 and F020 | A blockquote above an Aider prompt, a different Codex model footer or a later tool in the foreground can withhold delivery or delay recovery. | Deferred to [#32](https://github.com/DiversioTeam/rex-agents/issues/32) pending terminal evidence | PASTE-2, SESSION-6 |
 
 SESSION-6 also exercises an OSC error on a later turn. A complete earlier reply still wins when the original process owns the foreground.
+
+## Open issues, pass 1
+
+| ID | Severity and flow | Reproduction | Resolution | Guard |
+| --- | --- | --- | --- | --- |
+| I01 | Breaking, F026 | The test tap accepted a push to stable/tap, then verification fetched a missing main. A fresh squash clone also proved the PR ref must be fetched. | 5605350 | RELEASE-3, RELEASE-4 |
+| I02 | Breaking, F027 | A disconnected close returned an error object. Both cleanup paths could read arrays from it and raise TypeError. | 861a219 | LIVE-4 |
+| I03 | Diagnostic, F016 | A separate empty mode reached the launcher. Two permission flags produced an error naming a third. | c81c787 | CLI-5 |
+| I04 | Breaking, F007 | Spawn help advertised -s but the command rejected it. | b66c927 | CLI-6 |
+| I05 | Compatibility, F017 | Scoped Pi with explicit subagent exclusion emitted subagent twice. | 94bcd13 | CLI-7 |
+| I06 | Breaking, F006 | A mixed-case triple-@ alias failed discovery for an otherwise valid sibling lease. | 7c48301 | PEER-2 |
+| I07 | Diagnostic, F007 and F011 | Headless text omitted the session ID. Remote trust advice already quoted the host correctly, now covered in both formats. | 93d3b46 | PEER-6, PEER-7 |
+| I08 | Breaking, F009 | An adjacent blockquote appeared as a draft in a named Aider prompt. | f781c80 | PASTE-6 |
+| I09 | Breaking, F009 | A captured wide Codex editor with an o3 footer failed verification despite the exact paste count. | 73ad6ca | PASTE-7 |
+| I10 | Safety check, F020 | A later tool held the foreground with the original peer in its ancestry. Ancestor identity alone cannot verify who drew the answer. Retained the foreground check and verified recovery after restoration. | d2b314a | SESSION-9 |
+
+## Open issues, pass 2
+
+I11 (breaking, F017, CLI-7). Substituting `--no-mcp-cache` for `--no-mcp` in the compatibility fixture still launched a scoped worker. Exact option checks in 7efd6d4 prevented the marker file from appearing. The installed Pi 1.10.0 probe still passed.
+
+## Open issues, pass 3
+
+Replayed the Aider and Codex terminal captures through the built adapters and reran the CLI suite. The named and bare Aider drafts were verified separately. The private Rex test kept the same request ID while a child process was in front and returned exactly one answer after it exited. No further findings on those paths. See [status](../STATUS.md) for fixture boundaries.

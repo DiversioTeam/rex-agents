@@ -22,6 +22,12 @@
 - The shipped source example runs headless and as a persistent terminal peer. A real Rex server handled six simultaneous requests to this deterministic peer. This exercises delivery and correlation independently of a provider.
 - The CLI and SDK validated manifests, including a missing binary, permissions, duplicate names and malformed JSON output. The live example uses the built CLI. See [the gate](quality/gates.md).
 
+### Follow-up checks on development builds
+
+- Verified a private Rex session using `spawn -s`, a repeated alias prefix and a deterministic peer. While a later sleep process owned the foreground, the same request stayed running, then completed after the original peer returned. The session closed cleanly.
+- Checked multiline input in Aider 0.86.2 using its prompt renderer. The unmodified renderer separated a quote and prompt with a blank row. A fixture removed that row for the adjacent-quote case. Verified the Codex 0.179.0 wide editor with an o3 footer and a 1,100-character paste in a local terminal. No model turn was sent for either editor check.
+- Pi 1.10.0 passed the scoped output capability probe for both launch modes. Isolated Git remotes exercised a missing PR head, a squash merge and a tap whose default branch was stable/tap.
+
 ## Not built
 
 - Directory-scoped writes on remote hosts or harnesses other than local Pi.
@@ -31,7 +37,7 @@
 
 ## Built but not verified for real
 
-- The additional cases for #22, #25, #26, #27 and #32 are under review. Release rehearsals use isolated Git remotes. No package, tap or tag will be published by these checks.
+- Remote trust advice, cleanup transport failures, older Pi controls and malformed provider session IDs use fixtures. The tap and tag rehearsals did not publish a release.
 
 - All 36 ordered built-in combinations passed simulated routing and out-of-order reply tests. The full matrix has not run against authenticated providers. The latest Pi, OpenCode and Aider terminal exercises used a local stand-in for the provider.
 - Cross-machine delivery and arbitrary third-party adapter editors.

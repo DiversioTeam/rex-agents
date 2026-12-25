@@ -6,8 +6,8 @@
 
 ## Running
 
-Pass 1 covers issues #22, #25, #26, #27 and #32, including the spawn session selector raised in the comment on #27.
+The [three passes](FINDINGS.md) cover #22, #25, #26, #27 and #32, including the spawn session selector in the comment on #27. The PR records the full snapshot and review status.
 
 ## Next
 
-Record reproductions, run the [gate](gates.md), and verify the reviewed commit before merging. Keep the live and simulated results separate.
+After any change, run the [gate](gates.md), and verify the reviewed commit before merging. Keep the live and simulated results separate.
