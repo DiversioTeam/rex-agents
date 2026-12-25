@@ -14,7 +14,7 @@ The CLI owns text, JSON and exit status. Rex owns the terminal, and each harness
 | F008 | Peek at turns in core/peek.ts | Pending first turn, one or many turns, search, missing transcript, redacted, screen fallback | orchestration, mcp-aliases-hosts |
 | F009 | Ask an alias, block or fresh pane in core/ask.ts, core/paste.ts and rex/client.ts | Queued, busy, draft, dialog, long or wrapped input, collapsed paste, changed editor, lost connection, Enter failure, delivered | rex-delivery, orchestration, mcp-aliases-hosts |
 | F010 | Resume or read results with wait and result in core/ask.ts and rex/state.ts | Running, completed, timed out, blocked, failed, unknown ID, reconnect | mcp-aliases-hosts, osc-and-security |
-| F011 | Run a headless request in core/spawn.ts | Unsupported, successful, timed out, stdin error, nonzero exit, empty output | adapters, orchestration, peer-requests |
+| F011 | Run a headless request in core/spawn.ts | Unsupported, successful, timed out, stdin error, zero exit with an unfinished write, nonzero exit, empty output | adapters, orchestration, peer-requests |
 | F012 | Fan out in core/fanout.ts | Invalid set, concurrent boot, partial failure, complete, keep, cleanup | orchestration, mcp-aliases-hosts |
 | F013 | List leases and close panes in core/spawn.ts and rex/state.ts | No leases, leased, busy, needs human, replaced process, unleased, already gone | mcp-aliases-hosts, orchestration |
 | F014 | Configure and serve MCP in mcp/server.ts | Config, tool discovery, requests, malformed frames, errors, redaction, disconnect | mcp-aliases-hosts |

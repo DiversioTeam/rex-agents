@@ -52,6 +52,7 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 - PEER-2 also exercises a repeated @ prefix with mixed case, valid ownership and a stale lease.
 - PEER-6 simulates a remote trust prompt with an apostrophe and space in the host. Both output formats must quote the cleanup target and omit local advice.
 - PEER-7 supplies valid, missing, control-bearing, oversized, sensitive and wrong-type session IDs to failed headless asks and fanouts. Only safe IDs appear in text.
+- PEER-8 in orchestration sends 2,000,000 bytes to two workers. One exits zero with a pending write while a descendant holds stdin open. It must report a delivery failure. The other must receive every byte and return success.
 - PASTE-6 uses a quote followed by a named Aider prompt and a multiline draft. Bare and interleaved prompts still block delivery.
 - PASTE-7 verifies the observed o3 footer and rejects changes to the chip, count, separator, model token or last prompt.
 - SESSION-9 moves the original process into the ancestor list during a tool call and restores it. The same request ID returns the complete answer after restoration with exactly one delivery.

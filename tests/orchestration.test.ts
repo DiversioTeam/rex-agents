@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
 import { askPeer, buildReplySentinel } from "../src/core/ask.js";
@@ -783,6 +784,38 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
     process.chdir(prevCwd);
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("PEER-8 a zero exit before stdin finishes cannot turn a partial prompt into success", async () => {
+  const worker = (id: string, script: string) => createDeclarativeAdapter({
+    schemaVersion: 1, id, displayName: id, binaryNames: [process.execPath], interactiveTui: false,
+    headless: { args: ["-e", script.replaceAll("\n", " ")], promptMode: "stdin", outputFormat: "text" },
+  });
+  const registry = new AdapterRegistry([
+    // Keep the read end open beyond the worker exit. The child can close before
+    // the parent receives EPIPE, even though the queued write never finished.
+    worker("early", `
+      require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 250)"], {
+        stdio: ["inherit", "ignore", "ignore"],
+      }).unref();
+      console.log("usage");
+    `),
+    worker("reader", `
+      let bytes = 0;
+      process.stdin.on("data", chunk => bytes += chunk.length);
+      process.stdin.on("end", () => console.log(bytes));
+    `),
+  ]);
+  const prompt = "A".repeat(2_000_000);
+  const { results } = await fanoutPeers(null as unknown as RexClient, registry, {
+    harnesses: ["early", "reader"], mode: "headless", cwd: process.cwd(), prompt, permissionProfile: "default",
+  });
+  const reader = results.find(r => r.harness === "reader");
+  assert.equal(reader?.ok, true, reader?.error);
+  assert.equal(reader?.replyMarkdown, String(prompt.length));
+  const early = results.find(r => r.harness === "early");
+  assert.equal(early?.ok, false, "unfinished stdin must override exit zero");
+  assert.match(early?.error ?? "", /stdin delivery failed/i);
 });
 
 test("Pane fanout boots & asks peers concurrently while failing fast on dialog-blocked peers and fast local OSC errors", async () => {
