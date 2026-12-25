@@ -455,6 +455,9 @@ test("an agent moves its own conversation only where the person allowed it, and 
     await waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 30, pollMs: 80, settleMs: 20, env: w.env });
     assert.ok(Date.now() - started >= 200, "it moved while the conversation was still being written");
     assert.match(readFileSync(w.talk, "utf8"), /more 4/);
+    // And it opened one tab, once: not a tab at every quiet look, closed again when the next line came.
+    assert.equal(w.fake.opened.length, 1);
+    assert.deepEqual(w.fake.closedBlocks, []);
   });
 
   await t.test("what goes wrong for good while it waits stops the waiter, in words", async () => {

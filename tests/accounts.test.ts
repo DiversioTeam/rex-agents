@@ -1592,6 +1592,10 @@ test("a new account shares settings, skills and conversations, and nothing that 
   paneLaunch("claude", { account: "personal" }, env);
   assert.equal(readlinkSync(join(claude, "keybindings.json")), join(usual.claude, "keybindings.json"));
   assert.equal(existsSync(join(claude, "auth-v3.json")), false);
+  // The record of what was linked keeps the earlier names when a later start adds one: without them a link that
+  // is written over later would pass for a file of the account's own.
+  const onRecord = JSON.parse(readFileSync(join(claude, ".rex-agents-shared.json"), "utf8")).links as string[];
+  for (const name of ["settings.json", "skills", "projects", "keybindings.json"]) assert.ok(onRecord.includes(name), `${name} fell off the record`);
   // The sign-in that was written there is still a file of the account's own, and still the one that is read.
   assert.equal(lstatSync(join(codex, "auth.json")).isFile(), true);
   assert.equal(decideLaunch("codex", { account: "personal", how: "pane" }, env).kind, "proven");

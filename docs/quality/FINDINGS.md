@@ -331,3 +331,36 @@ Left open from that review, on purpose:
 ### Verdict
 
 NOT READY YET, and close. Six rounds found ways for work to land on another plan than the one named or shown. The rebuild removes the place that fault lived in at launch, by both reviewers' reading of it. What was found after it is fixed, with tests; the last commit was read by nobody but its author. A66 is the reminder of why that matters: a fix of mine broke the most ordinary launch, and only a reviewer who ran the command saw it. Before anything is merged or released: one more read by two families, and one try with real sign-ins and a real pane on a machine whose owner agreed. Until then the branch stays local.
+
+## Sharing, the move and the self-move (2026-12-25, evening)
+
+The owner asked that account folders share settings, skills and conversations, that a running session can move to another account, that agents can move themselves, and that it is broken apart by several model families before any release. Design: three models apart, then together (known-names list, own databases, new tab first, always a fork). Built in `a16196d`, `f9c542c`, `81b8722`.
+
+Tried for real on one machine with the company sign-in: Claude and Codex write through a linked `settings.json`, `plugins`, `config.toml`; a Claude and a Codex pane started as a fork hold the history and leave the original file unchanged. Not tried: anything that needs a second real sign-in.
+
+### First hard review (one model family at its highest effort; "would not merge")
+
+| # | Was | Found | Fixed in `519f148`, checked by |
+| --- | --- | --- | --- |
+| S01 | Breaking | A first start on an account passed its check, then linked in the usual folder's settings with a credential helper, and ran on that credential. | Settings that the start would link count before it. "settings that the next start would link in…" |
+| S02 | Breaking | A move handed aliases to any tab that stayed up, with no sign that it held the conversation. | Claude must name the copy's id to the terminal itself; Codex must show "forked from ID". Otherwise nothing is handed over. "a tab that is up and shows no sign…" |
+| S03 | Breaking | Mending a written-over link could remove the only copy when the usual file was a link back to it, and could lose a save made in between. | Set aside, link, look again, put back when it differs. "mending never removes the only copy" |
+| S04 | Breaking | A Codex conversation known only from an id on its screen could be the wrong one. | A move takes only what the program, its files or its registration say. "a conversation known only from the screen…" |
+| S05 | Breaking | The account moved to was checked once, before the copy opened. | Looked at again, with the program in the new tab, before aliases go. Two tests. |
+| S06 | Breaking | A pane restarted by hand kept the old program's account record, lease and permissions. | Record and lease count only for the program they name. "a pane restarted by hand is a person's" |
+| S07 | Breaking | The copy started in the folder the conversation began in, reached without the caller's say. | It starts where the pane works now; Claude refuses when the two differ. |
+| S08 | Breaking | Aliases could move half way. | All or none, given back on failure. Not forced by a test: a failing alias write is not simulated yet. |
+| S09 | Breaking | A setting with a credential turned an as-it-is refusal (somebody else signed in) into a start. | The refusals come first. "a credential in the settings never lifts a refusal…" |
+| S10 | Breaking | A quoted TOML key, and a base address in the shell, got past. | Both counted. Two tests. |
+| S11 | Breaking | A server with a key in its arguments or a connection string was copied to the new account. | Only a server that can be seen to carry nothing is copied. The seed test. |
+| S12 | Hurts | `--lease-id` with an alias pinned nothing, and a wrong lease was ignored. | The alias is resolved first; a named lease must be the pane's. |
+| S13 | Hurts | Two starts at once could lose links and each other's record; a dry run called proposed links shared; a folder that went missing stayed a dead link. | Three tests under "what the review of sharing found". |
+| S14 | Hurts | `account add` said nothing changed after making one harness's folder. | Every folder is looked at before one is made. |
+| S15 | Hurts | Undoing a move closed a tab somebody had begun to type in; messages promised what was not done. | The tab is left; messages say what was done. |
+
+Left open from that review, on purpose, and said in the README:
+
+- What is shared is shared whole: Codex's `config.toml` with its MCP servers, and whatever a shared folder (`plugins`) holds or points to. The list checks names, not what a name leads to.
+- On macOS a Claude sign-in lives in the keychain. The folder's own record of who signed in is what is compared; the keychain is not asked.
+- Between the last look at the old pane and its closing, a prompt can still arrive there. Then the pane is left open and that is said, when it is seen; a reply that finishes in that moment is not seen.
+- Codex marks every conversation as belonging to the account that made it (`account_scoped`). Whether it lets one continue under another account is not known until two real sign-ins are tried.

@@ -398,6 +398,62 @@ Every new peer gets exactly one of these answers, from one place in the code, an
 
 `rex-agents account` shows the answer for the shell you are in before you start anything.
 
+#### What accounts share
+
+An account's own folder shares settings, skills, plugins and conversations with the harness's usual folder. Only the
+sign-in is separate. Each shared name is a link into the usual folder, made by `account add` and topped up at every
+start, so a skill or a setting added on one account is there on the others.
+
+```bash
+rex-agents account share personal           # what each folder shares, and links what is missing
+```
+
+- **Only names this version knows are linked.** A sign-in, an MCP sign-in, a database, a cache, and any file a newer
+  harness adds stay the account's own. Pi shares nothing: who is signed in to Pi can't be checked.
+- **Nothing of yours is replaced.** A file that was already in the account's folder stays and is reported as its own. A
+  link that a program wrote over is reported, and linked again only when both files say the same.
+- **Claude keeps MCP servers and trusted folders in the file that says who is signed in.** A new account's folder gets a
+  copy of those once. A server with anything set for it (`env`, `headers`, a key in its words) is left out and named.
+- **Settings that name another credential reach every account.** `apiKeyHelper`, a key or a base address in `env`, or
+  another Codex model provider or profile hold a named launch back, with the setting named.
+
+#### Move a running session to another account
+
+A harness can't change who it is signed in as while it runs. `account move` continues its conversation on another
+account as a copy in a new tab:
+
+```bash
+rex-agents account options                  # what can be used right now: ready, shares conversations, takes over
+rex-agents account move @billing personal   # @billing's conversation goes on in a new tab on personal
+```
+
+It checks first: the pane waits for a prompt with nothing typed, its conversation is known for certain, and the other
+account's sign-in is the recorded one. Then it opens a tab on that account that resumes a copy of the conversation
+(`claude --resume ID --fork-session`, `codex fork ID`), so the conversation it came from is never written by two
+programs and stays as the way back. Nothing is handed over until the new tab can be shown to hold the conversation, and
+the pane it came from is looked at once more. Only then do its aliases go to the new tab. A pane `rex-agents` started is
+closed (`--keep` leaves it); a pane you started is never closed.
+
+The first reply on the new account reads the whole conversation again, at that account's cost. Whether a provider lets
+a conversation continue under another account is the provider's decision: if the first reply fails, the old tab still
+has everything.
+
+#### Let agents move themselves
+
+An agent that sees its plan running out can move its own conversation, but only to an account you allowed:
+
+```bash
+rex-agents account takeover personal on     # your word: agents may move their own work to personal without asking
+rex-agents account move --self personal --then "Go on with the failing webhook test."   # typed by the agent
+rex-agents account move --status            # how it went
+```
+
+`--self` checks at once what can never work, then leaves a waiter behind. When the agent's pane has rested (quiet twice
+in a row, with nothing said in between) the conversation opens as a copy on the other account and is told what to go on
+with. `account options --json` is read fresh at every call, so an account that was added, signed out or removed a
+moment ago is as it is now, and a sign-in that has no name yet is named with the command that gives it one. The bundled
+skill tells every harness when to use these.
+
 What it can and can't know:
 
 - **A key in the shell outranks a sign-in.** `rex-agents account` says when one is set. A peer on a proven account is

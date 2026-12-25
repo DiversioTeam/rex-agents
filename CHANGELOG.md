@@ -20,7 +20,15 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Stop a launch when `accounts.json` is there and can't be understood. Keep what is not understood in it untouched when it is written, and never read a damaged folder entry as the usual folder.
 - Check every harness's sign-in before a fanout starts anyone, and again before a prompt goes to a running peer on a named account.
 - Keep help text and JSON from being run by `acct use`, refuse account options a command doesn't take, keep both changes when two account commands run at once, and write a linked `accounts.json` where it points.
-- Tell agents in the bundled skill when to use `--account`, and that they never switch, sign in or adopt on their own.
+- Share settings, skills, plugins and conversations between an account's own folder and the harness's usual folder. Each is a link, made by `account add` and topped up at every start; only names this version knows are linked. A sign-in, an MCP sign-in, a database or a cache stays the account's own, and Pi shares nothing. `account share NAME` says what is shared and links what is missing; a file of the account's own is never replaced.
+- Copy Claude's MCP servers and trusted folders into a new account's folder once, because Claude keeps them with the sign-in. A server that carries anything of its own (`env`, `headers`, a key in its words) is left out and named.
+- Hold a named launch back when the settings name another credential (`apiKeyHelper`, a key or base address in `env`, another Codex model provider or profile), also when those settings would only be linked in by that start.
+- Add `account move TARGET NAME`: continue a running Claude or Codex conversation on another account. It opens a new tab that resumes a copy of the conversation, hands nothing over until that tab can be shown to hold it, and never closes a pane a person started.
+- Add `account move --self NAME [--then TEXT]`: an agent moves its own conversation once its pane rests, only to an account the person marked with `account takeover NAME on`.
+- Add `account options`: what can be used on this machine right now, read fresh at every call, with sign-ins that have no name yet.
+- Give the MCP tools `ask_agent`, `spawn_agent` and `fanout_agents` the inputs `account` and `as_is`.
+- Remove a pane's account record when the pane is closed. Read a forked Claude pane as its own conversation, not the one it was copied from.
+- Tell agents in the bundled skill when to use `--account`, what to do when their account is running out, and that they never sign in, adopt or allow a take-over on their own.
 - Read a peer's conversation from the folder that peer itself uses, also when the caller's shell is on another account (Linux; leased peers everywhere).
 - Reduce lock contention when several callers wait to ask the same pane. Only a locked queue check can grant permission to send.
 - Report a headless delivery failure when a worker exits successfully with part of the prompt still queued.
