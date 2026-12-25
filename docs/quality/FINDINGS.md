@@ -95,3 +95,9 @@ I11 (breaking, F017, CLI-7). Substituting `--no-mcp-cache` for `--no-mcp` in the
 ## Open issues, pass 3
 
 Replayed the Aider and Codex terminal captures through the built adapters and reran the CLI suite. The named and bare Aider drafts were verified separately. The private Rex test kept the same request ID while a child process was in front and returned exactly one answer after it exited. No further findings on those paths. See [status](../STATUS.md) for fixture boundaries.
+
+## PR #33, pass 1
+
+I12 (breaking, F015, CLI-8). A hook using the advertised `register-session -c DIR` returned exit 1 with an unsupported flag error. Fixed in c3dd0ab. The regression reads both registrations and verifies the requested directory.
+
+I13 (non-breaking, F009, PASTE-6). A bare quote separator above a named Aider prompt keeps delivery paused. The renderer and trimming behavior need more evidence to separate this from a bare-mode continuation. Tracked in [#34](https://github.com/DiversioTeam/rex-agents/issues/34).
