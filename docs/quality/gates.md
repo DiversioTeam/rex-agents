@@ -43,6 +43,8 @@ REX_AGENTS_LIVE_CWD="$trusted_directory" local-ci run --no-reuse --no-github
 
 Use an absolute path. Inspect the test log for `Live Rex pane delivery` and each installed harness. With the variable unset, the live test is explicitly skipped. Record the run ID and tree from `local-ci show <run-id> --json`. Never publish live transcripts, the working directory or host addresses.
 
+A close error points to the private recovery directory without printing its path. Check the test session and lease owner before retrying a close. The gate retains state after an uncertain pane close, even when a later sweep succeeds.
+
 The harness gate verifies structured user turns where the adapter maps a pane to its own transcript. OpenCode and Aider instead require a new visible answer for each question. The gate reports these as screen evidence only. If cleanup encounters an unreachable server, the private `rex-live-*` state directory under the system temp directory retains the leases. Inspect the matching directory before recovering its exact leases with `REX_AGENTS_STATE_DIR` and `rex-agents close`. Never kill a session containing an unrelated pane.
 
 The Pi viewport check was exercised at 40 columns by 75 rows. In a separate expanded editor, Rex's trimmed capture dropped Markdown line-ending spaces and the untrimmed capture padded the screen to its width. Neither representation distinguished authored trailing spaces. Verification therefore withholds Enter for ambiguous whitespace.

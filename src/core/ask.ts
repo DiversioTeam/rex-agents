@@ -15,6 +15,7 @@ import {
   listActiveLeases,
   listPaneAliases,
   newRequestId,
+  normalizeAliasName,
   readPaneRegistration,
   readRequestRecord,
   registerPaneSession,
@@ -492,7 +493,8 @@ export async function askPeer(
   if (parent && (!parentRepo || !isWithinRepoScope(parentRepo, resolveRepoScope(process.cwd())))) {
     throw new Error("Parent consultation must stay in the recipient's repository.");
   }
-  const alias = opts.target.trim().replace(/^@/, "").toLowerCase();
+  const selector = opts.target.trim();
+  const alias = selector.startsWith("@") ? normalizeAliasName(selector) : selector.toLowerCase();
   const discovery = discoverAgents(rex, registry, {
     sessionId: opts.sessionId ?? "all",
     cwdFilter: opts.cwdFilter,

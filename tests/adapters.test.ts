@@ -1316,3 +1316,20 @@ test("PASTE-5 blank rows cannot hide OpenCode approval or active work", () => {
     }
   }
 });
+
+test("PASTE-6 mode-specific Aider prompts separate quoted history from multiline drafts", () => {
+  const quote = "> sample quote";
+  for (const mode of ["ask", "code", "architect", "aider"]) {
+    const empty = quote + "\n" + mode + "> ";
+    assert.equal(aiderAdapter.classifyScreen(empty).hasUnsentDraft, false);
+    const rows = ["hello", "> quote", "last"].map(text => mode + "> " + text).join("\n");
+    const actual = aiderAdapter.readComposer!(quote + "\n" + rows);
+    assert.equal(actual.outside, quote);
+    assert.equal(actual.text, "hello\n> quote\nlast");
+    assert.equal(aiderAdapter.classifyScreen(rows + "\n" + mode + "> ").hasUnsentDraft, true);
+  }
+  // Bare-mode output and bare continuations are indistinguishable.
+  for (const draft of ["> hello\n> > quote\n> last", "> keep\n>", "ask> keep\n>", "ask> keep\n> continuation\nask>"]) {
+    assert.equal(aiderAdapter.classifyScreen(draft).hasUnsentDraft, true);
+  }
+});

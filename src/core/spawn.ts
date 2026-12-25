@@ -874,6 +874,11 @@ export async function runHeadlessPeer(
         const parsed = plan.parseOutput(stdout, stderr, code ?? 1);
         const clean = stripTerminalControls(parsed.replyMarkdown || "");
         const safeBody = doRedact ? redactSecrets(clean) : clean;
+        // Child close can precede the pipe error when a worker exits with a
+        // pending write. A zero exit alone cannot confirm prompt delivery.
+        if (plan.stdinPrompt !== undefined && !child.stdin.writableFinished) {
+          stdinDeliveryError ??= "worker closed before stdin finished writing";
+        }
         const deliveryFailed = Boolean(stdinDeliveryError);
         const parsedErr = formatHeadlessError(parsed.error, doRedact);
         const finalError = deliveryFailed

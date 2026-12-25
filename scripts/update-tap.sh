@@ -32,15 +32,16 @@ chmod 700 "$work/askpass"
 export GIT_ASKPASS="$work/askpass" GIT_TERMINAL_PROMPT=0
 git clone --depth 1 https://github.com/DiversioTeam/homebrew-tap.git "$work/tap"
 cd "$work/tap"
+branch=$(git symbolic-ref HEAD)
 formula=Formula/rex-agents.rb
 mkdir -p Formula
 cp "$work/expected.rb" "$formula"
 git add "$formula"
 if ! git diff --cached --quiet -- "$formula"; then
   git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Update rex-agents to $tag"
-  git push origin HEAD
+  git push origin "HEAD:$branch"
 fi
-git fetch --depth 1 origin main
+git fetch --depth 1 origin "$branch"
 git show "FETCH_HEAD:$formula" > "$work/published.rb"
 cmp "$work/expected.rb" "$work/published.rb"
 echo "Verified Homebrew formula for $tag against the generated release URL and checksum." >> "${GITHUB_STEP_SUMMARY:?}"

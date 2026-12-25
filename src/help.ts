@@ -38,7 +38,7 @@ const topics: Record<string, Topic> = {
       "Unleased targets default to read-only. A request cannot change an existing process's startup permissions.",
       "Use --no-wait for a pane request ID. Exit 1 on failed, timed_out or blocked. Check status even on exit 0.",
     ].join("\n") },
-  spawn: { usage: "spawn <harness> [question|-]", flags: prompt + " --model --as --alias --session --window --split --ratio --ephemeral --focus",
+  spawn: { usage: "spawn <harness> [question|-]", flags: prompt + " --model --as --alias --session -s --window --split --ratio --ephemeral --focus",
     summary: "Open a persistent, unfocused pane with an optional first question.",
     example: "spawn codex --as @reviewer --cwd . --read-only",
     details: "Default permissions may allow writes and prompt for approval. Use --window or --split right|left|above|below. A split requires the caller pane. --ratio is the new pane percentage. --ephemeral marks the lease. Close it explicitly." },
@@ -76,7 +76,7 @@ const topics: Record<string, Topic> = {
   remove: { usage: "remove", flags: "--dry-run", summary: "Remove managed skill copies.", example: "remove --dry-run" },
   mcp: { usage: "mcp", flags: host + " --print-config", summary: "Run the stdio MCP server or print client configuration.",
     example: "mcp --print-config", details: "Without --print-config the command reads JSON-RPC requests until EOF." },
-  "register-session": { usage: "register-session --session-id <id> --harness <id>", flags: "--session-id --harness --transcript --cwd",
+  "register-session": { usage: "register-session --session-id <id> --harness <id>", flags: "--session-id --harness --transcript --cwd -c",
     summary: "Register the current pane from a harness hook.", example: "register-session --session-id ID --harness pi" },
 };
 

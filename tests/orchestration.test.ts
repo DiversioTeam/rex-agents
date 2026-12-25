@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createDeclarativeAdapter } from "../src/adapters/declarative.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
 import { askPeer, buildReplySentinel } from "../src/core/ask.js";
@@ -785,6 +786,38 @@ test("Headless launch and headless fanout refuse unrelated repositories without 
   }
 });
 
+test("PEER-8 a zero exit before stdin finishes cannot turn a partial prompt into success", async () => {
+  const worker = (id: string, script: string) => createDeclarativeAdapter({
+    schemaVersion: 1, id, displayName: id, binaryNames: [process.execPath], interactiveTui: false,
+    headless: { args: ["-e", script.replaceAll("\n", " ")], promptMode: "stdin", outputFormat: "text" },
+  });
+  const registry = new AdapterRegistry([
+    // Keep the read end open beyond the worker exit. The child can close before
+    // the parent receives EPIPE, even though the queued write never finished.
+    worker("early", `
+      require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 250)"], {
+        stdio: ["inherit", "ignore", "ignore"],
+      }).unref();
+      console.log("usage");
+    `),
+    worker("reader", `
+      let bytes = 0;
+      process.stdin.on("data", chunk => bytes += chunk.length);
+      process.stdin.on("end", () => console.log(bytes));
+    `),
+  ]);
+  const prompt = "A".repeat(2_000_000);
+  const { results } = await fanoutPeers(null as unknown as RexClient, registry, {
+    harnesses: ["early", "reader"], mode: "headless", cwd: process.cwd(), prompt, permissionProfile: "default",
+  });
+  const reader = results.find(r => r.harness === "reader");
+  assert.equal(reader?.ok, true, reader?.error);
+  assert.equal(reader?.replyMarkdown, String(prompt.length));
+  const early = results.find(r => r.harness === "early");
+  assert.equal(early?.ok, false, "unfinished stdin must override exit zero");
+  assert.match(early?.error ?? "", /stdin delivery failed/i);
+});
+
 test("Pane fanout boots & asks peers concurrently while failing fast on dialog-blocked peers and fast local OSC errors", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "rex-agents-fanout-par-"));
   const stateDir = join(tmp, "state");
@@ -1036,6 +1069,7 @@ test("PEER-2 only live leased aliases can cross sibling worktrees", async (t) =>
   await deny("@worker", process.cwd());
   assert.equal((await ask()).status, "delivered");
   assert.equal((await ask("worker", cwd)).status, "delivered");
+  assert.equal((await ask("@@@WoRkEr", cwd)).status, "delivered");
   await updateLease(lease.leaseId, { spawnedStartSig: "recycled" }, env);
   await deny();
   await updateLease(lease.leaseId, { spawnedStartSig: getProcessStartSignature(process.pid), hostId: "other" }, env);
@@ -1043,7 +1077,8 @@ test("PEER-2 only live leased aliases can cross sibling worktrees", async (t) =>
   await updateLease(lease.leaseId, { hostId: identity.hostId, cwd: join(tmp, "unrelated") }, env);
   rex.processes.set(blockId, { foreground: { pid: process.pid, name: "claude", cwd: join(tmp, "unrelated") } });
   await deny();
-  assert.equal(sends, 2);
+  await deny("@@worker");
+  assert.equal(sends, 3);
 });
 
 test("PEER-5 fanout emits its write advisory before the first launch", async (t) => {
@@ -1330,4 +1365,26 @@ test("SESSION-8 empty max depth defaults to one without accepting zero or invali
   for (const bad of ["0", "-1", "abc", "1.5"]) await assert.rejects(ask(bad), /positive integer/);
   assert.equal((await ask("")).status, "delivered");
   await assert.rejects(ask("", "1"), /Refusing nested/);
+});
+
+test("SESSION-9 defer screen recovery while a tool owns the foreground, then resume the same ID", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { waitForPeerRequest } = await import("../src/core/ask.js");
+  const target = "block:busy";
+  add("opencode", target, process.cwd());
+  const e = env("block:caller");
+  let sends = 0;
+  fake.onSubmit = () => { sends++; };
+  const { requestId } = await askPeer(fake, registry, { target, prompt: "hello", env: e, noWait: true });
+  const original = fake.processes.get(target)!;
+  fake.processes.set(target, { foreground: { name: "tool", pid: process.pid + 1 }, ancestors: [original.foreground!] });
+  fake.screens.set(target, `BEGIN-${requestId}\nanswer\nEND-${requestId}\n`);
+  const pending = await waitForPeerRequest(fake, registry, requestId, { env: e, waitMs: 800 });
+  assert.equal(pending.status, "running");
+  assert.equal(pending.replyMarkdown, undefined);
+  fake.processes.set(target, original);
+  const complete = await waitForPeerRequest(fake, registry, requestId, { env: e, waitMs: 2000 });
+  assert.equal(complete.status, "completed");
+  assert.equal(complete.replyMarkdown, "answer");
+  assert.equal(sends, 1);
 });
