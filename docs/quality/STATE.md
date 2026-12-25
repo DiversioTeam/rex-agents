@@ -6,8 +6,8 @@ The original delivery work merged in [#14](https://github.com/DiversioTeam/rex-a
 
 ## Running
 
-Pass 1 covers the public CLI examples, contributor workflow, executable guardrails and terminal recordings.
+Three peer conversation passes are recorded in [findings](FINDINGS.md). The contributor example, six-caller exercise and four README recordings have run. The final snapshot and review are tracked on the peer conversations PR.
 
 ## Next
 
-Repeat the [review checklist](review-checklist.md) and [snapshot gate](gates.md). Record the tree and checks on the PR. Confirm review requests, current-head approval, open threads and mergeability before merging. Publishing a release remains a separate decision.
+For any new changes, repeat the [review checklist](review-checklist.md) and [snapshot gate](gates.md). Record the tree and checks on the PR. Confirm review requests, current-head approval, open threads and mergeability before merging. Publishing a release remains a separate decision.
