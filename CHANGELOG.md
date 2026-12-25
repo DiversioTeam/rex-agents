@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Accept the advertised `spawn -s ID` shortcut and reject it with a split.
 - Reject blank launch options consistently and name the conflicting permissions in the error.
 - Verify Homebrew updates on the same branch the tap clone selected, including taps whose default branch has changed.
 

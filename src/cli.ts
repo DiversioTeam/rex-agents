@@ -203,7 +203,7 @@ async function main(): Promise<void> {
         : ["--model", "--effort", "--write-dir", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
-    if (cmd === "spawn" && has("--split") && (has("--session") || has("--window"))) {
+    if (cmd === "spawn" && has("--split") && (has("--session") || has("-s") || has("--window"))) {
       throw new Error("--split targets the caller and conflicts with --session and --window.");
     }
     if (has("--ratio") && !has("--split")) throw new Error("--ratio requires --split.");
@@ -861,7 +861,7 @@ async function main(): Promise<void> {
         : {
             kind: "window" as const,
             name: flags.values.get("--window") || (spawnAlias ? `@${normalizeAliasName(spawnAlias)}` : `Peer: ${harnessName}`),
-            sessionId: flags.values.get("--session") ?? (isSameLocal ? who.session_id : undefined),
+            sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? (isSameLocal ? who.session_id : undefined),
           };
 
       const permissionProfile = resolveLaunchPermissionProfile({

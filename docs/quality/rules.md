@@ -47,3 +47,4 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 - RELEASE-4 verifies the formula on the default branch selected by the clone. The fixture uses both main and stable/tap and rolls back each remote after an apparently successful push.
 - LIVE-4 supplies malformed close responses, missing block lists and transport failures during both cleanup phases. Uncertain cleanup stops only the anchor, keeps private recovery state and reports a generic hint.
 - CLI-5 supplies blank values both ways and checks each combination of permission flags against the diagnostic before any launch.
+- CLI-6 passes both advertised session spellings through the compiled spawn command, checks the selected window and rejects each spelling with a split.

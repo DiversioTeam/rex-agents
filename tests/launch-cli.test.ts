@@ -197,3 +197,22 @@ test("CLI-5 blank launch options and permission conflicts identify only the supp
   }
   assert.deepEqual(error("--write-dir", root, "--read-only").match(/--[a-z-]+/g)?.sort(), ["--read-only","--write-dir"]);
 });
+
+test("CLI-6 spawn routes both advertised session flags and rejects either with a split", t => {
+  const root = mkdtempSync(join(tmpdir(), "session-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "rex");
+  writeFileSync(bin, readFileSync("tests/fixtures/rex.cjs"), { mode: 0o700 });
+  const help = cli(["spawn", "--help"]).stdout;
+  assert.match(help, /--session, -s ID/);
+  for (const flag of ["--session", "-s"]) {
+    const env = { REX_CLI_PATH: bin, AGY_CLI_PATH: bin, REX_AGENTS_STATE_DIR: join(root, flag), LOG: join(root, flag + ".log") };
+    const args = ["spawn", "agy", "--json", flag, "session:chosen"];
+    assert.match(JSON.parse(cli([...args, "--split", "right"], env).stdout).error, /--split.*conflicts/);
+    assert.ok(!existsSync(env.LOG));
+    const out = cli(args, env);
+    assert.equal(out.status, 0, out.stdout);
+    assert.equal(JSON.parse(out.stdout).lease.sessionId, "session:chosen");
+    assert.match(readFileSync(env.LOG, "utf8"), /"window".*"session:chosen"/);
+  }
+});
