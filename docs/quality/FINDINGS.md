@@ -61,3 +61,14 @@ Recaptured top-level and ask help, adapter output, missing binary warnings, empt
 ## PR #31, pass 1
 
 P08 (breaking, F020, SESSION-6). Start an OpenCode request with `--no-wait`, leave its complete marked answer visible, then report a later approval. The first regression run returned `blocked` instead of `completed`. Fixed in 86661b1. The related suites passed 47 tests, including changed PID, incomplete answer, nested terminal and later draft cases.
+
+## PR #31, pass 2
+
+| ID | Severity and flow | Evidence | Resolution | Guard |
+| --- | --- | --- | --- | --- |
+| P09 | Breaking, F018 | A nested CLI launched in another Git checkout could send a child question there. The original test reported a missing rejection. | Fixed in b2ca91d | SESSION-7 |
+| P10 | Breaking, F009 | Append 20 blank lines below an OpenCode approval. The classifier returned ready. | Fixed in 10b65ff | PASTE-5 |
+| P11 | Breaking, F018 | An empty max depth variable rejected a top-level request accepted on main. | Fixed in ff39e18 | SESSION-8 |
+| P12 | Non-breaking, F009 and F020 | A blockquote above an Aider prompt, a different Codex model footer or a later tool in the foreground can withhold delivery or delay recovery. | Deferred to [#32](https://github.com/DiversioTeam/rex-agents/issues/32) pending terminal evidence | PASTE-2, SESSION-6 |
+
+SESSION-6 also exercises an OSC error on a later turn. A complete earlier reply still wins when the original process owns the foreground.

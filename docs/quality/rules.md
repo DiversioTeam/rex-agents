@@ -36,7 +36,7 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 | SESSION-5 | Batch reads and status events only accelerate discovery and waiting. | rex-delivery injects an unsupported batch, empty Lua arrays, unrelated events and split JSON. |
 | DOC-1 | Public recordings show the expected results without private metadata, control payloads or clipping. | docs adds keyboard input, a private session marker and an oversized row to copies in memory. |
 | DOC-2 | The inventory keeps unique stable IDs and covers the public commands. | docs deletes a command name and duplicates an existing feature ID. |
-| SESSION-6 | Read an earlier complete answer even after the peer starts another turn. | orchestration shows a later approval, running turn and draft, then substitutes a PID, mismatched end marker or nested multiplexer. |
+| SESSION-6 | Read an earlier complete answer even after the peer starts another turn. | orchestration shows a later approval, running turn, error and draft, then substitutes a PID, mismatched end marker or nested multiplexer. |
 | PASTE-5 | A padded OpenCode viewport retains approval and busy states. | adapters appends 20 blank or 25 whitespace-only rows after each indicator. |
 | SESSION-7 | A parent request fixes the repository for child delivery. | orchestration starts a child from another Git checkout and checks that no message is sent. |
 | SESSION-8 | An empty depth setting uses the default limit of one. | orchestration exercises an empty variable, an attempted second level, zero, fractional, negative and malformed values. |

@@ -1278,11 +1278,11 @@ test("Screen replies require the original foreground PID and complete request-sp
   assert.equal(pending.replyMarkdown, undefined);
 });
 
-test("SESSION-6 resume a framed answer despite a later approval, running turn or draft", async t => {
+test("SESSION-6 resume a framed answer despite a later approval, running turn, error or draft", async t => {
   const { fake, registry, add, env } = mockConversation(t);
   const { waitForPeerRequest } = await import("../src/core/ask.js");
   const e = env("block:caller");
-  for (const state of ["blocked", "working", "idle", "replaced", "partial", "nested"]) {
+  for (const state of ["blocked", "working", "error", "idle", "replaced", "partial", "nested"]) {
     const target = "block:" + state;
     add("opencode", target, process.cwd());
     const { requestId: id } = await askPeer(fake, registry, { target, prompt: "hello", env: e, noWait: true });
