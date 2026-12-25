@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { requirePrompt } from "./core/prompt.js";
 import { help, validateFlags } from "./help.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -115,19 +116,12 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
 
 function readPromptArg(flags: ParsedFlags, positionalStartIdx: number): string {
   const promptFile = flags.values.get("--prompt-file");
-  if (promptFile) {
-    return readFileSync(promptFile, "utf8").trim();
-  }
+  if (promptFile) return requirePrompt(readFileSync(promptFile, "utf8").trim());
   const rest = flags.positionals.slice(positionalStartIdx);
-  if (rest.length === 1 && rest[0] === "-") {
-    return readFileSync(0, "utf8").trim();
+  if ((rest.length === 1 && rest[0] === "-") || (!rest.length && !process.stdin.isTTY)) {
+    return requirePrompt(readFileSync(0, "utf8").trim());
   }
-  if (rest.length > 0) {
-    return rest.join(" ").trim();
-  }
-  if (!process.stdin.isTTY) {
-    return readFileSync(0, "utf8").trim();
-  }
+  if (rest.length) return requirePrompt(rest.join(" ").trim());
   throw new Error("Missing prompt text (pass inline prompt, --prompt-file <path>, or `-` on stdin)");
 }
 
@@ -827,6 +821,11 @@ async function main(): Promise<void> {
     if (cmd === "spawn") {
       const harnessName = flags.positionals[0];
       if (!harnessName) throw new Error("Usage: rex-agents spawn <harness> [options]");
+      const promptOpt =
+        flags.values.has("--prompt-file") || flags.positionals.length > 1
+          ? readPromptArg(flags, 1)
+          : undefined;
+
       const splitDir = flags.values.get("--split") as "right" | "left" | "above" | "below" | undefined;
       const spawnAlias = flags.values.get("--as") ?? flags.values.get("--alias");
       const rex = getRex();
@@ -849,11 +848,6 @@ async function main(): Promise<void> {
             name: flags.values.get("--window") || (spawnAlias ? `@${normalizeAliasName(spawnAlias)}` : `Peer: ${harnessName}`),
             sessionId: flags.values.get("--session") ?? (isSameLocal ? who.session_id : undefined),
           };
-
-      const promptOpt =
-        flags.values.has("--prompt-file") || flags.positionals.length > 1
-          ? readPromptArg(flags, 1)
-          : undefined;
 
       const permissionProfile = resolveLaunchPermissionProfile({
         readOnly: flags.booleans.has("--read-only"),

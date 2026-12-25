@@ -1,3 +1,4 @@
+import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
@@ -458,6 +459,7 @@ export async function askPeer(
   registry: AdapterRegistry,
   opts: AskOptions,
 ): Promise<AskOutcome> {
+  requirePrompt(opts.prompt);
   const env = opts.env ?? process.env;
   const parent = opts.parentRequestId && /^[a-f0-9]{32}$/.test(opts.parentRequestId)
     ? readRequestRecord(opts.parentRequestId, env) : null;

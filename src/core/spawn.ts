@@ -1,3 +1,4 @@
+import { requirePrompt } from "./prompt.js";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -188,6 +189,7 @@ export async function openPeerPaneInRex(
   registry: AdapterRegistry,
   opts: SpawnOptions,
 ): Promise<OpenedPeerPane> {
+  if (opts.initialPrompt !== undefined) requirePrompt(opts.initialPrompt);
   const env = opts.env ?? process.env;
   const isRemoteServer = Boolean(rex.server);
   const normalizedAlias = opts.alias ? normalizeAliasName(opts.alias) : undefined;
@@ -697,6 +699,7 @@ export async function runHeadlessPeer(
     env?: NodeJS.ProcessEnv;
   },
 ): Promise<HeadlessRunResult> {
+  requirePrompt(opts.prompt);
   const env = opts.env ?? process.env;
   const curDepth = Number(env.REX_AGENTS_DEPTH ?? 0) || 0;
   const maxDepth = Number(env.REX_AGENTS_MAX_DEPTH ?? 1) || 1;

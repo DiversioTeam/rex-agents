@@ -154,3 +154,24 @@ test("CLI-3 explicit writeDir selects scoped permissions in headless SDK and fan
   assert.equal(group.results[0]?.ok, true);
   assert.equal(group.writeDir, process.cwd());
 });
+
+test("CLI-4 empty prompts never launch a peer or send the permission instructions alone", t => {
+  const root = mkdtempSync(join(tmpdir(), "empty-question-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "question");
+  writeFileSync(file, " \r\n");
+  const marker = join(root, "launched");
+  const binary = join(root, "spy");
+  writeFileSync(binary, '#!/bin/sh\ntouch "$MARKER"\necho "irrelevant reply"\n', { mode: 0o700 });
+  for (const args of [
+    ["ask", "new:aider", "--headless", "-"],
+    ["ask", "@existing", "  "],
+    ["spawn", "aider", "--prompt-file", file],
+    ["fanout", "--headless", "--harnesses", "aider", "-"],
+  ]) {
+    const out = cli([...args, "--json"], { MARKER: marker, REX_CLI_PATH: binary, AIDER_CLI_PATH: binary });
+    assert.equal(existsSync(marker), false, args.join(" "));
+    assert.equal(out.status, 1);
+    assert.match(JSON.parse(out.stdout).error, /non-empty prompt/);
+  }
+});

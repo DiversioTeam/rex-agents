@@ -1,3 +1,4 @@
+import { requirePrompt } from "./prompt.js";
 import { checkEffort } from "../adapters/helpers.js";
 import { randomBytes } from "node:crypto";
 import type { AdapterRegistry } from "../adapters/registry.js";
@@ -81,6 +82,7 @@ export async function fanoutPeers(
   registry: AdapterRegistry,
   opts: FanoutOptions,
 ): Promise<FanoutResult> {
+  requirePrompt(opts.prompt);
   const env = opts.env ?? process.env;
   const fanoutId = randomBytes(4).toString("hex");
   const mode = opts.mode ?? "pane";
