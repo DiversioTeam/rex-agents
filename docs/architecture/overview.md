@@ -26,7 +26,7 @@
 
 Discovery uses a fixed `rex do` Lua script with session IDs supplied as JSON on stdin. It combines `session.view`, `session.list_blocks` and read-only `block.method` queries on one connection per session. A failed batch falls back to individual reads. The snapshot can race changes, so delivery rechecks the live process and scope independently. The terminal’s `pwd` is a last report and cannot establish current scope.
 
-For local OSC peers, `rex events --session … --json` can wake a waiting caller on a matching `program_status_changed` event. A bounded timer covers missed events. Only the request ledger, transcript, reply file or marked answer can establish completion. The watcher closes on return. Screen-only adapters retain polling and require a ready editor for a marked answer.
+For local OSC peers, `rex events --session … --json` can wake a waiting caller on a matching `program_status_changed` event. A bounded timer covers missed events. Only the request ledger, transcript, reply file or marked answer can establish completion. The watcher closes on return. Screen-only adapters use polling. A complete request-specific answer from the original foreground process remains readable after a later turn starts. Sending a new question still requires a ready, empty editor.
 
 ## Pane delivery and recovery
 

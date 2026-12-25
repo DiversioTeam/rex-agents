@@ -4,6 +4,8 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Recover an earlier marked answer with `wait` even if a later turn is running or waiting for approval.
+
 - Reject empty questions before starting a worker. Check linked adapter manifests by file identity and wrap terminal help at the available width.
 - Add replayable terminal walkthroughs and a local Rex gate with six concurrent requests to one peer.
 

@@ -938,8 +938,28 @@ function tryExtractRemoteScreenReply(
   return { kind: "truncated" };
 }
 
+// A complete nonce-delimited reply belongs to this request even when the
+// pane has moved on. A replacement process can inherit the same scrollback.
+function recoverLocalScreenReply(
+  rex: RexClient,
+  proc: ReturnType<RexClient["getBlockProcess"]>,
+  record: PeerRequestRecord,
+): LocalRecoveryOutcome | null {
+  if (!record.screenReply || record.isRemoteServer || !record.targetPid ||
+      proc.foreground?.pid !== record.targetPid || hasNestedMultiplexer(proc)) return null;
+  try {
+    const screen = rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 });
+    const answer = extractFramedReply(stripTerminalControls(screen), record.requestId);
+    return answer ? { kind: "completed", fidelity: "screen_advisory", replyMarkdown: answer } : null;
+  } catch {
+    // A transient capture error leaves the request resumable.
+    return null;
+  }
+}
+
 type LocalRecoveryOutcome =
-  | { kind: "completed"; fidelity: "file_drop" | "structured_transcript"; replyMarkdown: string }
+  | { kind: "pending" }
+  | { kind: "completed"; fidelity: "file_drop" | "structured_transcript" | "screen_advisory"; replyMarkdown: string }
   | { kind: "failed"; error: string };
 
 function tryRecoverLocalTranscriptOutcome(
@@ -984,6 +1004,7 @@ function tryRecoverLocalTranscriptOutcome(
           ) ?? txState.matchedReplyError,
       };
     }
+    if (txState.matchedRequestTurnSeen) return { kind: "pending" };
   }
   return null;
 }
@@ -1194,7 +1215,8 @@ async function pollWithStatusWatch(
           return formatStoredOutcome(record, opts.readOnlyMode, opts.redact);
         }
       } else {
-        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact);
+        const recovered = tryRecoverLocalTranscriptOutcome(adapter, record, opts.redact)
+          ?? (!sawRequestInTranscript ? recoverLocalScreenReply(rex, proc, record) : null);
         if (recovered?.kind === "completed") {
           record = {
             ...record,
@@ -1467,25 +1489,12 @@ async function pollWithStatusWatch(
       }
     }
 
-    // A replacement process can inherit the block and its scrollback.
-    if (record.screenReply && !hasNestedMultiplexer(proc) &&
-        (record.targetPid === undefined || proc.foreground?.pid === record.targetPid) &&
-        !sawRequestInTranscript && (isNonOsc || isQuiescent) &&
-        st.rootState !== "working" && st.rootState !== "error" && !st.activeChildTasks.length) {
-      let screen = "";
-      try {
-        screen = stripTerminalControls(rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 262_144 }));
-      } catch {
-        // Capture failures are transient. Keep the original request resumable.
-      }
-      const answer = extractFramedReply(screen, record.requestId);
-      const ui = answer && adapter.classifyScreen(screen);
-      if (answer && ui && ui.state === "ready" && !ui.hasUnsentDraft) {
-        record = await saveRequestRecordAtomic({
-          ...record, status: "completed", fidelity: "screen_advisory", replyMarkdown: answer,
-        }, opts.env);
-        return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
-      }
+    const framed = !sawRequestInTranscript && recoverLocalScreenReply(rex, proc, record);
+    if (framed && framed.kind === "completed") {
+      record = await saveRequestRecordAtomic({
+        ...record, status: "completed", fidelity: framed.fidelity, replyMarkdown: framed.replyMarkdown,
+      }, opts.env);
+      return formatCompletedOutcome(record, opts.readOnlyMode, opts.redact);
     }
 
     if (st.rootState === "error" && isFreshOscError && isQuiescent) {

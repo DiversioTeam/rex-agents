@@ -1277,3 +1277,25 @@ test("Screen replies require the original foreground PID and complete request-sp
   assert.equal(pending.status, "running");
   assert.equal(pending.replyMarkdown, undefined);
 });
+
+test("SESSION-6 resume a framed answer despite a later approval, running turn or draft", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { waitForPeerRequest } = await import("../src/core/ask.js");
+  const e = env("block:caller");
+  for (const state of ["blocked", "working", "idle", "replaced", "partial", "nested"]) {
+    const target = "block:" + state;
+    add("opencode", target, process.cwd());
+    const { requestId: id } = await askPeer(fake, registry, { target, prompt: "hello", env: e, noWait: true });
+    const reject = ["replaced", "partial", "nested"].includes(state);
+    const proc = fake.processes.get(target)!;
+    if (state === "replaced") proc.foreground!.pid++;
+    if (state === "nested") proc.ancestors = [{ name: "herdr", pid: 1 }];
+    fake.statuses.set(target, [{ state: reject ? "blocked" : state, app: "opencode", owner: { pid: proc.foreground!.pid } }]);
+    const screen = `BEGIN-${id}\nfirst answer\nEND-${state === "partial" ? "wrong" : id}\nopencode > later draft`;
+    fake.screens.set(target, screen);
+    const result = await waitForPeerRequest(fake, registry, id, { env: e, waitMs: 1200 });
+    assert.equal(result.status, reject ? "blocked" : "completed", state);
+    assert.equal(result.replyMarkdown, reject ? undefined : "first answer", state);
+    assert.equal(fake.screens.get(target), screen);
+  }
+});
