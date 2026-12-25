@@ -1333,3 +1333,25 @@ test("SESSION-8 empty max depth defaults to one without accepting zero or invali
   assert.equal((await ask("")).status, "delivered");
   await assert.rejects(ask("", "1"), /Refusing nested/);
 });
+
+test("SESSION-9 defer screen recovery while a tool owns the foreground, then resume the same ID", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const { waitForPeerRequest } = await import("../src/core/ask.js");
+  const target = "block:busy";
+  add("opencode", target, process.cwd());
+  const e = env("block:caller");
+  let sends = 0;
+  fake.onSubmit = () => { sends++; };
+  const { requestId } = await askPeer(fake, registry, { target, prompt: "hello", env: e, noWait: true });
+  const original = fake.processes.get(target)!;
+  fake.processes.set(target, { foreground: { name: "tool", pid: process.pid + 1 }, ancestors: [original.foreground!] });
+  fake.screens.set(target, `BEGIN-${requestId}\nanswer\nEND-${requestId}\n`);
+  const pending = await waitForPeerRequest(fake, registry, requestId, { env: e, waitMs: 800 });
+  assert.equal(pending.status, "running");
+  assert.equal(pending.replyMarkdown, undefined);
+  fake.processes.set(target, original);
+  const complete = await waitForPeerRequest(fake, registry, requestId, { env: e, waitMs: 2000 });
+  assert.equal(complete.status, "completed");
+  assert.equal(complete.replyMarkdown, "answer");
+  assert.equal(sends, 1);
+});
