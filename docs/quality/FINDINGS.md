@@ -109,3 +109,39 @@ I14 (breaking, F011, PEER-8). [Ubuntu Node 24](https://github.com/DiversioTeam/r
 ## PR #33, pass 3
 
 I15 (breaking, F009, SESSION-10). Live run 20261225T053636Z-0c2445e7 failed one of six simultaneous requests with a five-second graph mutex timeout. The regression held the lock with a live request ahead of a second caller. The second caller hit the same mutex timeout instead of observing its queue deadline. Fixed in 975b194. Waiting on a live predecessor now uses an atomic snapshot. Granting a turn and pruning stale edges still require the lock. All 28 related tests passed, including the six-caller demo.
+
+## Accounts, pass 1 (2026-12-25)
+
+Other eyes on `740102d`, with invented homes and invented sign-ins: two code reviewers from different model families, one tester who ran the commands, three first-time users. Both reviewers said not to merge. A second model family declined the tester's brief, so one family tested by hand.
+
+| ID | Severity | What was wrong | Who found it | Fixed in | Guarded by |
+| --- | --- | --- | --- | --- | --- |
+| A01 | Breaking | A pane ignored the account the caller's shell was on and started wherever the Rex server was started, while `account` in that shell said otherwise. | Both reviewers | 98742f8 | "a shell that was moved to an account starts its peers there, with the same check" |
+| A02 | Breaking | A key or token in the shell outranks the sign-in at both providers. A peer on a named account kept it, and `account` said "signed in". | Both reviewers, tester | 98742f8 | "a key in the shell never takes the place of the account that was named" |
+| A03 | Breaking | Running `account add` again recorded whoever was signed in by then, and reset the label. | Both reviewers, tester | 98742f8 | "adding a name again never records a sign-in that changed" |
+| A04 | Breaking | `acct use --help` sent the help text through the shell. Its first line ends in `rm NAME]`, and a file of that name was deleted. `--json` output was run too. | Reviewer, tester (ran it) | 98742f8 | "the switch function runs only lines that switch, and survives any folder name" |
+| A05 | Breaking | A fanout started one harness before finding the wrong sign-in on another. | Reviewer | 98742f8 | "a fanout starts nobody when one harness has the wrong sign-in" |
+| A06 | Hurts | The sign-in was not checked again before a prompt went to a running peer. | Both reviewers | 98742f8 | "a prompt is held back when the sign-in changed after the peer started" |
+| A07 | Hurts | A conversation was looked for by an account name that can be forgotten or given to another folder while the peer runs. | Both reviewers | 98742f8 | The running program's own folder is used; covered by the existing process test only |
+| A08 | Hurts | Any text in a sign-in file's number field, an address for one, was recorded and shown. A note written by hand reached the screen unchecked. Labels took unseen characters and a wide "at" sign. | Reviewer, tester | 98742f8 | "only a provider's number is recorded and shown, whatever the files hold", "a name every object has is a name like any other, and odd labels are refused" |
+| A09 | Hurts | Two account commands at once: both said they succeeded, one change was lost in 6 of 20 rounds. | Tester (ran it) | 98742f8 | "two commands at once both keep what they changed" |
+| A10 | Hurts | `rm --harness codex` forgot the whole account. Other options were ignored the same way. | Tester (ran it) | 98742f8 | "which reads the file the harness would read, and says when a shell is on folders without a name" |
+| A11 | Hurts | A note that is a link was replaced by an ordinary file. A link in place of an account's folder had its target's permissions changed. | Tester, reviewer | 98742f8 | "a note that is a link is written where it points, and the link stays", "a link in place of an account's folder or sign-in is refused" |
+| A12 | Minor | `account add constructor` crashed, and `rm constructor` forgot a name that never existed. | Tester (ran it) | 98742f8 | "a name every object has is a name like any other, and odd labels are refused" |
+| A13 | Minor | With the variable naming the usual folder, the file beside the folder was checked instead of the one inside it. | Tester | 98742f8 | "which reads the file the harness would read, …" |
+| A14 | Minor | Words: the help did not say what `list` shows or how to load `acct`; "ANOTHER SIGN-IN (no name)" said neither what it means nor what to do; `list` exited 1 without saying why; "No accounts are named yet" when some were; a note that can't be read was called damaged; `adopt` with nobody signed in said nothing and exited 0. | Three first-time users, tester | 98742f8 | "the screens say what is wrong and what to do about it" |
+| A15 | Minor | Moving a shell to an account without a folder for one harness left that harness on the old account without a word. | Reviewer, tester | 98742f8 | "a switch says which harness it leaves on another account" |
+
+### Left open, on purpose
+
+- The number recorded is the organization's on Claude and the workspace's on Codex, so two people in one of those look the same. rextop reads the same note and computes the same number, so a number for the person needs a new version of the note in both tools. Said in the README, the help and the skill.
+- Pi doesn't say who is signed in. Its launch on a named account says so on stderr and is not refused.
+- A folder can change in the moment between the check and the start. The promise is "checked at the start and again before each prompt", not more.
+- Folders are printed on the user's own screen and in `--json`. They are needed to sign in. Addresses, names and tokens are not.
+- Where the system doesn't show a process's environment (macOS), a peer that a person started by hand on another account is still read from the caller's folder.
+- Not confirmed by anybody: that Claude's recorded number always matches the credential it uses, and that a pane resumed after a Rex restart keeps its account's folder.
+
+### Not reviewed
+
+- `98742f8` is being read by two families now. Nobody but its author has used it yet, and nothing was tried against a real sign-in: every check used invented files.
+
