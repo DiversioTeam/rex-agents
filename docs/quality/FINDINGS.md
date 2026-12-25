@@ -57,3 +57,7 @@ The six-caller test in a5b85e3 checks all answers, turn numbers and the queue af
 ## Peer conversations, pass 3
 
 Recaptured top-level and ask help, adapter output, missing binary warnings, empty lease and alias lists, MCP configuration and invalid model and request ID errors at 39, 76, 144 and 192 columns. Compared all four README recordings with their text examples. No new findings on these surfaces. Shell commands remain copyable and wrap in the terminal. See the [status](../STATUS.md) for live coverage and the PR checks for the exact snapshot.
+
+## PR #31, pass 1
+
+P08 (breaking, F020, SESSION-6). Start an OpenCode request with `--no-wait`, leave its complete marked answer visible, then report a later approval. The first regression run returned `blocked` instead of `completed`. Fixed in 86661b1. The related suites passed 47 tests, including changed PID, incomplete answer, nested terminal and later draft cases.

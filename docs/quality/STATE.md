@@ -6,7 +6,7 @@ The original delivery work merged in [#14](https://github.com/DiversioTeam/rex-a
 
 ## Running
 
-Three peer conversation passes are recorded in [findings](FINDINGS.md). The contributor example, six-caller exercise and four README recordings have run. The final snapshot and review are tracked on the peer conversations PR.
+Three peer conversation passes are recorded in [findings](FINDINGS.md). The contributor example, six-caller exercise and four README recordings have run. Snapshot `20261225T021629Z-5177cd7d` passed on b60eb35. [PR #31](https://github.com/DiversioTeam/rex-agents/pull/31) tracks the review fixes and subsequent snapshots.
 
 ## Next
 
