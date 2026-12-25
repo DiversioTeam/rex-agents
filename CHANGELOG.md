@@ -4,6 +4,9 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Reject empty questions before starting a worker. Check linked adapter manifests by file identity and wrap terminal help at the available width.
+- Add replayable terminal walkthroughs and a local Rex gate with six concurrent requests to one peer.
+
 - Add `adapters --check FILE`, SDK `checkAdapterFile` and a working example with headless and live Rex tests. Support one-shot tools with `interactiveTui: false`. Reject unknown manifest fields, invalid flag arrays, name collisions and malformed JSON replies. Binary overrides require an absolute file path.
 - Exclude nested HERDR panes, check the foreground PID for marked screen replies and persist queue timeouts. Release the delivery queue if initial request storage fails.
 

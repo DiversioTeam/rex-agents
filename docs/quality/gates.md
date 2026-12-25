@@ -1,6 +1,12 @@
 # Quality Gates
 
-## Required Commands
+## One local gate
+
+Run `./scripts/verify.sh` from the checkout after installing dependencies. It checks free space, requires Rex and starts an uncached local-ci snapshot with GitHub reporting disabled. The normal checks include shell and syntax lint, type checking, build, command layout, documentation, package, workflow and offline installation checks. The live demo uses the built CLI and a private Rex session, then verifies six concurrent callers against the same peer. No browser, listening port or model credentials are required. The separate provider gate below uses real accounts.
+
+Confirm the demo passed in the test log. Record the run ID, commit and tree from `local-ci show RUN_ID --json`. Once the branch is pushed, use `local-ci publish RUN_ID` only for the tested commit. There is no staging application in this package. Tagging and releasing are separate owner-approved operations.
+
+## Individual checks
 
 ```bash
 pnpm check
@@ -24,7 +30,7 @@ local-ci run --no-github
 
 ## Adapter smoke test without model credentials
 
-After `pnpm build`, run `REX_AGENTS_LIVE_DEMO=1 node --test dist/tests/demo.test.js` with a local Rex server. Expect two passes and zero skips. This tests the example JSON adapter, the real CLI and two turns in one Rex pane. The offline suite runs only the headless portion. See the [contributor walkthrough](../../CONTRIBUTING.md#start-with-a-working-peer).
+After `pnpm build`, run `REX_AGENTS_LIVE_DEMO=1 node --test dist/tests/demo.test.js` with a local Rex server. Expect two passes and zero skips. This tests the example JSON adapter, the real CLI and two sequential turns followed by six concurrent requests in one Rex pane. The offline suite runs only the headless portion. See the [contributor walkthrough](../../CONTRIBUTING.md#start-with-a-working-peer).
 
 ## Live pane delivery
 
@@ -46,3 +52,12 @@ The Pi viewport check was exercised at 40 columns by 75 rows. In a separate expa
 Use a dedicated Rex session and fresh leases. Build once with `pnpm build`. Run `node scripts/live-roundtrip.mjs LEASE_A LEASE_B` from their owner block and directory, adding further lease IDs to exercise all ordered pairs. Each sender needs permission to run a shell command. The runner checks the child request’s parent ID, sender, target and returned challenge. Never point this at someone’s working session. After a partial paste, inspect the request and leave the draft untouched.
 
 The offline suite covers routing for every pair of built-in IDs, including two instances of one harness. It sends all 36 simulated requests and resumes them in reverse order with multiple replies visible per pane. This checks adapter selection, envelope generation, the request ledger and request-specific answer matching. It cannot demonstrate model behavior, provider authentication or whether a harness permits outbound tool calls.
+
+## README recordings
+
+Run `pnpm build` first. You need Rex, asciinema 3, agg, jq, Bash and DejaVu Sans Mono. Run from the project root. Each command replaces its own recordings in `docs/assets`.
+
+- `node scripts/record-demos.mjs` creates a private Rex session, a temporary config and the demo alias. It exercises the compiled CLI, collects three answers, closes the lease and checks a headless launch.
+- `node scripts/record-demos.mjs --providers` separately spends one real headless request on each of Claude and Codex. Only run with authorized provider accounts and supported high-effort models. This example expects each to answer 429.
+
+The recorder displays scripted commands and captures their real filtered stdout. Progress and diagnostics stay out of the clips. It retains output events only, discards machine metadata and caps pauses at 1.2 seconds. Replay each cast with `asciinema play docs/assets/conversation.cast` or substitute `resume`, `adapter` or `fanout`. Review the GIFs before committing. Run `node --test dist/tests/docs.test.js` after building to exercise the guardrails.

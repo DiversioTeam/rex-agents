@@ -17,7 +17,7 @@ The first test checks the manifest and sends a headless question. The second tes
 REX_AGENTS_LIVE_DEMO=1 node --test dist/tests/demo.test.js
 ```
 
-Expect **two passes, zero skips**. The test uses a private config, state directory and Rex session. It launches one interactive peer, sends a multiline question by alias, then sends a second by block ID with `--no-wait`. It resumes that request with `wait`, checks the original `result` and closes its own lease. See [the test](tests/demo.test.ts) for the exact calls and cleanup. The demo understands Rex bracketed pastes and the local reply markers. It has no ability to initiate a request.
+Expect **two passes, zero skips**. The test uses a private config, state directory and Rex session. It launches one interactive peer, sends a multiline question by alias, then sends a second by block ID with `--no-wait`. It resumes that request with `wait`, checks six concurrent replies, reads the original `result` and closes its own lease. See [the test](tests/demo.test.ts) for the exact calls and cleanup. The demo understands Rex bracketed pastes and the local reply markers. It has no ability to initiate a request.
 
 ## Choose the integration point
 
@@ -176,7 +176,7 @@ After building, run `node scripts/live-roundtrip.mjs LEASE_A LEASE_B [LEASE_C ..
 1. Export your adapter from `src/adapters/<id>.ts` and add it to `BUILTIN_ADAPTERS` in `src/adapters/registry.ts`.
 2. Add a conformance + transcript fixture test in `tests/adapters.test.ts` calling `verifyAdapterConformance(yourAdapter, fixture)` from `../src/sdk.js`.
 3. Update the capability table in `skills/rex-agents/references/adapters.md`.
-4. Run all checks locally:
+4. From a checkout with a running Rex server, run the [complete gate](docs/quality/gates.md) with `./scripts/verify.sh`. For the offline subset run
 
 ```bash
 pnpm install --frozen-lockfile --ignore-scripts

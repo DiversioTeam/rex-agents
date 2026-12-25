@@ -18,3 +18,21 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 - CLI-3 tests the output tool against parent paths, hard links, symlinks, directory replacement, disabled tools and permission conflicts.
 - PEER-1 through PEER-5 cover empty replies, sibling worktree ownership, pending transcripts, blocked startup and early permission guidance in `peer-requests` and `orchestration`.
 - RELEASE-1 and RELEASE-2 rehearse tagging and manual recovery, and exercise a simulated mismatch after publishing to an isolated Git remote.
+
+## Peer conversations and documentation
+
+| Rule | What must hold | Automated check and planted failure |
+| --- | --- | --- |
+| CLI-4 | An empty question cannot launch a worker or send policy prose alone. | launch-cli supplies blank stdin, text and file input to a marker executable. |
+| TERM-1 | Help descriptions and built-in adapter fields fit narrow and wide terminals. | terminal invokes the compiled CLI at 39, 76, 144 and 192 columns with long flags. |
+| TERM-2 | Command descriptions share one alignment column. | terminal mixes a wrapped doctor summary with the shorter hosts summary at 76 columns. |
+| ADAPTER-1 | A manifest must describe a usable launch mode with unambiguous names and typed options. | manifest supplies invalid flag arrays, alias collisions, no interactive mode, an executable spy, a directory and writable JSON. |
+| ADAPTER-2 | JSON outputs need an explicit nonempty answer and successful exit. | manifest feeds broken JSON, missing keys, blank answers and a nonzero exit. |
+| ADAPTER-3 | Checking a linked installation must recognize the same file. | manifest checks both paths, then adds a different file with a duplicate ID. |
+| SESSION-1 | Nested consultations must keep their recipient, depth, scope and read-only limits. | orchestration replaces the caller, raises depth, attempts a cycle and changes the pinned process. |
+| SESSION-2 | Match an answer to its request and foreground process. | orchestration resumes 36 requests in reverse order, changes the PID and supplies incomplete and mismatched markers. |
+| SESSION-3 | Losing the ledger or timing out cannot strand a queued request. | orchestration blocks the ledger directory with a file and reserves an earlier live edge. |
+| SESSION-4 | Multiplexer focus cannot identify a receiver. | orchestration places an idle Codex report under a HERDR ancestor, including a renamed wrapper. |
+| SESSION-5 | Batch reads and status events only accelerate discovery and waiting. | rex-delivery injects an unsupported batch, empty Lua arrays, unrelated events and split JSON. |
+| DOC-1 | Public recordings show the expected results without private metadata, control payloads or clipping. | docs adds keyboard input, a private session marker and an oversized row to copies in memory. |
+| DOC-2 | The inventory keeps unique stable IDs and covers the public commands. | docs deletes a command name and duplicates an existing feature ID. |
