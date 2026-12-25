@@ -1320,3 +1320,14 @@ test("SESSION-7 a child cannot change repository by starting in another director
     noWait: true, parentRequestId: first.requestId }), /parent.*repository/i);
   assert.equal(sent, false);
 });
+
+test("SESSION-8 empty max depth defaults to one without accepting zero or invalid limits", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const target = "block:depth";
+  add("aider", target, process.cwd());
+  const ask = (limit: string, depth = "0") => askPeer(fake, registry, { target, prompt: "hello", noWait: true,
+    env: { ...env("block:caller"), REX_AGENTS_MAX_DEPTH: limit, REX_AGENTS_DEPTH: depth } });
+  for (const bad of ["0", "-1", "abc", "1.5"]) await assert.rejects(ask(bad), /positive integer/);
+  assert.equal((await ask("")).status, "delivered");
+  await assert.rejects(ask("", "1"), /Refusing nested/);
+});

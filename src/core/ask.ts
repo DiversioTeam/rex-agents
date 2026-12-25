@@ -179,7 +179,7 @@ export function buildPeerRequestEnvelope(opts: {
 
 function parseDepthAndChain(env: NodeJS.ProcessEnv): { depth: number; maxDepth: number; chain: string[] } {
   const depth = Number(env.REX_AGENTS_DEPTH ?? 0);
-  const maxDepth = Number(env.REX_AGENTS_MAX_DEPTH ?? 1);
+  const maxDepth = Number(env.REX_AGENTS_MAX_DEPTH?.trim() || 1);
   const chain = (env.REX_AGENTS_CHAIN ?? "")
     .split(",")
     .map((s) => s.trim())

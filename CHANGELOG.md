@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Restore the default depth of one for an empty `REX_AGENTS_MAX_DEPTH`. Explicit zero and invalid numeric limits remain errors.
 - Keep nested consultations in the original recipient’s repository, including after a directory change.
 - Keep approval and busy indicators visible to the OpenCode delivery check on tall terminals.
 - Recover an earlier marked answer with `wait` even if a later turn is running or waiting for approval.
