@@ -29,7 +29,7 @@ const topics: Record<string, Topic> = {
     summary: "Read recent turns without sending input.", example: 'peek @reviewer --turns 4 --search "tests|risk"',
     details: "Defaults to six turns. Local screen fallback requires --allow-screen. Remote captures are advisory." },
   ask: { usage: "ask <target|new:harness> <question|->", flags: prompt + " " + mode + " " + sessions +
-      " --model --no-wait --wait-idle --max-depth --allow-privileged-target " + raw,
+      " --model --no-wait --wait-idle --parent --lease-id --max-depth --allow-privileged-target " + raw,
     summary: "Ask a running peer or start a new one for a question.",
     example: 'ask new:claude --headless --read-only --cwd . --model sonnet "Review the tests"',
     details: [
@@ -142,6 +142,8 @@ const options: Record<string, [string, string]> = {
   "--keep": ["--keep", "Preserve successful new panes after the reply."],
   "--no-wait": ["--no-wait", "Return after pane delivery. Resume with wait."],
   "--prompt-file": ["--prompt-file PATH", "Read the question from a file. Use positional - for stdin."],
+  "--parent": ["--parent REQUEST", "Continue a local peer request as its recipient. Inherits its depth and read-only limits."],
+  "--lease-id": ["--lease-id ID", "Pin an exact local block and process to its launch directory when Rex cannot see its cwd."],
   "--max-depth": ["--max-depth N", "Set the recursion limit. Default 1 unless configured."],
   "--allow-privileged-target": ["--allow-privileged-target", "Allow actions on a privileged, unleased target."],
   "--as": ["--as, --alias @NAME", "Bind a server-scoped alias when ready."],

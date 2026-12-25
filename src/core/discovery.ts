@@ -1,10 +1,11 @@
 import { posix as posixPath } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
-import { isShellProcessName } from "../adapters/helpers.js";
+import { hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
 import type { BlockInspectionSnapshot, HarnessCapabilities, TranscriptRef } from "../adapters/types.js";
 import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree, type EvaluatedStatusTree } from "../rex/osc.js";
 import {
+  getProcessStartSignature,
   listActiveLeases,
   listPaneAliases,
   normalizeAliasName,
@@ -120,6 +121,7 @@ export interface DiscoverOptions {
   allowSiblingWorktrees?: boolean;
   /** Only this registered lease can be considered from a sibling checkout. */
   siblingAlias?: string;
+  pinnedLease?: { blockId: string; leaseId: string };
   includeSelf?: boolean;
   resolveScreenUuid?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -189,12 +191,13 @@ export function discoverAgents(
   const agents: DiscoveredAgentPane[] = [];
 
   for (const sess of targetSessions) {
+    const batch = rex.discoverSession?.(sess.session_id);
     let activeWinId: string | undefined;
     const focusedBlockIds = new Set<string>();
     const winLabelById = new Map<string, string>();
 
     try {
-      const inspected = rex.inspectSession(sess.session_id);
+      const inspected = batch?.view ?? rex.inspectSession(sess.session_id);
       activeWinId = inspected.active_window_id;
       for (const w of inspected.windows ?? []) {
         winLabelById.set(w.window_id, sanitizeSingleLine(w.label, 120));
@@ -208,7 +211,7 @@ export function discoverAgents(
       }
     }
 
-    for (const blk of rex.listBlocks(sess.session_id)) {
+    for (const blk of batch?.blocks ?? rex.listBlocks(sess.session_id)) {
       if (blk.creator_name && !blk.creator_name.includes("terminal")) continue;
       const blockHostId = blk.host_id || who.host_id;
       const isForeignHost = isEffectivelyRemote || blockHostId !== who.host_id;
@@ -218,10 +221,11 @@ export function discoverAgents(
       let resumeRecords;
       let rawTitle = "";
       try {
-        proc = rex.getBlockProcess(blk.block_id);
-        statusRecords = rex.getBlockProgramStatus(blk.block_id);
-        resumeRecords = rex.getBlockResumeRecords(blk.block_id);
-        rawTitle = rex.getBlockTitle(blk.block_id);
+        const pane = batch?.terminals.get(blk.block_id);
+        proc = pane?.process ?? rex.getBlockProcess(blk.block_id);
+        statusRecords = pane?.status ?? rex.getBlockProgramStatus(blk.block_id);
+        resumeRecords = pane?.resume ?? rex.getBlockResumeRecords(blk.block_id);
+        rawTitle = pane?.title ?? rex.getBlockTitle(blk.block_id);
       } catch {
         continue;
       }
@@ -247,6 +251,9 @@ export function discoverAgents(
         continue;
       }
 
+      // Rex addresses the outer TTY. A nested host can change inner focus
+      // without changing the outer PID or the visible agent's OSC records.
+      if (hasNestedMultiplexer(proc)) continue;
       const snapshot: BlockInspectionSnapshot = {
         blockId: blk.block_id,
         hostId: blockHostId,
@@ -263,6 +270,7 @@ export function discoverAgents(
       let matchedAdapter = undefined;
       let detected = null;
       for (const adapter of registry.list()) {
+        if (!adapter.capabilities.interactiveTui) continue;
         const d = adapter.detectProcess(snapshot);
         if (d) {
           matchedAdapter = adapter;
@@ -289,7 +297,17 @@ export function discoverAgents(
           : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
       // Scope authorization MUST rely on the matched live harness process's cwd, never a stale
       // saved resume record whose directory may no longer reflect where the worker is running.
-      const liveCwd = (harnessEntry?.cwd || "").trim();
+      const pin = opts.pinnedLease;
+      const pinned = pin && pin.blockId === blk.block_id && !isForeignHost
+        ? leaseByBlock.get(blk.block_id) : undefined;
+      // Only an explicit process pin can opt into launch-directory scope.
+      // askPeer validates the lease and live PID again before paste and Enter.
+      const launchCwd = pinned && pinned.leaseId === pin?.leaseId && pinned.status === "active" &&
+        pinned.spawnedPid === detected.harnessPid && pinned.harness === matchedAdapter.id &&
+        pinned.hostId === blockHostId && pinned.sessionId === sess.session_id &&
+        pinned.spawnedStartSig && pinned.spawnedStartSig !== "alive" &&
+        getProcessStartSignature(detected.harnessPid) === pinned.spawnedStartSig ? pinned.cwd : "";
+      const liveCwd = (harnessEntry?.cwd || "").trim() || launchCwd;
       const paneCwd =
         liveCwd ||
         resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd ||
@@ -357,13 +375,22 @@ export function discoverAgents(
         statusTree.rootState === "none" ? "unknown" : statusTree.rootState;
       if (statusTree.isBlocked) derivedState = "blocked";
 
+      let screenReady = false;
+      if (!statusRecords.length && (matchedAdapter.capabilities.osc7501Support === "none" ||
+          matchedAdapter.capabilities.screenWhenNoStatus)) {
+        try {
+          const ui = matchedAdapter.classifyScreen(rex.captureBlock(blk.block_id, { trim: true, maxChars: 6000 }));
+          screenReady = ui.state === "ready" && !ui.hasUnsentDraft;
+        } catch {
+          // A missing screen is never evidence of readiness.
+        }
+      }
       const isReadyToReceive =
         blockHostId === who.host_id &&
         !detected.isRemoteSsh &&
         detected.isForegroundItself &&
         !statusTree.isBlocked &&
-        (statusTree.isResting ||
-          (matchedAdapter.capabilities.osc7501Support === "none" && derivedState === "unknown"));
+        (statusTree.isResting || screenReady);
 
       if (opts.idleOnly && !isReadyToReceive) continue;
 

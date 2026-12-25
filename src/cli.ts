@@ -50,7 +50,7 @@ const VALUE_FLAGS = new Set([
   "--effort",
   "--write-dir",
   "--mode",
-  "--max-depth",
+  "--max-depth", "--parent", "--lease-id",
   "--session-id",
   "--transcript",
   "--host",
@@ -201,7 +201,7 @@ async function main(): Promise<void> {
     }
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
-      const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--allow-privileged-target"]
+      const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--parent", "--lease-id", "--allow-privileged-target"]
         : ["--model", "--effort", "--write-dir", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
@@ -802,6 +802,8 @@ async function main(): Promise<void> {
         waitIdleMs: parseSecondsToMs(flags.values.get("--wait-idle"), 120_000),
         waitReplyMs: waitMs,
         noWait: flags.booleans.has("--no-wait"),
+        parentRequestId: flags.values.get("--parent"),
+        leaseId: flags.values.get("--lease-id"),
         maxDepth: flags.values.get("--max-depth") ? Number(flags.values.get("--max-depth")) : undefined,
         sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? "all",
         redact,

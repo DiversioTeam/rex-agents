@@ -255,3 +255,51 @@ test("PASTE-2 Pi counts characters on single-line paste badges", async () => {
     harness: "pi", text: text + "x", before: "", capture, recheck: capture, timeoutMs: 0,
   }), /Could not verify/);
 });
+
+test("Native session batch passes IDs only via stdin and falls back on older Rex", t => {
+  const { client, calls } = stubRex(t, "batch");
+  const batch = client.discoverSession(sessionId)!;
+  assert.equal(batch.view.session_id, sessionId);
+  assert.deepEqual(batch.terminals.get(blockId)?.status, []);
+  assert.deepEqual(batch.terminals.get(blockId)?.resume, []);
+  assert.deepEqual(batch.terminals.get(blockId)?.process.ancestors, []);
+  const [call] = calls();
+  assert.equal(call!.args[0], "do");
+  assert.ok(!call!.args.join(" ").includes(sessionId));
+  assert.deepEqual(JSON.parse(call!.input), { session_id: sessionId });
+  assert.equal(stubRex(t).client.discoverSession(sessionId), undefined);
+});
+
+test("Status watcher filters unrelated events, handles split lines and closes", async t => {
+  const { client } = stubRex(t, "stream");
+  const watch = client.watchStatus(sessionId, blockId);
+  t.after(() => watch.close());
+  const start = Date.now();
+  await watch.wait(4000);
+  assert.ok(Date.now() - start >= 75 && Date.now() - start < 3900);
+  watch.close();
+  await watch.wait(100);
+});
+
+test("Only complete, distinct lines can frame a local screen answer", async () => {
+  const { extractFramedReply } = await import("../src/core/ask.js");
+  const id = "a".repeat(32);
+  const first = "BEGIN-" + id;
+  const last = "END-" + id;
+  assert.equal(extractFramedReply("• " + first + "\n  answer\n  " + last, id), "answer");
+  for (const raw of [first, last, first + " then " + last, first + "\n" + last,
+    first + "\npartial\n" + last + " continued", first + "\nanswer\n" + last + "\n" + first]) {
+    assert.equal(extractFramedReply(raw, id), null);
+  }
+});
+
+test("Codex wide layout accepts only a complete chip above the model footer", async () => {
+  const text = "hello".repeat(220);
+  const screen = "────────\n› old\n────────\n› [Pasted Content 1100 chars]\n\n  GPT-6.3-Astra high · ~\n   ⚠ warnings";
+  const capture = () => screen;
+  const opts = { harness: "codex", text, before: "› ", capture, recheck: capture, timeoutMs: 0 };
+  await confirmPaste(opts);
+  for (const edit of [screen.replace("1100", "1099"), screen.replace("chars]", "chars] edit"), screen + "\n› "]) {
+    await assert.rejects(confirmPaste({ ...opts, capture: () => edit }), /verify/);
+  }
+});
