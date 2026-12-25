@@ -77,6 +77,8 @@ export interface ShareReport {
   diverged: string[];
   /** Not in the usual folder, so there is nothing to link yet. */
   absent: string[];
+  /** With `dry`: what a real run would link. Never counted as shared. */
+  proposed: string[];
 }
 
 const RECORD = ".rex-agents-shared.json";
@@ -123,6 +125,15 @@ function leadsTo(path: string, target: string): boolean {
   }
 }
 
+/** Makes a folder that another launch may be making at this moment. */
+function makeFolder(path: string): void {
+  try {
+    mkdirSync(path, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST" || !isFolder(path)) throw err;
+  }
+}
+
 function isFolder(path: string): boolean {
   try {
     return statSync(path).isDirectory();
@@ -136,7 +147,7 @@ function isFolder(path: string): boolean {
  * a file or folder of the account's own stays, and is reported. With `dry` nothing is changed at all.
  */
 export function shareFolder(harness: string, hub: string, home: string, opts: { dry?: boolean } = {}): ShareReport {
-  const report: ShareReport = { harness, hub, home, shared: [], made: [], own: [], diverged: [], absent: [] };
+  const report: ShareReport = { harness, hub, home, shared: [], made: [], own: [], diverged: [], absent: [], proposed: [] };
   const names = SHARED[harness] ?? [];
   // Without the usual folder there is nothing to share with, and without the account's there is nowhere to link.
   if (names.length === 0 || !isFolder(hub) || !isFolder(home) || real(hub) === real(home)) return report;
@@ -146,35 +157,49 @@ export function shareFolder(harness: string, hub: string, home: string, opts: { 
     const link = join(home, one.name);
     const there = kind(link);
     if (there === "link") {
-      if (leadsTo(link, target)) report.shared.push(one.name);
-      else report.own.push(one.name);
+      if (!leadsTo(link, target)) {
+        report.own.push(one.name);
+        continue;
+      }
+      // A folder that went missing from the usual folder, as after an upgrade that renamed it, is made again:
+      // a link to nowhere shares nothing, and a harness can't make a folder through one.
+      if (one.dir && kind(target) === "none") {
+        if (opts.dry) {
+          report.proposed.push(one.name);
+          continue;
+        }
+        makeFolder(target);
+      }
+      report.shared.push(one.name);
       continue;
     }
     if (there === "real") {
       (before.includes(one.name) ? report.diverged : report.own).push(one.name);
       continue;
     }
-    if (kind(target) === "none") {
-      if (!one.dir) {
-        report.absent.push(one.name);
-        continue;
-      }
-      if (!opts.dry) mkdirSync(target, { mode: 0o700 });
+    if (kind(target) === "none" && !one.dir) {
+      report.absent.push(one.name);
+      continue;
     }
-    if (!opts.dry) {
-      try {
-        symlinkSync(target, link);
-      } catch (err) {
-        // Two launches at once: the other one made it. Anything else is said by whoever called.
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST" || !leadsTo(link, target)) throw err;
-      }
+    if (opts.dry) {
+      // What would be linked is not linked: a screen that reads this must not call it shared.
+      report.proposed.push(one.name);
+      continue;
+    }
+    if (kind(target) === "none") makeFolder(target);
+    try {
+      symlinkSync(target, link);
+    } catch (err) {
+      // Two launches at once: the other one made it. Anything else is said by whoever called.
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || !leadsTo(link, target)) throw err;
     }
     report.shared.push(one.name);
     report.made.push(one.name);
   }
-  if (!opts.dry && (report.made.length > 0 || before.some((name) => !report.shared.includes(name) && !report.diverged.includes(name)))) {
-    // What was linked once and is its own now stays on the record: that is how "written over" is told from "its own".
-    record(home, [...report.shared.filter((name) => before.includes(name) || report.made.includes(name)), ...report.diverged]);
+  if (!opts.dry && report.made.length > 0) {
+    // Read again just before writing: another launch may have linked other names meanwhile, and its record must
+    // not be lost. What was linked once stays on the record: that is how "written over" is told from "its own".
+    record(home, [...recorded(home), ...before, ...report.made]);
   }
   return report;
 }
@@ -188,18 +213,36 @@ export function mendShare(harness: string, hub: string, home: string): { mended:
   for (const name of shareFolder(harness, hub, home, { dry: true }).diverged) {
     const mine = join(home, name);
     const theirs = join(hub, name);
-    let same = false;
-    try {
-      same = statSync(mine).isFile() && statSync(theirs).isFile() && readFileSync(mine).equals(readFileSync(theirs));
-    } catch {
-      same = false;
-    }
-    if (!same) {
+    const same = (path: string): boolean => {
+      try {
+        return statSync(path).isFile() && statSync(theirs).isFile() && readFileSync(path).equals(readFileSync(theirs));
+      } catch {
+        return false;
+      }
+    };
+    // The usual entry must be a file of its own, and another file than this one. Where the usual one is a link,
+    // it may lead back here: then the two "agree" because they are one file, and removing it removes the only copy.
+    if (kind(theirs) !== "real" || real(mine) === real(theirs) || !same(mine)) {
       out.differs.push(name);
       continue;
     }
-    rmSync(mine);
-    symlinkSync(theirs, mine);
+    // Set aside first, then link, then look again at what was set aside. A program that saved in between wrote
+    // into the file that was set aside: then it no longer agrees, and it is put back as it is.
+    const aside = `${mine}.rex-agents-${randomBytes(4).toString("hex")}`;
+    renameSync(mine, aside);
+    try {
+      symlinkSync(theirs, mine);
+    } catch (err) {
+      renameSync(aside, mine);
+      throw err;
+    }
+    if (!same(aside)) {
+      rmSync(mine);
+      renameSync(aside, mine);
+      out.differs.push(name);
+      continue;
+    }
+    rmSync(aside);
     out.mended.push(name);
   }
   return out;
@@ -211,12 +254,24 @@ function plain(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
-/** A server that carries a key of its own is not copied: a key belongs where somebody put it. */
+const SHAPED_LIKE_A_KEY = /(^|[=:\s])(sk|pk|rk|rt|at|hf|key|tok|token|secret|bearer|ghp|gho|ghs|ghu|github_pat|glpat|xox[a-z])[-_][A-Za-z0-9]|eyJ[A-Za-z0-9_-]{8,}/i;
+
+/**
+ * Only a server that can be seen to carry nothing of its own is copied: a command and plain words, or a plain
+ * address. Anything set for it (`env`, `headers`), an address with a name, a password or a question mark in it,
+ * or a word that names or looks like a key is somebody's own: it stays where they put it.
+ */
 function carriesKey(server: Record<string, unknown>): boolean {
-  if (Object.keys(plain(server.headers)).length > 0) return true;
-  if (Object.keys(plain(server.env)).some((name) => SECRET_NAME.test(name))) return true;
-  const url = typeof server.url === "string" ? server.url : "";
-  return /^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i.test(url) || url.includes("?");
+  if (Object.keys(plain(server.headers)).length > 0 || Object.keys(plain(server.env)).length > 0) return true;
+  const words = [server.command, server.url, ...(Array.isArray(server.args) ? server.args : [])];
+  for (const word of words) {
+    if (word === undefined || word === null) continue;
+    if (typeof word !== "string") return true;
+    if (SECRET_NAME.test(word) || SHAPED_LIKE_A_KEY.test(word)) return true;
+    if (/^[a-z][a-z0-9+.-]*:\/\/[^/]*@/i.test(word) || (/^[a-z][a-z0-9+.-]*:\/\//i.test(word) && word.includes("?"))) return true;
+  }
+  // Anything else a server says about itself that this version doesn't know may be a way to sign in.
+  return Object.keys(server).some((key) => !["type", "command", "args", "url"].includes(key));
 }
 
 export interface Seeded {
@@ -286,7 +341,7 @@ export function signInSettings(harness: string, folder: string, keys: readonly s
       if (settings[key] !== undefined && settings[key] !== null && settings[key] !== "") found.push(key);
     }
     for (const name of Object.keys(plain(settings.env))) {
-      if (keys.includes(name) || name === "ANTHROPIC_BASE_URL") found.push(`env.${name}`);
+      if (keys.includes(name)) found.push(`env.${name}`);
     }
   }
   if (harness === "codex") {
@@ -299,7 +354,7 @@ export function signInSettings(harness: string, folder: string, keys: readonly s
     // Only what stands before the first table is a setting of Codex as a whole.
     for (const line of text.split(/\r?\n/)) {
       if (/^\s*\[/.test(line)) break;
-      const match = /^\s*([A-Za-z0-9_-]+)\s*=\s*(.*?)\s*(#.*)?$/.exec(line);
+      const match = /^\s*["']?([A-Za-z0-9_-]+)["']?\s*=\s*(.*?)\s*(#.*)?$/.exec(line);
       if (!match) continue;
       const [, key, value] = match;
       if (key === "model_provider" && !/^["']openai["']$/.test(value!)) found.push(key);
@@ -315,4 +370,15 @@ export function sharesConversations(harness: string, hub: string, home: string):
   if (!name) return false;
   if (real(hub) === real(home)) return true;
   return existsSync(join(home, name)) && real(join(home, name)) === real(join(hub, name));
+}
+
+/**
+ * The same for an account's own folder, and for what its next start would link into it: settings it doesn't have
+ * yet come from the usual folder at that start, so they count before the start and not after it.
+ */
+export function signInSettingsFor(harness: string, home: string, hub: string, keys: readonly string[]): string[] {
+  const name = harness === "codex" ? "config.toml" : "settings.json";
+  const own = signInSettings(harness, home, keys);
+  const coming = real(home) !== real(hub) && kind(join(home, name)) === "none" && (SHARED[harness] ?? []).some((one) => one.name === name) ? signInSettings(harness, hub, keys) : [];
+  return [...new Set([...own, ...coming])];
 }

@@ -41,7 +41,8 @@ class FakeRex {
   listBlocks(): RexBlockSummary[] { return this.blocks.filter((one) => !this.closedBlocks.includes(one.block_id)); }
   getBlockProcess(blockId: string): RexBlockProcess { return this.processes.get(blockId) ?? {}; }
   getBlockProgramStatus(blockId: string): Osc7501Record[] { return this.statuses.get(blockId) ?? []; }
-  getBlockResumeRecords(): RexResumeRecord[] { return []; }
+  resumes = new Map<string, RexResumeRecord[]>();
+  getBlockResumeRecords(blockId: string): RexResumeRecord[] { return this.resumes.get(blockId) ?? []; }
   getBlockTitle(): string { return ""; }
   getBlockModes(): RexBlockModes { return { screen: "primary" } as RexBlockModes; }
   captureBlock(blockId: string): string { return this.screens.get(blockId) ?? ""; }
@@ -131,8 +132,10 @@ async function world(opts: { leased?: boolean } = {}): Promise<World> {
     return child.pid!;
   };
   // What a harness that found the conversation looks like: its program runs and waits for a prompt.
-  fake.onOpen = (block) => {
+  fake.onOpen = (block, command) => {
     const pid = stand();
+    // Claude tells the terminal itself which conversation it runs.
+    fake.resumes.set(block, [{ program: "claude", rule: "claude", command: ["claude", "--resume", command[command.indexOf("--session-id") + 1]!] }] as RexResumeRecord[]);
     fake.processes.set(block, { foreground: { pid, name: "claude", cwd } });
     fake.statuses.set(block, [{ state: "idle", app: "claude-code", owner: { pid } }] as Osc7501Record[]);
     fake.screens.set(block, "❯ Fix the billing webhook\n● Done.\n❯ \n");
@@ -209,7 +212,7 @@ test("a move that can't be proven safe opens nothing", async (t) => {
   };
   await refused("somebody else is signed in on the account it would move to",
     (w) => writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } })),
-    /signed in as an account without a name, not as the one recorded\. Nothing was changed/);
+    /signed in as an account without a name, not as the one recorded\. Nothing was changed\. Sign in there with the right account/);
   await refused("nobody is signed in there", (w) => rmSync(join(w.personal, ".claude.json")), /Nobody is signed in to claude for "personal"/);
   await refused("no such account", () => {}, /No claude account named "holiday".*Nothing was changed/, { account: "holiday" });
   await refused("it is already there", () => {}, /already on "company"\. Nothing was changed/, { account: "company" });
@@ -254,7 +257,7 @@ test("when the copy does not come up, the pane it came from is not touched", asy
       w.fake.processes.set(block, { last_exit: 1 } as RexBlockProcess);
       w.fake.screens.set(block, "No conversation found with session ID\n");
     };
-    await assert.rejects(w.move(), /could not be opened on "personal".*The pane it was moving from was not touched, and its conversation is as it was\./s);
+    await assert.rejects(w.move(), /could not be opened on "personal": Spawned Claude Code pane \(block:new1\) exited immediately with status 1\. The pane it was moving from was not touched\. The new tab block:new1 is closed\./);
     assert.deepEqual(w.fake.closedBlocks, ["block:new1"], "only the new pane is closed");
     assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
     assert.equal(readAccountBinding("block:new1", w.env).state, "none");
@@ -391,7 +394,7 @@ test("an agent moves its own conversation only where the person allowed it, and 
     setTakesOver("company", true, w.env);
     assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "company", cli: recorder(w.env.HOME!), env: w.env }), /already on "company"/);
     writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
-    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }), /not as the one recorded\. Nothing was changed/);
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }), /not as the one recorded\. Nothing was changed\./);
     assert.equal(existsSync(join(w.env.HOME!, "waiter.json")), false);
   });
 
@@ -469,5 +472,98 @@ test("an agent moves its own conversation only where the person allowed it, and 
     const w = await own();
     await assert.rejects(moveToAccount(w.rex, w.registry, { target: "block:work", account: "personal", env: w.env }), /own pane/);
     assert.equal(w.fake.opened.length, 0);
+  });
+});
+
+test("what the review of the move found stays found", async (t) => {
+  await t.test("a tab that is up and shows no sign of the conversation is handed nothing", async () => {
+    const w = await world({ leased: true });
+    const up = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      up(block, command);
+      // It runs and waits for a prompt, and says nothing about which conversation it holds.
+      w.fake.resumes.delete(block);
+    };
+    const moved = await w.move();
+    assert.equal(moved.verified, false);
+    assert.match(moved.oldPaneNote!, /nothing shows that it holds the conversation, so nothing was handed over to it\. Look at block:new1/);
+    assert.deepEqual(moved.to.aliases, []);
+    assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
+    assert.deepEqual(w.fake.closedBlocks, [], "neither pane is closed: a person looks");
+  });
+  await t.test("a conversation known only from the screen is not moved", async () => {
+    const w = await world({ leased: true });
+    const registry = new AdapterRegistry(w.registry.list().map((one) => ({ ...one, resolveTranscript: () => ({ adapterId: one.id, status: "ready" as const, confidence: "exact" as const, evidence: "tui_footer_thread_uuid", sessionId: OLD, path: w.talk }) })));
+    await assert.rejects(moveToAccount(w.rex, registry, { target: "@billing", account: "personal", env: w.env }), /known only from what its screen shows, and a screen can show another conversation's id\. Nothing was changed/);
+    assert.equal(w.fake.opened.length, 0);
+  });
+  await t.test("the account it moves to is looked at again before anything is handed over", async () => {
+    const w = await world({ leased: true });
+    const up = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      up(block, command);
+      writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
+    };
+    await assert.rejects(w.move(), /The sign-in or the settings of "personal" changed while the copy was opening\. The pane it was moving from was not touched\. The new tab block:new1 is closed/);
+    assert.deepEqual(w.fake.closedBlocks, ["block:new1"]);
+    assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
+  });
+  await t.test("another program in the new tab than the one that was started is not the copy", async () => {
+    const w = await world({ leased: true });
+    const up = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      up(block, command);
+      setTimeout(() => {
+        const pid = w.stand();
+        w.fake.processes.set(block, { foreground: { pid, name: "claude", cwd: w.cwd } });
+        w.fake.statuses.set(block, [{ state: "idle", app: "claude-code", owner: { pid } }] as Osc7501Record[]);
+      }, 700);
+    };
+    await assert.rejects(w.move({ settleMs: 1200 }), /Another program runs in the new tab than the one that was started there/);
+    assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
+  });
+  await t.test("a pane restarted by hand is a person's: its old lease and record say nothing about it", async () => {
+    const w = await world();
+    const other = w.stand();
+    // The lease and the record are about a program that is gone. Another one runs in the pane now.
+    const { leaseId } = await createPreSpawnLease({ hostId: "host-local", serverInstanceId: "instance-1", sessionId: "session:1", harness: "claude", cwd: w.cwd, ephemeral: false, account: "company", ownerBlockId: "block:caller", permissionProfile: "dangerous" }, w.env);
+    await updateLease(leaseId, { status: "active", blockId: "block:work", spawnedPid: other, spawnedStartSig: getProcessStartSignature(other) }, w.env);
+    writeAccountBinding({ blockId: "block:work", harness: "claude", account: "personal", folder: w.personal, usual: false, identity: "org-personal", unchecked: false, pid: other }, w.env);
+    const moved = await w.move();
+    // Not "already on personal" because of a record about another program, and not closed because of its lease.
+    assert.equal(moved.oldPane, "left_open");
+    assert.match(moved.oldPaneNote!, /A person started it/);
+    assert.deepEqual(w.fake.closedBlocks, []);
+    // And none of the old program's permissions: the copy starts with the usual ones.
+    assert.equal(w.fake.opened[0]!.command.some((word) => /dangerous|bypass/i.test(word)), false, w.fake.opened[0]!.command.join(" "));
+  });
+  await t.test("a Claude pane that works elsewhere than where its conversation is kept is not moved", async () => {
+    const w = await world({ leased: true });
+    const elsewhere = mkdtempSync(join(tmpdir(), "rex-agents-move-elsewhere-"));
+    made.push(elsewhere);
+    w.fake.processes.set("block:work", { foreground: { pid: process.pid, name: "claude", cwd: elsewhere } });
+    await assert.rejects(w.move({ allowCrossRepo: true }), /That pane works in .*rex-agents-move-elsewhere-.*, and its conversation is kept for .*Claude would not find it from there\. Nothing was changed/);
+    assert.equal(w.fake.opened.length, 0);
+  });
+  await t.test("a lease that was named is the lease that counts, also for a pane named by its alias", async () => {
+    const w = await world({ leased: true });
+    await assert.rejects(w.move({ leaseId: "not-its-lease" }), /not under the lease not-its-lease\. Nothing was changed/);
+    assert.equal(w.fake.opened.length, 0);
+  });
+  await t.test("a tab somebody began to type in is not closed when a move is undone", async () => {
+    const w = await world({ leased: true });
+    const up = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      up(block, command);
+      appendFileSync(w.talk, JSON.stringify({ type: "user", message: { role: "user", content: "one more thing" } }) + "\n");
+      setTimeout(() => w.fake.screens.set(block, "● Done.\n❯ wait, before you go on\n"), 600);
+    };
+    await assert.rejects(w.move({ settleMs: 1000 }), /Something is typed in the new tab block:new1 and not sent, so it was left open\. Close it yourself/);
+    assert.deepEqual(w.fake.closedBlocks, []);
+  });
+  await t.test("the way out that a move doesn't have is not offered", async () => {
+    const w = await world({ leased: true });
+    rmSync(join(w.personal, ".claude.json"));
+    await assert.rejects(w.move(), (err: Error) => !/--as-is/.test(err.message) && /Nothing was changed/.test(err.message));
   });
 });

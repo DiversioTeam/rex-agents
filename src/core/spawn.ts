@@ -354,20 +354,32 @@ export async function openPeerPaneInRex(
     throw new Error(`Rex did not return a block_id when spawning ${adapter.id}`);
   }
 
-  // What this pane's peer was started with, before anything is sent to it.
+  // What this pane's peer was started with, before anything is sent to it. A pane whose record can't be written
+  // would be a pane nobody holds to its account: it is closed again, and the launch says why.
   if (accountLaunch) {
-    writeAccountBinding(
-      {
-        blockId,
-        harness: adapter.id,
-        account: accountLaunch.account,
-        folder: accountLaunch.folder,
-        usual: accountLaunch.home === null,
-        identity: accountLaunch.identity,
-        unchecked: !accountLaunch.checked,
-      },
-      env,
-    );
+    try {
+      writeAccountBinding(
+        {
+          blockId,
+          harness: adapter.id,
+          account: accountLaunch.account,
+          folder: accountLaunch.folder,
+          usual: accountLaunch.home === null,
+          identity: accountLaunch.identity,
+          unchecked: !accountLaunch.checked,
+        },
+        env,
+      );
+    } catch (err) {
+      let left = "";
+      try {
+        rex.closeBlock(blockId);
+      } catch {
+        left = ` The pane ${blockId} could not be closed again: close it yourself.`;
+      }
+      await updateLease(lease.leaseId, { status: "released", blockId }, env).catch(() => undefined);
+      throw new Error(`The account this peer was started on could not be written down (${err instanceof Error ? err.message : String(err)}), so it was not kept.${left}`);
+    }
   }
 
   lease =

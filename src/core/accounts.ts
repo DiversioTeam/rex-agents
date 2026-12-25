@@ -20,7 +20,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, r
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
-import { type Seeded, type ShareReport, mendShare, seedClaudeNote, shareFolder, sharesConversations, signInSettings } from "./sharing.js";
+import { type Seeded, type ShareReport, mendShare, seedClaudeNote, shareFolder, sharesConversations, signInSettingsFor } from "./sharing.js";
 
 export interface AccountProfile {
   /** The folder with the sign-in. `null` is the harness's usual folder. */
@@ -75,6 +75,7 @@ export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = Objec
     overrides: [
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_BASE_URL",
       "ANTHROPIC_PROFILE",
       "ANTHROPIC_IDENTITY_TOKEN",
       "ANTHROPIC_IDENTITY_TOKEN_FILE",
@@ -758,6 +759,15 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
   }
   const made: string[] = [];
   const raw = plain(asRead.get(note)?.raw.profiles);
+  // Every folder is looked at before one is made: "nothing was changed" has to be true when it is said.
+  if (!opts.usual) {
+    for (const harness of harnesses) {
+      if (note.profiles[harness]?.[name]) continue;
+      const home = getAccountHome(harness, name, env);
+      if (isLink(home)) throw new Error(`${home} is a link, not a folder. Nothing was changed. An account keeps its sign-in in a folder of its own.`);
+      if (existsSync(home) && !statSync(home).isDirectory()) throw new Error(`${home} is there and is not a folder. Nothing was changed.`);
+    }
+  }
   for (const harness of harnesses) {
     const profiles = (note.profiles[harness] ??= bare());
     // The note has something for this name and harness that was not understood: a record without its account,
@@ -1110,22 +1120,22 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
     }
     return { kind: "proven", launch: launch(false, false) };
   }
-  // Settings that name another credential reach every account, since settings are shared. Then the sign-in in
-  // the folder is not what would be used, whatever it says.
-  const elsewhere = signInSettings(harness, home, known.overrides);
-  if (elsewhere.length > 0) {
-    if (ask.asIs) return { kind: "as_is", launch: launch(false, true) };
-    return refused(
-      `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
-        `Take that out of ${join(home, harness === "codex" ? "config.toml" : "settings.json")}.` + AS_IS_HINT,
-    );
-  }
   const { state, signedInAs } = stateOf(harness, profile, note, env);
+  // Settings that name another credential reach every account, since settings are shared: also the ones this
+  // start would link in. Then the sign-in in the folder is not what would be used, whatever it says. That never
+  // lifts a refusal below: a sign-in that is somebody else's or can't be read stays refused, as it is or not.
+  const elsewhere = signInSettingsFor(harness, home, usualHome(harness, env), known.overrides);
+  const held = (): LaunchDecision =>
+    refused(
+      `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
+        `Take that out of ${harness === "codex" ? "config.toml" : "settings.json"} in ${home}${profile.home === null ? "" : ` or ${usualHome(harness, env)}`}.` + AS_IS_HINT,
+    );
   // A key stands in for a sign-in only when nobody named the account (a named account is started without keys),
   // only where the key gets to the peer, and never where the screen says that nothing starts.
   const keys = byName || ask.how === "pane" ? [] : known.keys.filter((key) => Boolean(env[key]?.trim()));
   switch (state) {
     case "ok":
+      if (elsewhere.length > 0) return ask.asIs ? { kind: "as_is", launch: launch(false, true) } : held();
       return { kind: "proven", launch: launch(true, false) };
     case "unknown":
       return refused(
@@ -1143,6 +1153,7 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
     case "unrecorded":
       // "As it is" was said in so many words, so it is not a key that decides.
       if (ask.asIs) return { kind: "as_is", launch: launch(false, true) };
+      if (elsewhere.length > 0) return held();
       if (keys.length > 0) return { kind: "key", account: name, keys };
       return refused(
         (state === "signed_out"

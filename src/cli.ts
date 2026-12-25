@@ -795,6 +795,7 @@ async function main(): Promise<void> {
         const status = block ? readMoveStatus(block) : null;
         console.log(jsonOut ? JSON.stringify(status, null, 2) : !status ? "No move of its own was asked for in this pane."
           : status.state === "waiting" ? `Waiting for this pane to come to rest, then its conversation moves to "${String(status.account)}".`
+          : status.state === "unverified" ? String(status.note)
           : status.state === "moved" ? `Moved to "${String(status.account)}" in ${String(status.to)}.${status.told === false ? ` What to go on with could not be typed there: ${String(status.note)}` : ""}`
           : `Not moved: ${String(status.why)}`);
         return;
@@ -834,11 +835,12 @@ async function main(): Promise<void> {
       const old = moved.oldPane === "closed"
         ? "The pane it came from is closed."
         : `The pane it came from (${moved.from.blockId}) is still open${moved.from.account ? ` on "${moved.from.account}"` : ""}${moved.oldPaneNote ? `: ${moved.oldPaneNote}` : "."} What is said there from now on is not in the copy.`;
-      console.log(jsonOut ? JSON.stringify(moved, null, 2) : [
+      console.log(jsonOut ? JSON.stringify(moved, null, 2) : !moved.verified ? moved.oldPaneNote! : [
         `The conversation continues on "${moved.to.account}" in ${moved.to.blockId}${names ? ` (${names})` : ""}.`,
         "Its first reply there reads the whole conversation again, at that account's cost.",
         old,
       ].join("\n"));
+      if (!moved.verified) process.exitCode = 1;
       return;
     }
 
