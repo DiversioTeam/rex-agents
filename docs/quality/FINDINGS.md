@@ -101,3 +101,7 @@ Replayed the Aider and Codex terminal captures through the built adapters and re
 I12 (breaking, F015, CLI-8). A hook using the advertised `register-session -c DIR` returned exit 1 with an unsupported flag error. Fixed in c3dd0ab. The regression reads both registrations and verifies the requested directory.
 
 I13 (non-breaking, F009, PASTE-6). A bare quote separator above a named Aider prompt keeps delivery paused. The renderer and trimming behavior need more evidence to separate this from a bare-mode continuation. Tracked in [#34](https://github.com/DiversioTeam/rex-agents/issues/34).
+
+## PR #33, pass 2
+
+I14 (breaking, F011, PEER-8). [Ubuntu Node 24](https://github.com/DiversioTeam/rex-agents/actions/runs/51732446793/job/159924384024) reported success for an early exit with 2,000,000 prompt bytes offered. Reproduced locally by keeping the read end open in a descendant after exit. The worker closed before the pipe error arrived. Fixed in f2e22c3. Both the original and new cases passed twelve consecutive runs, then all twenty orchestration tests passed.
