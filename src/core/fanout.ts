@@ -1,4 +1,4 @@
-import { resolveAccountLaunch, shellLaunch } from "./accounts.js";
+import { decideLaunch } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { checkEffort } from "../adapters/helpers.js";
 import { randomBytes } from "node:crypto";
@@ -27,6 +27,8 @@ export interface FanoutOptions {
   writeDir?: string;
   /** Start every peer on this named account. Nothing starts unless every harness has it and its sign-in is the recorded one. */
   account?: string;
+  /** Start in the account's folder as it is, whoever is signed in there. */
+  asIs?: boolean;
   harnesses: readonly string[];
   prompt: string;
   mode?: "pane" | "headless";
@@ -138,8 +140,10 @@ export async function fanoutPeers(
     checkEffort(ad, opts.effort);
     // Every sign-in is checked before the first peer starts: one wrong folder stops all of them. Also the
     // account the caller's shell is on, when none was named.
-    if (opts.account) resolveAccountLaunch(ad.id, opts.account, env);
-    else if (!isEffectivelyRemote) shellLaunch(ad.id, env, mode === "headless" ? "headless" : "pane");
+    if (opts.account || !isEffectivelyRemote) {
+      const decision = decideLaunch(ad.id, { account: opts.account, how: mode === "headless" ? "headless" : "pane", asIs: opts.asIs }, env);
+      if (decision.kind === "refused") throw new Error(decision.reason);
+    }
     if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);
       if (!bin) {
@@ -176,6 +180,7 @@ export async function fanoutPeers(
             effort: opts.effort,
             writeDir,
             account: opts.account,
+            asIs: opts.asIs,
             prompt: opts.prompt,
             permissionProfile,
             subagentPolicy: subagents,
@@ -299,6 +304,7 @@ export async function fanoutPeers(
         effort: opts.effort,
         writeDir,
         account: opts.account,
+        asIs: opts.asIs,
         permissionProfile,
         subagentPolicy: subagents,
         ephemeral: !opts.keepPanes,

@@ -51,6 +51,13 @@ interface AccountHarness {
    * another provider. Each provider ranks these above its own sign-in.
    */
   overrides: readonly string[];
+  /**
+   * Of those, the ones a peer started without a pane really gets and really reads. Only these can stand in for a
+   * sign-in: a pane inherits nothing from the caller, and a headless peer is started without `CLAUDE_CODE_*`.
+   */
+  keys: readonly string[];
+  /** Taken away from a peer on a named account as well, though the harness is not known to read them. */
+  strips?: readonly string[];
 }
 
 /** Harnesses whose sign-in can be moved with a variable. Antigravity has none, so it is not here. */
@@ -79,10 +86,25 @@ export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = Objec
       "CLAUDE_CODE_USE_ANTHROPIC_AWS",
       "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
     ],
+    keys: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
   },
-  codex: { variable: "CODEX_HOME", usual: ".codex", checks: true, overrides: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"] },
-  pi: { variable: "PI_CODING_AGENT_DIR", usual: join(".pi", "agent"), checks: false, overrides: [] },
+  // Codex takes a key from the environment only under these two names. OPENAI_API_KEY is what other tools use.
+  codex: {
+    variable: "CODEX_HOME",
+    usual: ".codex",
+    checks: true,
+    overrides: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
+    keys: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
+    strips: ["OPENAI_API_KEY"],
+  },
+  pi: { variable: "PI_CODING_AGENT_DIR", usual: join(".pi", "agent"), checks: false, overrides: [], keys: [] },
 });
+
+/** Everything a peer on a named account is started without. */
+function stripped(harness: string, env: NodeJS.ProcessEnv): string[] {
+  const known = ACCOUNT_HARNESSES[harness];
+  return [...new Set([...(known?.overrides ?? []), ...(known?.strips ?? []), ...accountOverrides(harness, env)])];
+}
 
 /** A map that has only what was put into it: no name is found in it because every object has one ("constructor"). */
 function bare<T>(): Record<string, T> {
@@ -133,6 +155,8 @@ export interface WhichRow {
   signedInAs: string | null;
   /** Variables set in this environment that the harness would use instead of this sign-in. Names only. */
   overriddenBy: string[];
+  /** What a peer started from this shell would do, in a pane and without one: the same decision a launch gets. */
+  peers: { pane: LaunchDecision["kind"]; headless: LaunchDecision["kind"]; why: string | null; keys: string[] };
 }
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -487,14 +511,10 @@ function isLink(path: string): boolean {
  * told who: a link where the file belongs, a file that can't be understood, a number that doesn't look like one.
  * That is not the same as nobody being signed in.
  */
-function readSignIn(harness: string, home: string, usual: boolean): { identity: string | null; unknown: boolean; keyed: boolean } {
-  const file = harness === "claude" ? (usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json")) : harness === "codex" ? join(home, "auth.json") : null;
-  if (!file) return { identity: null, unknown: false, keyed: false };
-  // At Claude the credential itself is in another file of the folder.
-  const credential = harness === "claude" ? join(home, ".credentials.json") : null;
-  // A link in an account's own folder could point at another account's sign-in: the file that says who, or the
-  // file that holds the credential itself. The usual places may be links.
-  if (!usual && (isLink(file) || (credential !== null && isLink(credential)))) return { identity: null, unknown: true, keyed: false };
+function readSignIn(harness: string, home: string, usual: boolean): SignIn {
+  const nobody: SignIn = { identity: null, unknown: false, keyed: false };
+  const cantTell: SignIn = { identity: null, unknown: true, keyed: false };
+  const keyed: SignIn = { identity: null, unknown: false, keyed: true };
   const reach = (path: string): "there" | "absent" | "shut" => {
     try {
       accessSync(path, constants.R_OK);
@@ -504,25 +524,68 @@ function readSignIn(harness: string, home: string, usual: boolean): { identity: 
       return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "shut";
     }
   };
-  // Not there is nobody. Not reachable is not that.
-  const said = reach(file);
-  const held = credential === null ? "absent" : reach(credential);
-  if (said === "shut" || held === "shut") return { identity: null, unknown: true, keyed: false };
-  if (said === "absent") return { identity: null, unknown: false, keyed: held === "there" };
-  const parsed = readJson(file);
-  if (!parsed) return { identity: null, unknown: true, keyed: false };
-  const holder = (harness === "claude" ? parsed.oauthAccount : parsed.tokens) as Record<string, unknown> | undefined;
-  // In its usual place Claude keeps this file beside its folder, not in it.
-  const number = harness === "claude" ? (holder?.organizationUuid ?? holder?.accountUuid) : holder?.account_id;
-  // Codex with a key in the file uses the key, whatever tokens were left beside it.
-  const byKey = harness === "codex" && typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0;
-  if (byKey) return { identity: null, unknown: false, keyed: true };
-  if (number === undefined || number === null || number === "") {
-    // Something to sign in with is there, and nothing says whose it is.
-    return { identity: null, unknown: false, keyed: (holder !== undefined && holder !== null) || held === "there" };
+  const numbered = (value: unknown): SignIn => {
+    const identity = text(value);
+    return { identity, unknown: identity === null, keyed: false };
+  };
+  const empty = (value: unknown): boolean => value === undefined || value === null || value === "";
+
+  if (harness === "codex") {
+    // One file. It says how Codex signs in (`auth_mode`), and for a ChatGPT sign-in which workspace.
+    const file = join(home, "auth.json");
+    // A link in an account's own folder could point at another account's sign-in. The usual places may be links.
+    if (!usual && isLink(file)) return cantTell;
+    const there = reach(file);
+    if (there === "shut") return cantTell;
+    // Not there is nobody in this file. (Codex can keep a sign-in in the system's keyring instead. That can't be
+    // read here, so a recorded account in that state is not started unless somebody says "as it is".)
+    if (there === "absent") return nobody;
+    const parsed = readJson(file);
+    if (!parsed) return cantTell;
+    const mode = typeof parsed.auth_mode === "string" ? parsed.auth_mode.toLowerCase() : null;
+    const tokens = parsed.tokens as Record<string, unknown> | null | undefined;
+    const hasKey = typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0;
+    // With a mode, the mode decides: a ChatGPT sign-in uses its tokens also when a key is stored beside them.
+    if (mode === "chatgpt") return empty(tokens?.account_id) ? cantTell : numbered(tokens?.account_id);
+    // A key, a personal access token, another provider: a way in that says no number.
+    if (mode !== null) return keyed;
+    if (hasKey) return keyed;
+    if (empty(tokens?.account_id)) return tokens ? keyed : nobody;
+    return numbered(tokens?.account_id);
   }
-  const identity = text(number);
-  return { identity, unknown: identity === null, keyed: false };
+
+  if (harness === "claude") {
+    // Two files. One says who signed in. In its usual place Claude keeps it beside its folder, not in it. The
+    // other holds the credential itself (on a Mac that is in the keychain, and there is no such file).
+    const file = usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json");
+    const credential = join(home, ".credentials.json");
+    if (!usual && (isLink(file) || isLink(credential))) return cantTell;
+    const said = reach(file);
+    const held = reach(credential);
+    if (said === "shut" || held === "shut") return cantTell;
+    // The credentials file also keeps other things. Only a Claude sign-in in it counts as one.
+    let signedIn = false;
+    if (held === "there") {
+      const parsed = readJson(credential);
+      if (!parsed) return cantTell;
+      signedIn = Object.hasOwn(parsed, "claudeAiOauth");
+    }
+    if (said === "absent") return signedIn ? keyed : nobody;
+    const parsed = readJson(file);
+    if (!parsed) return cantTell;
+    const who = parsed.oauthAccount as Record<string, unknown> | null | undefined;
+    const number = who?.organizationUuid ?? who?.accountUuid;
+    if (empty(number)) return signedIn || (who !== undefined && who !== null) ? keyed : nobody;
+    return numbered(number);
+  }
+  return nobody;
+}
+
+/** `keyed`: there is a way to sign in that says no number, such as a key. `unknown`: it can't be told who. */
+interface SignIn {
+  identity: string | null;
+  unknown: boolean;
+  keyed: boolean;
 }
 
 export function signedInIdentity(harness: string, home: string, usual: boolean): string | null {
@@ -580,9 +643,10 @@ function stateOf(harness: string, profile: AccountProfile, note: AccountsNote, e
   // without its record. Whose it is can't be told, and that is not "nobody".
   if (!now && read.keyed && profile.identity) return { state: "unknown", signedInAs: null };
   if (!now) return { state: "signed_out", signedInAs: null };
-  if (profile.identity === now) return { state: "ok", signedInAs: null };
   // A sign-in that already has another name is that account, whatever this folder was meant for.
   const other = Object.entries(note.profiles[harness] ?? {}).find(([, p]) => p !== profile && p.identity === now)?.[0] ?? null;
+  // Two names that hold the same number, as after an edit by hand: which plan either means can't be told.
+  if (profile.identity === now) return other ? { state: "unknown", signedInAs: other } : { state: "ok", signedInAs: null };
   if (other) return { state: "other", signedInAs: other };
   if (!profile.identity) return { state: "unrecorded", signedInAs: null };
   return { state: "other", signedInAs: null };
@@ -613,15 +677,22 @@ export function whichAccounts(env: NodeJS.ProcessEnv = process.env): WhichRow[] 
     // than the usual account, also when the variable names the usual folder.
     const at = findProfile(harness, note, env);
     const overriddenBy = accountOverrides(harness, env);
+    const [pane, headless] = [decideLaunch(harness, { how: "pane" }, env), decideLaunch(harness, { how: "headless" }, env)];
+    const peers = {
+      pane: pane.kind,
+      headless: headless.kind,
+      why: pane.kind === "refused" ? pane.reason : headless.kind === "refused" ? headless.reason : null,
+      keys: headless.kind === "key" ? headless.keys : [],
+    };
     if (!at.name) {
       // A folder without a name can still hold a sign-in that has one. Then that is the plan in use here.
       const here = known.checks ? readSignIn(harness, home, !told).identity : null;
       const signedInAs = here ? (Object.entries(note.profiles[harness] ?? {}).find(([, profile]) => profile.identity === here)?.[0] ?? null) : null;
-      return { harness, account: null, label: null, home, state: "unnamed" as const, signedInAs, overriddenBy };
+      return { harness, account: null, label: null, home, state: "unnamed" as const, signedInAs, overriddenBy, peers };
     }
     const account = at.name;
     const profile = note.profiles[harness]![account]!;
-    return { harness, account, label: note.accounts[account]?.label ?? account, home, ...stateOf(harness, profile, note, env), overriddenBy };
+    return { harness, account, label: note.accounts[account]?.label ?? account, home, ...stateOf(harness, profile, note, env), overriddenBy, peers };
   });
 }
 
@@ -651,6 +722,9 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
   }
   // Only what this call makes is recorded. A folder that already has this name keeps the sign-in that was
   // recorded for it: somebody else signed in there since is a matter for `adopt`, which says so.
+  if (!note.accounts[name] && Object.hasOwn(plain(asRead.get(note)?.raw.accounts), name)) {
+    throw new Error(`The note already has something under the name "${name}" that this version doesn't understand. Mend or remove it by hand in ${getAccountsPath(env)}; nothing was changed.`);
+  }
   const made: string[] = [];
   const raw = plain(asRead.get(note)?.raw.profiles);
   for (const harness of harnesses) {
@@ -764,18 +838,180 @@ export interface AccountLaunch {
   account: string;
   label: string;
   harness: string;
-  /** Whether the sign-in could be compared with the recorded one. Pi doesn't say who is signed in. */
+  /** Whether the sign-in was compared with the recorded one. Not for Pi, and not for a start "as it is". */
   checked: boolean;
   /** The provider's number that was found there and matched. Kept with a peer, to see later whether it changed. */
   identity: string | null;
   variable: string;
   /** The folder to start in. `null`: the usual one, so the variable must be unset. */
   home: string | null;
+  /** That folder as a whole path, also for the usual one: what a running peer is held to later. */
+  folder: string;
+  /** The person asked to start there as it is, whoever is signed in. */
+  asIs?: boolean;
 }
 
 /**
- * What a launch on this account needs. Refuses when the folder has nobody signed in, or somebody other than
- * the recorded account: starting there would spend another plan than the one that was named.
+ * What a new peer may do about accounts. Every launch asks `decideLaunch` and gets exactly one of these, and
+ * only "refused" stops it. There is no answer that means both "nothing to say" and "can't tell".
+ */
+export type LaunchDecision =
+  /** The note says nothing about this harness. The command and its environment stay as they always were. */
+  | { kind: "not_in_use" }
+  /** Accounts are in use, and the folder this shell is on is certainly none of them. A pane gets that folder. */
+  | { kind: "unnamed"; prefix: string[] }
+  /** The folder has one name and its sign-in is the recorded one. Start there, without keys. */
+  | { kind: "proven"; launch: AccountLaunch }
+  /** The person said to start in that account's folder as it is. Nothing was checked, and that is recorded. */
+  | { kind: "as_is"; launch: AccountLaunch }
+  /** A key that this harness really reads reaches this peer, so the sign-in in the folder is not what it uses. */
+  | { kind: "key"; account: string; keys: string[] }
+  /** Everything else, with the reason in words. */
+  | { kind: "refused"; reason: string };
+
+export interface LaunchAsk {
+  /** The account that was named with `--account`. Without it, the one the shell is on. */
+  account?: string;
+  /** A pane inherits nothing from the caller. A peer without a pane gets the caller's environment. */
+  how: "pane" | "headless";
+  /** `--as-is`: start in the account's folder whoever is signed in there. */
+  asIs?: boolean;
+}
+
+/** Said after a refusal that `--as-is` would lift. A switch of the shell leaves it out: it has no such option. */
+const AS_IS_HINT = "\nOr start there as it is, whoever is signed in: add --as-is";
+
+/** The decision for one named account, however it came to be asked for: by name, or by the shell being on it. */
+function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.ProcessEnv, ask: LaunchAsk, byName: boolean): LaunchDecision {
+  const known = ACCOUNT_HARNESSES[harness]!;
+  const refused = (reason: string): LaunchDecision => ({ kind: "refused", reason });
+  const profile = note.profiles[harness]?.[name];
+  if (!note.accounts[name] || !profile) {
+    const have = Object.keys(note.profiles[harness] ?? {});
+    return refused(
+      `No ${harness} account named "${name}". ` +
+        (have.length ? `There ${have.length === 1 ? "is" : "are"}: ${have.join(", ")}.` : `Add one with: rex-agents account add ${name}`),
+    );
+  }
+  const { home } = profileHome(harness, profile, env);
+  const launch = (checked: boolean, asIs: boolean): AccountLaunch => ({
+    account: name,
+    label: note.accounts[name]!.label,
+    harness,
+    checked,
+    identity: checked ? profile.identity : null,
+    variable: known.variable,
+    home: profile.home === null ? null : home,
+    folder: home,
+    ...(asIs ? { asIs: true } : {}),
+  });
+  if (profile.home !== null && isLink(home)) {
+    return refused(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was started.`);
+  }
+  if (!known.checks) {
+    // Where nobody can be checked, the folder at least has to be one.
+    if (profile.home !== null) {
+      let folder = false;
+      try {
+        accessSync(home, constants.R_OK | constants.X_OK);
+        folder = statSync(home).isDirectory();
+      } catch {
+        folder = false;
+      }
+      if (!folder) return refused(`The ${harness} folder of "${name}" is not there, is not a folder or can't be opened: ${home}. Nothing was started.`);
+    }
+    return { kind: "proven", launch: launch(false, false) };
+  }
+  const { state, signedInAs } = stateOf(harness, profile, note, env);
+  // A key stands in for a sign-in only when nobody named the account (a named account is started without keys),
+  // only where the key gets to the peer, and never where the screen says that nothing starts.
+  const keys = byName || ask.how === "pane" ? [] : known.keys.filter((key) => Boolean(env[key]?.trim()));
+  switch (state) {
+    case "ok":
+      return { kind: "proven", launch: launch(true, false) };
+    case "unknown":
+      return refused(
+        `Can't tell who is signed in to ${harness} for "${name}": its sign-in is a link or can't be understood. Nothing was started. Sign in there again: ${signInHint(harness, profile.home)}`,
+      );
+    case "other":
+      // In a folder nobody recorded, another named sign-in is what a key in the shell is used instead of.
+      if (!profile.identity && keys.length > 0) return { kind: "key", account: name, keys };
+      return refused(
+        `${harness} for "${name}" is signed in as ${signedInAs ? `"${signedInAs}"` : "an account without a name"}, not as the one recorded. ` +
+          // A sign-in that already has a name can't be given a second one, so adopting is no way out of that.
+          `Nothing was started. Sign in there with the right account${signedInAs ? "." : `, or record this one: rex-agents account adopt ${name} ${harness}`}`,
+      );
+    case "signed_out":
+    case "unrecorded":
+      if (keys.length > 0) return { kind: "key", account: name, keys };
+      if (ask.asIs) return { kind: "as_is", launch: launch(false, true) };
+      return refused(
+        (state === "signed_out"
+          ? `Nobody is signed in to ${harness} for "${name}". Sign in once: ${signInHint(harness, profile.home)}`
+          : `"${name}" has a ${harness} sign-in that was never recorded. Check it is the right one, then: rex-agents account adopt ${name} ${harness}`) + AS_IS_HINT,
+      );
+    default:
+      return refused(`Can't tell who is signed in to ${harness} for "${name}". Nothing was started.`);
+  }
+}
+
+/**
+ * The one place that decides what a new peer does about accounts. The screens, a switch of the shell, panes,
+ * peers without a pane and fan-outs all ask here, from one reading of the note.
+ */
+export function decideLaunch(harness: string, ask: LaunchAsk, env: NodeJS.ProcessEnv = process.env): LaunchDecision {
+  const refused = (reason: string): LaunchDecision => ({ kind: "refused", reason });
+  const said = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+  const known = ACCOUNT_HARNESSES[harness];
+  if (!known) {
+    if (ask.account === undefined) return { kind: "not_in_use" };
+    try {
+      checkHarness(harness);
+    } catch (err) {
+      return refused(said(err));
+    }
+    return { kind: "not_in_use" };
+  }
+  let note: AccountsNote;
+  try {
+    // A note that is there and can't be read stops the launch with words: without it nobody knows which account
+    // is which. No note at all reads as no names.
+    note = readAccounts(env);
+  } catch (err) {
+    return refused(said(err));
+  }
+  if (ask.account !== undefined) {
+    try {
+      checkName(ask.account);
+    } catch (err) {
+      return refused(said(err));
+    }
+    return assess(harness, ask.account, note, env, ask, true);
+  }
+  // Somebody who never named an account for this harness is asked nothing, whatever their shell has set.
+  const inUse = Object.keys(note.profiles[harness] ?? {}).length > 0 || murky(note, harness);
+  if (!inUse) return { kind: "not_in_use" };
+  const at = findProfile(harness, note, env);
+  if (at.name) return assess(harness, at.name, note, env, ask, false);
+  // No name for this folder. That is "certainly none of them" only when no two names lead to this one place and
+  // everything the note says about this harness was understood. Otherwise nobody can tell.
+  if (!ask.asIs) {
+    if (at.ambiguous) return refused(`Two ${harness} accounts lead to the folder this shell is on (${at.home}), so it can't be told which one is meant. Nothing was started.`);
+    if (murky(note, harness)) {
+      return refused(
+        `The note says something about ${harness} that this version doesn't understand, so it can't be told which account this shell is on. ` +
+          `See: rex-agents account list. Nothing was started.` +
+          AS_IS_HINT,
+      );
+    }
+  }
+  const told = env[known.variable]?.trim();
+  return { kind: "unnamed", prefix: told ? ["/usr/bin/env", `${known.variable}=${resolve(told)}`] : ["/usr/bin/env", "-u", known.variable] };
+}
+
+/**
+ * What a launch on this account needs, when the account was named. Refuses unless the sign-in in its folder is
+ * the recorded one: starting there would spend another plan than the one that was named.
  */
 export function resolveAccountLaunch(
   harness: string,
@@ -785,52 +1021,21 @@ export function resolveAccountLaunch(
   read?: AccountsNote,
 ): AccountLaunch {
   const name = checkName(nameIn);
-  const known = checkHarness(harness);
-  const note = read ?? readAccounts(env);
-  const profile = note.profiles[harness]?.[name];
-  if (!note.accounts[name] || !profile) {
-    const have = Object.keys(note.profiles[harness] ?? {});
-    throw new Error(
-      `No ${harness} account named "${name}". ` +
-        (have.length ? `There ${have.length === 1 ? "is" : "are"}: ${have.join(", ")}.` : `Add one with: rex-agents account add ${name}`),
-    );
-  }
-  const { home } = profileHome(harness, profile, env);
-  if (profile.home !== null && isLink(home)) {
-    throw new Error(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was started.`);
-  }
-  // Where nobody can be checked, the folder at least has to be one.
-  if (!known.checks && profile.home !== null) {
-    let folder = false;
-    try {
-      accessSync(home, constants.R_OK | constants.X_OK);
-      folder = statSync(home).isDirectory();
-    } catch {
-      folder = false;
-    }
-    if (!folder) throw new Error(`The ${harness} folder of "${name}" is not there, is not a folder or can't be opened: ${home}. Nothing was started.`);
-  }
-  const { state, signedInAs } = stateOf(harness, profile, note, env);
-  const label = note.accounts[name]!.label;
-  if (state === "unknown") {
-    throw new Error(
-      `Can't tell who is signed in to ${harness} for "${name}": its sign-in is a link or can't be understood. Nothing was started. Sign in there again: ${signInHint(harness, profile.home)}`,
-    );
-  }
-  if (state === "signed_out") {
-    throw new Error(`Nobody is signed in to ${harness} for "${name}". Sign in once: ${signInHint(harness, profile.home)}`);
-  }
-  if (state === "other") {
-    throw new Error(
-      `${harness} for "${name}" is signed in as ${signedInAs ? `"${signedInAs}"` : "an account without a name"}, not as the one recorded. ` +
-        // A sign-in that already has a name can't be given a second one, so adopting is no way out of that.
-        `Nothing was started. Sign in there with the right account${signedInAs ? "." : `, or record this one: rex-agents account adopt ${name} ${harness}`}`,
-    );
-  }
-  if (state === "unrecorded") {
-    throw new Error(`"${name}" has a ${harness} sign-in that was never recorded. Check it is the right one, then: rex-agents account adopt ${name} ${harness}`);
-  }
-  return { account: name, label, harness, checked: known.checks, identity: known.checks ? profile.identity : null, variable: known.variable, home: profile.home === null ? null : home };
+  checkHarness(harness);
+  const decision = assess(harness, name, read ?? readAccounts(env), env, { how: "headless" }, true);
+  if (decision.kind === "proven") return decision.launch;
+  throw new Error(decision.kind === "refused" ? decision.reason : `"${name}" can't be started on ${harness}.`);
+}
+
+/** What a running peer was started with, as it is kept beside its pane. */
+export interface StartedWith {
+  account: string;
+  /** The folder as a whole path, also when it was the usual one. */
+  folder: string;
+  usual: boolean;
+  identity: string | null;
+  /** Nobody checked the sign-in at the start (Pi, or a start "as it is"), so there is nothing to compare with. */
+  unchecked: boolean;
 }
 
 /**
@@ -838,22 +1043,16 @@ export function resolveAccountLaunch(
  * started still the one in its folder? The peer is held to the folder and the number it was started with, not to
  * what its account's name means today: a name can be forgotten or given to another folder while the peer runs.
  */
-export function recheckAccount(
-  harness: string,
-  started: { account?: string; accountHome?: string | null; accountIdentity?: string | null } | null | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-): void {
+export function recheckAccount(harness: string, started: StartedWith | null | undefined, _env: NodeJS.ProcessEnv = process.env): void {
   const known = ACCOUNT_HARNESSES[harness];
-  if (!known || !known.checks || !started?.account) return;
-  if (!started.accountIdentity) {
+  if (!known || !known.checks || !started || started.unchecked) return;
+  if (!started.identity) {
     throw new Error(`The record of this peer names the account "${started.account}" and not the sign-in that was checked, so it can't be told whether it changed. Nothing was sent. Start a new peer.`);
   }
-  const usual = started.accountHome === null || started.accountHome === undefined;
-  const home = usual ? usualHome(harness, env) : resolve(started.accountHome!);
-  const now = signedInIdentity(harness, home, usual);
-  if (now === started.accountIdentity) return;
+  const now = readSignIn(harness, started.folder, started.usual);
+  if (!now.unknown && now.identity === started.identity) return;
   throw new Error(
-    `${harness} for "${started.account}" is ${now ? "signed in as somebody else than when this peer started" : "no longer signed in"}. ` +
+    `${harness} for "${started.account}" is ${now.identity ? "signed in as somebody else than when this peer started" : "no longer signed in"}. ` +
       `Nothing was sent. Sign in there with the right account, or start a new peer.`,
   );
 }
@@ -866,7 +1065,7 @@ export function applyAccountLaunch(launch: AccountLaunch, env: NodeJS.ProcessEnv
   const next = { ...env };
   if (launch.home === null) delete next[launch.variable];
   else next[launch.variable] = launch.home;
-  for (const name of [...(ACCOUNT_HARNESSES[launch.harness]?.overrides ?? []), ...accountOverrides(launch.harness, env)]) delete next[name];
+  for (const name of stripped(launch.harness, env)) delete next[name];
   return next;
 }
 
@@ -902,43 +1101,13 @@ function findProfile(harness: string, note: AccountsNote, env: NodeJS.ProcessEnv
 }
 
 /**
- * The account a launch without `--account` is held to: the one the shell is on, when somebody else is signed in to
- * its folder or its sign-in is the recorded one. A folder where nobody is signed in, or whose sign-in was never
- * recorded, is not a reason to refuse what always worked: somebody may use that harness with a key.
+ * The account a launch without `--account` starts on, when the shell is on a named one whose sign-in is proven.
+ * Throws where `decideLaunch` refuses. Nothing where no account applies.
  */
 export function shellLaunch(harness: string, env: NodeJS.ProcessEnv = process.env, how: "pane" | "headless" = "headless"): AccountLaunch | undefined {
-  const known = ACCOUNT_HARNESSES[harness];
-  if (!known) return undefined;
-  // One reading of the note for the whole decision: which name the shell's folder has, and what that name holds.
-  const note = readAccounts(env);
-  const at = findProfile(harness, note, env);
-  if (!at.name) {
-    // No name for this folder. That is "never named" only when everything the note says about this harness was
-    // understood, and when no two names lead to this one place. Otherwise nobody can tell, and that is refused.
-    if (at.ambiguous) throw new Error(`Two ${harness} accounts lead to the folder this shell is on (${at.home}), so it can't be told which one is meant. Nothing was started.`);
-    if (murky(note, harness)) {
-      throw new Error(
-        `The note says something about ${harness} that this version doesn't understand, so it can't be told which account this shell is on. ` +
-          `See: rex-agents account list. Nothing was started.`,
-      );
-    }
-    return undefined;
-  }
-  const name = at.name;
-  const profile = note.profiles[harness]![name]!;
-  const { state } = stateOf(harness, profile, note, env);
-  // Not being able to tell is no reason to let it through: that is refused, with words.
-  if (state === "unknown") return resolveAccountLaunch(harness, name, env, note);
-  // Never recorded: nobody said yet which sign-in belongs here. Another named sign-in in this folder is what the
-  // screen calls "ANOTHER SIGN-IN", and what the screen says starts nothing does not start. A key in the shell
-  // excuses that only where the key reaches the peer: a pane inherits nothing from the caller, and a headless
-  // peer is started without the variables of the harness that starts it.
-  if (known.checks && !profile.identity) {
-    const reaches = how === "headless" && accountOverrides(harness, env).some((key) => !key.startsWith("CLAUDE_CODE_"));
-    return state === "other" && !reaches ? resolveAccountLaunch(harness, name, env, note) : undefined;
-  }
-  if (state === "signed_out" || state === "unrecorded") return undefined;
-  return resolveAccountLaunch(harness, name, env, note);
+  const decision = decideLaunch(harness, { how }, env);
+  if (decision.kind === "refused") throw new Error(decision.reason);
+  return decision.kind === "proven" || decision.kind === "as_is" ? decision.launch : undefined;
 }
 
 /**
@@ -971,7 +1140,8 @@ export function accountFolderEnv(harness: string, account: string | undefined, e
     return env;
   }
   if (!profile) return env;
-  return applyAccountLaunch({ account, label: account, harness, checked: known.checks, identity: null, variable: known.variable, home: profile.home }, env);
+  const folder = profileHome(harness, profile, env).home;
+  return applyAccountLaunch({ account, label: account, harness, checked: known.checks, identity: null, variable: known.variable, home: profile.home, folder }, env);
 }
 
 /**
@@ -997,20 +1167,45 @@ export function processFolderEnv(harness: string, pid: number | undefined, env: 
 }
 
 /**
- * The environment for a new peer on that account, after checking the sign-in. Without an account it is the one
- * the caller's shell is on, when that is a named one: it gets the same check. Otherwise unchanged.
+ * The environment for a new peer without a pane, after `decideLaunch`. On a proven account, or one to start as
+ * it is, that is the account's folder without keys. Otherwise the caller's own, unchanged.
  */
-export function accountLaunchEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const launch = account ? resolveAccountLaunch(harness, account, env) : shellLaunch(harness, env);
-  if (!launch) return env;
-  warnUnchecked(launch);
-  return applyAccountLaunch(launch, env);
+export function accountLaunchEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv, asIs = false): NodeJS.ProcessEnv {
+  const decision = decideLaunch(harness, { account, how: "headless", asIs }, env);
+  if (decision.kind === "refused") throw new Error(decision.reason);
+  if (decision.kind !== "proven" && decision.kind !== "as_is") return env;
+  warnUnchecked(decision.launch);
+  return applyAccountLaunch(decision.launch, env);
+}
+
+/**
+ * The same for a pane, which inherits nothing from the caller: the environment to plan the launch with, the words
+ * that go before the command, and the account to keep with the pane.
+ */
+export function paneLaunch(harness: string, ask: { account?: string; asIs?: boolean }, env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; prefix: string[]; launch?: AccountLaunch } {
+  const decision = decideLaunch(harness, { ...ask, how: "pane" }, env);
+  switch (decision.kind) {
+    case "refused":
+      throw new Error(decision.reason);
+    case "proven":
+    case "as_is":
+      warnUnchecked(decision.launch);
+      return { env: applyAccountLaunch(decision.launch, env), prefix: accountCommandPrefix(decision.launch), launch: decision.launch };
+    case "unnamed":
+      return { env, prefix: decision.prefix };
+    default:
+      return { env, prefix: [] };
+  }
 }
 
 /** Says once, beside the answer and not in it, that a harness was started without its sign-in being checked. */
 export function warnUnchecked(launch: AccountLaunch): void {
   if (launch.checked) return;
-  process.stderr.write(`rex-agents: ${launch.harness} doesn't say who is signed in, so "${launch.account}" was not checked. It starts in that account's folder as it is.\n`);
+  process.stderr.write(
+    launch.asIs
+      ? `rex-agents: ${launch.harness} starts in the folder of "${launch.account}" as it is. Nobody checked who is signed in there.\n`
+      : `rex-agents: ${launch.harness} doesn't say who is signed in, so "${launch.account}" was not checked. It starts in that account's folder as it is.\n`,
+  );
 }
 
 /**
@@ -1019,8 +1214,7 @@ export function warnUnchecked(launch: AccountLaunch): void {
  */
 export function accountCommandPrefix(launch: AccountLaunch): string[] {
   // Also what the caller's own shell carries under a newer name: the Rex server may well carry the same.
-  const names = [...new Set([...(ACCOUNT_HARNESSES[launch.harness]?.overrides ?? []), ...accountOverrides(launch.harness)])];
-  const without = names.flatMap((name) => ["-u", name]);
+  const without = stripped(launch.harness, process.env).flatMap((name) => ["-u", name]);
   return ["/usr/bin/env", ...without, ...(launch.home === null ? ["-u", launch.variable] : [`${launch.variable}=${launch.home}`])];
 }
 
@@ -1057,7 +1251,7 @@ export function accountShellLines(nameIn: string | undefined, harnessesIn: reado
       const launch = resolveAccountLaunch(harness, name, env, note);
       return launch.home === null ? `unset ${launch.variable}` : `export ${launch.variable}=${quote(launch.home)}`;
     } catch (err) {
-      wrong.push((err instanceof Error ? err.message : String(err)).replace(/ Nothing was started\./, ""));
+      wrong.push((err instanceof Error ? err.message : String(err)).replace(/ Nothing was started\./, "").replace(AS_IS_HINT, ""));
       return "";
     }
   });

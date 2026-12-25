@@ -1,4 +1,4 @@
-import { accountFolderEnv, hasNamedAccounts, processFolderEnv, recheckAccount } from "./accounts.js";
+import { accountFolderEnv, processFolderEnv, recheckAccount } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
@@ -8,7 +8,7 @@ import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } 
 import { confirmPaste, readComposer } from "./paste.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
-  accountSnapshotForBlock,
+  readAccountBinding,
   DeliveryQueueTimeout,
   getProcessStartSignature,
   getReplyFilePath,
@@ -523,23 +523,15 @@ export async function askPeer(
   // Somebody may have signed in to that account's folder since the peer started. Then nothing is sent. Checked
   // here, and again right before the paste and before Enter: the wait for a turn can be minutes.
   const callerEnv = env;
-  // A lease gives its holder rights for some hours. What the peer was started with holds for as long as the same
-  // program runs in that pane, so it is looked up whatever the lease's age.
-  // A live lease is the peer's own. A record whose lease ran out counts only for the very program it was written
-  // for: the same process number, started at the same moment.
-  // for: the same process number. (How a start time reads depends on the asking shell's time zone, and a
-  // comparison that fails for that reason would switch the check off.)
-  let old: ReturnType<typeof accountSnapshotForBlock> = null;
-  if (!peer.lease) {
-    try {
-      old = accountSnapshotForBlock({ serverInstanceId: discovery.serverInstanceId, blockId: peer.blockId }, callerEnv);
-    } catch (err) {
-      // A record that can't be read matters to somebody who named accounts. Nobody else is held up by it.
-      if (hasNamedAccounts(peer.harness, callerEnv)) throw err;
-    }
+  // What the peer in this pane was started with is kept in a record of its own, whatever became of its lease.
+  // A record that is there and can't be read is not "no record": then nothing is sent. It counts for the program
+  // it was written for; another program in that pane is not that peer.
+  const bound = readAccountBinding(peer.blockId, callerEnv);
+  if (bound.state === "damaged") {
+    throw new Error(`What the peer in ${peer.blockId} was started with can't be read (${bound.path}), so it can't be told whether its sign-in changed. Nothing was sent. Start a new peer.`);
   }
-  const sameProgram = old !== null && old.harness === peer.harness && Boolean(old.spawnedPid) && old.spawnedPid === peer.harnessPid;
-  const startedWith = peer.lease ?? (sameProgram ? old : null);
+  const startedWith =
+    bound.state === "found" && bound.binding.harness === peer.harness && (!bound.binding.pid || bound.binding.pid === peer.harnessPid) ? bound.binding : null;
   recheckAccount(peer.harness, startedWith, callerEnv);
   // A peer that was started on a named account keeps its conversation in that account's folder.
   env = accountFolderEnv(peer.harness, peer.lease?.account, env);

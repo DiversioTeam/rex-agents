@@ -347,12 +347,8 @@ export interface PaneLease {
   sessionUuid?: string;
   ownerBlockId?: string | null;
   writeDir?: string;
-  /** The named account the peer was started on, when one was asked for or the caller's shell was on one. */
+  /** The named account the peer was started on, by name only. What was checked then is kept apart: `AccountBinding`. */
   account?: string;
-  /** The folder that account had when the peer started. `null` is the harness's usual folder. */
-  accountHome?: string | null;
-  /** The provider's number that was signed in there when the peer started. Never an address or a key. */
-  accountIdentity?: string | null;
   ephemeral: boolean;
   permissionProfile?: "read-only" | "default" | "dangerous";
   readOnlyEnforced?: boolean;
@@ -375,8 +371,6 @@ export async function createPreSpawnLease(
     ownerBlockId?: string | null;
     writeDir?: string;
     account?: string;
-    accountHome?: string | null;
-    accountIdentity?: string | null;
     ephemeral: boolean;
     ownsWindow?: boolean;
     permissionProfile?: "read-only" | "default" | "dangerous";
@@ -402,7 +396,7 @@ export async function createPreSpawnLease(
     cwd: init.cwd,
     sessionUuid: init.sessionUuid,
     writeDir: init.writeDir,
-    ...(init.account ? { account: init.account, accountHome: init.accountHome ?? null, accountIdentity: init.accountIdentity ?? null } : {}),
+    ...(init.account ? { account: init.account } : {}),
     ownerBlockId: init.ownerBlockId ?? null,
     ephemeral: init.ephemeral,
     permissionProfile: init.permissionProfile,
@@ -415,7 +409,7 @@ export async function createPreSpawnLease(
     let raw = readJsonIfExists<LeaseStoreFile>(storePath);
     // A record that is there and can't be read is put aside, not written over: it may say what running peers
     // were started with.
-    if (!raw && existsSync(storePath)) renameSync(storePath, `${storePath}.unreadable-${now}`);
+    if (existsSync(storePath) && !(raw && Array.isArray(raw.leases))) renameSync(storePath, `${storePath}.unreadable-${now}`);
     raw = raw && Array.isArray(raw.leases) ? raw : { leases: [] };
     raw.leases.push(lease);
     writePrivateJson(storePath, raw);
@@ -444,31 +438,74 @@ export async function updateLease(
 }
 
 /**
- * The account a pane's peer was started on, with the folder and number that were checked then. A lease stops
- * giving its holder rights after some hours. What the peer was started with stays true for as long as that program
- * runs, so this is read whatever the lease's age. The caller compares the program before trusting it.
+ * What the peer in one pane was started with: the account, its folder and the sign-in that was checked then.
+ * Kept in a file of its own for each pane, apart from the leases. A lease stops giving its holder rights after
+ * some hours and shares one file with every other lease. This stays true for as long as that program runs, and
+ * nothing that happens to another pane's record can lose it.
  */
-export function accountSnapshotForBlock(
-  filter: { serverInstanceId?: string; blockId: string },
-  env?: NodeJS.ProcessEnv,
-): Pick<PaneLease, "account" | "accountHome" | "accountIdentity" | "spawnedPid" | "spawnedStartSig" | "harness"> | null {
-  const storePath = join(getStateRoot(env), "leases.json");
-  // No record is no peer of ours. A record that is there and can't be read is not that: then nobody can say
-  // what the peer in that pane was started with, and that is an error, not a pass.
-  let raw: LeaseStoreFile = { leases: [] };
-  if (existsSync(storePath)) {
-    try {
-      raw = JSON.parse(readFileSync(storePath, "utf8")) as LeaseStoreFile;
-    } catch {
-      throw new Error(`${storePath} can't be read, so what the peer in ${filter.blockId} was started with is not known. Nothing was sent.`);
+export interface AccountBinding {
+  blockId: string;
+  harness: string;
+  account: string;
+  /** The folder as a whole path, also when it was the harness's usual one. */
+  folder: string;
+  usual: boolean;
+  /** The provider's number that was signed in there. Never an address or a key. */
+  identity: string | null;
+  /** Nobody checked the sign-in at the start, so there is nothing to compare with later. */
+  unchecked: boolean;
+  /** The program the pane was started with, once it is known. Another program in that pane is not this peer. */
+  pid?: number;
+  at: string;
+}
+
+function bindingPath(blockId: string, env?: NodeJS.ProcessEnv): string {
+  return join(getStateRoot(env), "account-bindings", `${blockId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+}
+
+export function writeAccountBinding(binding: Omit<AccountBinding, "at">, env?: NodeJS.ProcessEnv): void {
+  const path = bindingPath(binding.blockId, env);
+  const folder = ensurePrivateDir(join(getStateRoot(env), "account-bindings"));
+  writePrivateJson(path, { ...binding, at: new Date().toISOString() });
+  // Panes come and go, and a pane's name is never used twice. Records of long ago are cleared away.
+  try {
+    const old = Date.now() - 60 * 24 * 60 * 60 * 1000;
+    for (const name of readdirSync(folder)) {
+      const file = join(folder, name);
+      if (file !== path && statSync(file).mtimeMs < old) unlinkSync(file);
     }
-    if (!raw || !Array.isArray(raw.leases)) throw new Error(`${storePath} is damaged, so what the peer in ${filter.blockId} was started with is not known. Nothing was sent.`);
+  } catch {
+    // Tidying is never a reason to fail a launch.
   }
-  const found = raw.leases
-    .filter((l) => l.status !== "released" && l.blockId === filter.blockId && l.account)
-    .filter((l) => !filter.serverInstanceId || l.serverInstanceId === filter.serverInstanceId)
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
-  return found ?? null;
+}
+
+/**
+ * `none`: this pane's peer was not started on an account by rex-agents. `damaged`: it was, and what it was started
+ * with can't be read. The two are never the same answer: the second holds a prompt back.
+ */
+export function readAccountBinding(
+  blockId: string,
+  env?: NodeJS.ProcessEnv,
+): { state: "none" } | { state: "damaged"; path: string } | { state: "found"; binding: AccountBinding } {
+  const path = bindingPath(blockId, env);
+  if (!existsSync(path)) return { state: "none" };
+  let parsed: Partial<AccountBinding> | null;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<AccountBinding> | null;
+  } catch {
+    return { state: "damaged", path };
+  }
+  const whole =
+    parsed !== null &&
+    typeof parsed === "object" &&
+    typeof parsed.harness === "string" &&
+    typeof parsed.account === "string" &&
+    typeof parsed.folder === "string" &&
+    typeof parsed.usual === "boolean" &&
+    typeof parsed.unchecked === "boolean" &&
+    (parsed.identity === null || typeof parsed.identity === "string") &&
+    (parsed.pid === undefined || Number.isInteger(parsed.pid));
+  return whole ? { state: "found", binding: parsed as AccountBinding } : { state: "damaged", path };
 }
 
 export function listActiveLeases(

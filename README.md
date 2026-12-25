@@ -385,30 +385,36 @@ A folder where somebody other than the recorded account is signed in is refused 
 peer that is already running is held back when its folder changed hands since. `account list` shows every named account
 and says what to do about one that is not as recorded. Labels are what screens show and are never addresses.
 
+Every new peer gets exactly one of these answers, from one place in the code, and only the last one stops it:
+
+| Answer | When | What happens |
+| --- | --- | --- |
+| Not in use | Nothing is named for that harness | The launch is what it always was, whatever the shell has set |
+| Proven | The folder has one name, and the sign-in in it is the recorded one | It starts there, without keys from the shell |
+| Key | The shell is on a named account that is not proven, and a key the harness really reads reaches the peer | It starts with that key. Only without a pane: a pane gets nothing from the shell |
+| No name | Accounts are named, and the shell's folder is certainly none of them | It starts in that folder, and `account` says "no name" |
+| As it is | You passed `--as-is` for an account that is signed out or was never recorded | It starts in that account's folder, and says that nothing was checked |
+| Refused | Everything else: signed out, never recorded, somebody else, two names for one folder, a note or sign-in that can't be read | Nothing starts, and the reason says what to do |
+
+`rex-agents account` shows the answer for the shell you are in before you start anything.
+
 What it can and can't know:
 
-- **A key in the shell outranks a sign-in.** Claude and Codex use `ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like before
-  the sign-in in their folder. `rex-agents account` says when one is set. A peer on a named account is started without it,
-  and `acct use` takes it out of the shell it is typed in.
-- **A shell on a named account starts its peers there**, in a pane or headless, with or without `--account`. Without
-  `--account` a launch is refused when somebody else is signed in to that folder or it can't be told who is. With it, the
-  sign-in must be the recorded one. Somebody who never named an account gets the launch they always got.
-- **A running peer is held to the folder and sign-in it started with.** A prompt is held back when that changed, whatever
-  its account's name means by then.
+- **A key in the shell outranks a sign-in.** `rex-agents account` says when one is set. A peer on a proven account is
+  started without it, and `acct use` takes it out of the shell it is typed in. Claude reads `ANTHROPIC_API_KEY` and
+  `ANTHROPIC_AUTH_TOKEN`; Codex reads `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN`, and not `OPENAI_API_KEY`.
+- **A running peer is held to the folder and sign-in it started with.** That is kept in a record of its own for each pane,
+  apart from the lease that runs out. A prompt is held back when the sign-in changed, and when that record can't be read.
 - **The number recorded is the organization's on Claude and the workspace's on Codex.** Two people in one of those look the
   same, so an account here tells a company plan from a personal one, not two seats of one team.
-- **Pi doesn't say who is signed in.** Its folder is used as it is, and the launch says that it was not checked.
-- **"Can't tell who" refuses.** A link where a sign-in belongs, a file or folder that can't be read, or a record in the note
-  that is not a provider's number: none of these counts as "nobody is signed in". Nothing starts there until somebody signs
-  in again or adopts.
+- **Some sign-ins say no number**, and so can never be proven: Pi, an API key or access token stored in Codex's folder, and
+  a Codex sign-in kept in the system's keyring. Pi is started in its folder and says that it was not checked. The others
+  need `--as-is`.
 - **`add` never changes what was recorded.** Only `adopt` records a sign-in, and it refuses one that already has another name.
   `add NAME --usual` names the harnesses somebody is signed in to, and leaves the others alone.
 - **The note is yours.** `accounts.json` can be edited by hand. What `rex-agents` doesn't understand in it is not used and is
-  written back untouched, and a note that can't be read stops a launch instead of switching the checks off. While something
-  in it about a harness is not understood, `account` and `account list` say where, a launch from a folder without a name is
-  refused, and `acct use` moves nothing.
-- **A key excuses only where it gets there.** A folder nobody recorded, with another named sign-in in it and a key in the
-  shell, starts a headless peer with that key. A pane inherits nothing from the shell, so there it is refused.
+  written back untouched. While something in it about a harness is not understood, `account` and `account list` say where,
+  and `acct use` moves nothing.
 
 Antigravity keeps one sign-in per machine user, so it has no accounts here.
 

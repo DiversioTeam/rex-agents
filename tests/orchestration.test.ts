@@ -26,7 +26,7 @@ import type {
   RexWindowSummary,
 } from "../src/rex/client.js";
 import type { Osc7501Record } from "../src/rex/osc.js";
-import { createPreSpawnLease, getProcessStartSignature, readPaneRegistration, updateLease } from "../src/rex/state.js";
+import { createPreSpawnLease, getProcessStartSignature, readPaneRegistration, updateLease, writeAccountBinding } from "../src/rex/state.js";
 
 class FakeRexClient implements RexClient {
   readonly binaryPath = "/fake/rex";
@@ -1273,10 +1273,11 @@ test("ACCT-1 no prompt reaches a peer whose sign-in changed since it started, al
   const opts = { env: callerEnv, target, prompt: "hello", noWait: true };
   // The peer was started on "personal": its lease keeps the folder and the number that were checked then.
   const { leaseId } = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
-    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false,
-    account: "personal", accountHome: folder, accountIdentity: "acct-personal" }, callerEnv);
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false, account: "personal" }, callerEnv);
   await updateLease(leaseId, { status: "active", blockId: target, spawnedPid: process.pid,
     spawnedStartSig: getProcessStartSignature(process.pid) }, callerEnv);
+  const started = { blockId: target, harness: "codex", account: "personal", folder, usual: false, identity: "acct-personal", unchecked: false, pid: process.pid };
+  writeAccountBinding(started, callerEnv);
   assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
   assert.equal(pastes, 1);
 
@@ -1292,6 +1293,21 @@ test("ACCT-1 no prompt reaches a peer whose sign-in changed since it started, al
   signIn("acct-personal");
   assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
   assert.equal(pastes, 2);
+  // A record that can't be read is not "no record": nothing is sent.
+  const { getStateRoot } = await import("../src/rex/state.js");
+  writeFileSync(join(getStateRoot(callerEnv), "account-bindings", "block_acct.json"), "{half");
+  await assert.rejects(askPeer(fake, registry, opts), /was started with can't be read.*Nothing was sent/);
+  assert.equal(pastes, 2);
+  // A record without the program's number still counts: a start that was interrupted is no way around the check.
+  signIn("acct-somebody");
+  writeAccountBinding({ ...started, pid: undefined }, callerEnv);
+  await assert.rejects(askPeer(fake, registry, opts), /Nothing was sent/);
+  // Another program in that pane is not that peer, and a peer started as it is has nothing to compare with.
+  writeAccountBinding({ ...started, pid: process.pid + 1 }, callerEnv);
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  writeAccountBinding({ ...started, identity: null, unchecked: true }, callerEnv);
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  assert.equal(pastes, 4);
 });
 
 test("A queued timeout is retrievable and removes only its own edge", async t => {

@@ -4,7 +4,7 @@ const host = "--host --server -H";
 const scope = host + " --cwd -c --allow-cross-repo";
 const sessions = "--session -s";
 const permissions = "--read-only --allow-actions --dangerous --subagents";
-const prompt = scope + " " + permissions + " --wait --prompt-file --effort --write-dir --account";
+const prompt = scope + " " + permissions + " --wait --prompt-file --effort --write-dir --account --as-is";
 const mode = "--mode --headless --keep";
 const raw = "--raw-unredacted";
 
@@ -66,7 +66,10 @@ const topics: Record<string, Topic> = {
       "adopt NAME: after signing in, record who is signed in. A sign-in can only have one name. add never changes what was recorded.",
       "env NAME: lines for eval. shell: prints an `acct` function. Put `eval \"$(rex-agents account shell)\"` in your shell profile once.",
       "Then `acct use NAME` changes the shell it is typed in, and peers started from that shell follow it.",
-      "Without --account, a launch from a shell on a named account is refused only when somebody else is signed in there.",
+      "Every new peer gets one of these answers: not in use (nothing is named for that harness, nothing changes), proven (the",
+      "account's recorded sign-in is the one in its folder), key (a key the harness reads reaches a peer without a pane), or refused.",
+      "Refused is everything else: signed out, never recorded, somebody else, can't tell. --as-is starts a signed-out or",
+      "never-recorded account's folder anyway, and says that nothing was checked. account shows the answer for this shell.",
       "Start a peer on an account with --account NAME on spawn, ask new: or fanout. A folder with another sign-in than the recorded one is refused.",
       "A key or token in the shell (ANTHROPIC_API_KEY, CODEX_API_KEY and the like) would be used instead of a sign-in. account says so,",
       "a peer on a named account is started without it, and acct use takes it out of that shell.",
@@ -168,6 +171,7 @@ const options: Record<string, [string, string]> = {
   "--max-depth": ["--max-depth N", "Set the recursion limit. Default 1 unless configured."],
   "--allow-privileged-target": ["--allow-privileged-target", "Allow actions on a privileged, unleased target."],
   "--account": ["--account NAME", "New local peers only. Start on this named account. See rex-agents account."],
+  "--as-is": ["--as-is", "New local peers only. Start in the account's folder whoever is signed in there. Nothing is checked."],
   "--label": ["--label TEXT", "What screens show for the account. Never an address."],
   "--usual": ["--usual", "Name the sign-ins in the usual folders instead of making new ones."],
   "--as": ["--as, --alias @NAME", "Bind a server-scoped alias when ready."],

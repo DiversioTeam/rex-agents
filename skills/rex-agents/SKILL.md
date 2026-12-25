@@ -124,6 +124,7 @@ An account is a name the user gave to one sign-in, with its own folder per harne
 - A launch on an account whose folder holds another sign-in is refused before anything starts. Report it. Do not retry on another account.
 - `--account` starts local peers only. A peer that is already running stays on the account it was started on.
 - Without `--account`, a new peer starts on the account the calling shell is on. Say which one that is (`rex-agents account`) before a costly run.
+- A launch is refused unless the account is proven: its recorded sign-in is the one in its folder. Report the reason as it is printed. Never add `--as-is` on your own: it starts a folder whoever is signed in there, and only the user may ask for that.
 - A prompt to a running peer is held back when the sign-in in its folder changed since it started. Report it; do not start a replacement on another account.
 - If a command says `accounts.json` can't be read or is not valid, stop. Do not edit, move or delete that file: it is the user's.
 - A key in the shell (`ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like) outranks a sign-in. `rex-agents account` names it. Never unset, print or move a key yourself: tell the user.

@@ -1,14 +1,5 @@
 import { requirePrompt } from "./prompt.js";
-import {
-  accountCommandPrefix,
-  accountFolderEnv,
-  accountLaunchEnv,
-  applyAccountLaunch,
-  resolveAccountLaunch,
-  shellFolderPrefix,
-  shellLaunch,
-  warnUnchecked,
-} from "./accounts.js";
+import { accountFolderEnv, accountLaunchEnv, paneLaunch } from "./accounts.js";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -19,6 +10,8 @@ import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, Subagent
 import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
+  readAccountBinding,
+  writeAccountBinding,
   createPreSpawnLease,
   getProcessStartSignature,
   isProcessInstanceAlive,
@@ -48,6 +41,8 @@ export interface SpawnOptions {
   writeDir?: string;
   /** Start on this named account. Local peers only. The sign-in is checked first. */
   account?: string;
+  /** Start in the account's folder as it is, whoever is signed in there. */
+  asIs?: boolean;
   permissionProfile?: PermissionProfile;
   subagentPolicy?: SubagentPolicy;
   ephemeral?: boolean;
@@ -218,7 +213,6 @@ export async function openPeerPaneInRex(
   if (opts.account && isRemoteServer) {
     throw new Error("--account starts local peers only. Accounts are folders on this machine.");
   }
-  const callerEnv = env;
 
   if (!adapter.capabilities.interactiveTui) {
     throw new Error(`${adapter.id} only supports --headless execution`);
@@ -229,14 +223,11 @@ export async function openPeerPaneInRex(
   const who = rex.whoami();
   const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
   const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
-  // Without --account, a shell that is on a named account starts the peer on that one, with the same check: what
-  // the caller's shell says and what the pane does must not differ. This machine reached by its own host label is
-  // this machine, so it is asked only once it is known where the pane really opens.
-  const accountLaunch = opts.account ? resolveAccountLaunch(adapter.id, opts.account, env) : isEffectivelyRemote ? undefined : shellLaunch(adapter.id, env, "pane");
-  if (accountLaunch) {
-    warnUnchecked(accountLaunch);
-    env = applyAccountLaunch(accountLaunch, env);
-  }
+  // One decision about accounts for this pane, asked once it is known where the pane really opens: this machine
+  // reached by its own host label is this machine. Another machine has folders of its own and is asked nothing.
+  const pane = isEffectivelyRemote ? { env, prefix: [] as string[], launch: undefined } : paneLaunch(adapter.id, { account: opts.account, asIs: opts.asIs }, env);
+  const accountLaunch = pane.launch;
+  env = pane.env;
 
   let targetCwd: string;
   if (isEffectivelyRemote) {
@@ -300,9 +291,7 @@ export async function openPeerPaneInRex(
   // The pane inherits nothing from the caller, so the account's folder goes into the command itself.
   const launchCommand = isEffectivelyRemote
     ? [remoteAbsBin!, ...plan.command.slice(1)]
-    : accountLaunch
-      ? [...accountCommandPrefix(accountLaunch), ...plan.command]
-      : [...shellFolderPrefix(adapter.id, callerEnv), ...plan.command];
+    : [...pane.prefix, ...plan.command];
 
   const placement = opts.placement ?? {
     kind: "window",
@@ -323,8 +312,6 @@ export async function openPeerPaneInRex(
       ownerBlockId: callerBlockId,
       writeDir,
       account: accountLaunch?.account,
-      accountHome: accountLaunch?.home,
-      accountIdentity: accountLaunch?.identity,
       ephemeral: opts.ephemeral ?? false,
       ownsWindow,
       permissionProfile,
@@ -361,6 +348,22 @@ export async function openPeerPaneInRex(
   if (!blockId) {
     await updateLease(lease.leaseId, { status: "released" }, env);
     throw new Error(`Rex did not return a block_id when spawning ${adapter.id}`);
+  }
+
+  // What this pane's peer was started with, before anything is sent to it.
+  if (accountLaunch) {
+    writeAccountBinding(
+      {
+        blockId,
+        harness: adapter.id,
+        account: accountLaunch.account,
+        folder: accountLaunch.folder,
+        usual: accountLaunch.home === null,
+        identity: accountLaunch.identity,
+        unchecked: !accountLaunch.checked,
+      },
+      env,
+    );
   }
 
   lease =
@@ -589,6 +592,9 @@ export async function waitForOpenedPeerPane(
       },
       env,
     )) ?? lease;
+  // The record of what this peer was started with now names its program too.
+  const bound = isEffectivelyRemote ? null : readAccountBinding(blockId, env);
+  if (bound?.state === "found") writeAccountBinding({ ...bound.binding, pid: spawnedPid }, env);
 
   if (!isEffectivelyRemote && plan.sessionUuid) {
     registerPaneSession(
@@ -729,6 +735,8 @@ export async function runHeadlessPeer(
     redact?: boolean;
     /** Start on this named account. The sign-in is checked first. */
     account?: string;
+    /** Start in the account's folder as it is, whoever is signed in there. */
+    asIs?: boolean;
     env?: NodeJS.ProcessEnv;
   },
 ): Promise<HeadlessRunResult> {
@@ -744,7 +752,7 @@ export async function runHeadlessPeer(
   if (!adapter || !adapter.buildHeadlessExec) {
     throw new Error(`Harness "${opts.harness}" does not support --headless execution`);
   }
-  env = accountLaunchEnv(adapter.id, opts.account, env);
+  env = accountLaunchEnv(adapter.id, opts.account, env, opts.asIs);
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
   assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "run headless");

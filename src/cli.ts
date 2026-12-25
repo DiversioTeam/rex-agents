@@ -237,7 +237,7 @@ function accountAdvice(
   for (const row of rows.filter((one) => (one.overriddenBy?.length ?? 0) > 0)) {
     lines.push(
       `${row.overriddenBy!.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of the account shown.` +
-        " A peer started by rex-agents on a named account leaves it out.",
+        " A peer that rex-agents starts on a named account whose sign-in is as recorded leaves it out.",
     );
   }
   const unchecked = [...new Set(rows.filter((row) => row.state === "unchecked").map((row) => row.harness))];
@@ -280,12 +280,26 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
     const shown = new Set(rows.map((row) => `${row.harness}:${row.account}`));
     const elsewhere = [...new Set(listProfiles().filter((row) => ["other", "unknown"].includes(row.state) && !shown.has(`${row.harness}:${row.account}`)).map((row) => row.account))];
     const others = elsewhere.length ? `\n\nNot as recorded: ${elsewhere.map((one) => `"${one}"`).join(", ")}. See: rex-agents account list` : "";
+    // What a peer started from this shell would do, where the lines above don't already say it.
+    const said = new Set(["other", "unknown"]);
+    const starts = rows.flatMap((row) => {
+      const refused = row.peers.pane === "refused" || row.peers.headless === "refused";
+      if (row.peers.headless === "key") {
+        return [
+          `A ${row.harness} peer started from this shell without a pane uses ${row.peers.keys.join(", ")}, not a sign-in.` +
+            (row.peers.pane === "refused" ? " In a pane it is refused: a pane gets nothing from this shell." : ""),
+        ];
+      }
+      return refused && !said.has(row.state) ? [`A ${row.harness} peer started from this shell is refused. ${row.peers.why ?? ""}`.trim()] : [];
+    });
+    if (rows.some((row) => row.peers.pane === "refused" || row.peers.headless === "refused")) process.exitCode = 1;
     say(
       { harnesses: rows },
       accountRows(rows, false) +
         (nothing && names.length === 0 && noteTrouble().length === 0 ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : "") +
         (nothing && names.length > 0 ? `\n\nThis shell is on folders without a name. Named: ${names.join(", ")}. See them with: rex-agents account list` : "") +
         advice +
+        (starts.length ? `\n${advice ? "" : "\n"}${starts.join("\n")}` : "") +
         others +
         noteAdvice(),
     );
@@ -296,7 +310,7 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   if (sub === "list" || sub === "ls") {
     const rows = only(listProfiles());
     const keyed = whichAccounts().filter((row) => row.overriddenBy.length > 0 && rows.some((one) => one.harness === row.harness));
-    const keys = keyed.map((row) => `${row.overriddenBy.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of a sign-in. A peer started by rex-agents on a named account leaves it out.`);
+    const keys = keyed.map((row) => `${row.overriddenBy.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of a sign-in. A peer that rex-agents starts on a named account whose sign-in is as recorded leaves it out.`);
     const trouble = noteAdvice();
     if (trouble) process.exitCode = 1;
     say({ accounts: rows, notUnderstood: noteTrouble() }, rows.length || trouble ? (rows.length ? accountRows(rows) : "No account in the note could be used.") + accountAdvice(rows) + (keys.length ? `\n${keys.join("\n")}` : "") + trouble : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
@@ -394,13 +408,16 @@ async function main(): Promise<void> {
     if (has("--account") && ["--host", "--server", "-H"].some(has)) {
       throw new Error("--account starts local peers only. Accounts are folders on this machine.");
     }
+    if (has("--as-is") && ["--host", "--server", "-H"].some(has)) {
+      throw new Error("--as-is is about account folders on this machine. It doesn't apply to another host.");
+    }
     if (permissions.length > 1) {
       throw new Error(`Cannot combine ${permissions[0]} with ${permissions.slice(1).join(" or ")}. Choose one permission option.`);
     }
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
       const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--parent", "--lease-id", "--allow-privileged-target"]
-        : ["--model", "--effort", "--write-dir", "--account", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
+        : ["--model", "--effort", "--write-dir", "--account", "--as-is", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
     if (cmd === "spawn" && has("--split") && (has("--session") || has("-s") || has("--window"))) {
@@ -914,6 +931,7 @@ async function main(): Promise<void> {
             effort: flags.values.get("--effort"),
             writeDir,
             account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
             permissionProfile,
             subagentPolicy: subagents,
             allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
@@ -940,6 +958,7 @@ async function main(): Promise<void> {
           effort: flags.values.get("--effort"),
           writeDir,
           account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
           permissionProfile,
           subagentPolicy: subagents,
           ephemeral: !keep,
@@ -1087,6 +1106,7 @@ async function main(): Promise<void> {
         effort: flags.values.get("--effort"),
         writeDir,
         account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
         permissionProfile,
         subagentPolicy: parseSubagentPolicy(flags.values.get("--subagents")),
         ephemeral: flags.booleans.has("--ephemeral"),
@@ -1149,6 +1169,7 @@ async function main(): Promise<void> {
         effort: flags.values.get("--effort"),
         writeDir,
         account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
         prompt,
         mode,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),
