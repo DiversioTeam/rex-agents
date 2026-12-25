@@ -300,6 +300,26 @@ What the rebuild costs, as the owner was told: a shell on a named account that i
 
 Still open: A58 (the fake Rex in the tests ignores the callback before Enter), and the documented limits in the README.
 
+### Review of the rebuild
+
+Two reviewers from different model families read `4ff7d4b`. One: "At launch, yes", the class is gone; it remained before a prompt, and "under proven: the answer is only as good as the sign-in files it reads". The other: "it moved". Neither would merge yet. Fixed in the commit after `d406e2c`:
+
+| ID | What was wrong | Who found it | Guarded by |
+| --- | --- | --- | --- |
+| A59 | After a restart in the same pane the program has another process number, and the prompt check was skipped. | Reviewer | "what the reviewers of the rebuild found stays found" (`stillThatPeer`) |
+| A60 | `--as-is` lost to a key in the shell: the peer used the key and never said that nothing was checked. | Both reviewers | "every launch gets exactly one answer…" |
+| A61 | A pane's record was cleared away after sixty days whether or not its program still ran, and a record folder that may not be entered read as "no record". | Both reviewers | "what the reviewers of the rebuild found stays found" |
+| A62 | Two profiles written with one folder gave the first of them, and `--as-is` lifted both that doubt and a note that isn't understood. | Reviewer | same test |
+| A63 | A pane on the usual account used the usual folder of the Rex server's home, not the caller's. | Reviewer | same test (`HOME=` in the pane's command) |
+| A64 | A folder written relative to the shell's directory meant another place when the peer started elsewhere. | Reviewer | same test |
+| A65 | Claude: an older `.config.json` in the folder was not read, and the usual folder's two files could name two accounts for its one credential. `CLAUDE_SECURESTORAGE_CONFIG_DIR` was not taken away from a proven peer. | Reviewer | same test; the variable only by the list |
+
+Left open from that review, on purpose:
+
+- A pane on a folder without a name gets whatever key the Rex server itself was started with. The screen can't know that server's environment.
+- The checks before the paste and before Enter are still not forced by a test (A58).
+- What Claude and Codex really do with each file was read from their documentation and from one installed version, not tried with a real sign-in.
+
 ### Verdict
 
-NOT READY YET. The first six rounds found ways for work to land on another plan than the one named or shown, and the last three kept finding the same fault in new places. The rebuild in `4ff7d4b` removes the place that fault lived in: there is no longer an answer that means both "nothing to say" and "can't tell". It is being read by two model families. Before anything is merged or released: that review clean, and one try with real sign-ins on a machine whose owner agreed. Until then the branch stays local.
+NOT READY YET, and close. Six rounds found ways for work to land on another plan than the one named or shown. The rebuild removes the place that fault lived in at launch, by both reviewers' reading of it. What they found after it is fixed, with tests, and that last commit is unreviewed. Before anything is merged or released: one more read of that commit by two families, and one try with real sign-ins on a machine whose owner agreed. Until then the branch stays local.

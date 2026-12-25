@@ -78,6 +78,7 @@ export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = Objec
       "CLAUDE_CODE_OAUTH_TOKEN",
       "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
       "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+      "CLAUDE_SECURESTORAGE_CONFIG_DIR",
       "CLAUDE_CODE_USE_BEDROCK",
       "CLAUDE_CODE_USE_VERTEX",
       "CLAUDE_CODE_USE_FOUNDRY",
@@ -557,9 +558,25 @@ function readSignIn(harness: string, home: string, usual: boolean): SignIn {
   if (harness === "claude") {
     // Two files. One says who signed in. In its usual place Claude keeps it beside its folder, not in it. The
     // other holds the credential itself (on a Mac that is in the keychain, and there is no such file).
-    const file = usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json");
+    // An older file inside the folder says it instead, when it is there and not empty.
+    const older = join(home, ".config.json");
+    let legacy = false;
+    try {
+      legacy = statSync(older).size > 0;
+    } catch {
+      legacy = false;
+    }
+    const file = legacy ? older : usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json");
     const credential = join(home, ".credentials.json");
-    if (!usual && (isLink(file) || isLink(credential))) return cantTell;
+    if (!usual && (isLink(file) || isLink(credential) || isLink(older))) return cantTell;
+    // The usual folder has one credential and can have two files that say whose it is: the one beside it, and
+    // one inside it from a time the variable named this folder. When they name two accounts, nobody can tell.
+    if (usual && !legacy) {
+      const inner = readJson(join(home, ".claude.json"))?.oauthAccount as Record<string, unknown> | null | undefined;
+      const outer = readJson(file)?.oauthAccount as Record<string, unknown> | null | undefined;
+      const [a, b] = [inner?.organizationUuid ?? inner?.accountUuid, outer?.organizationUuid ?? outer?.accountUuid];
+      if (!empty(a) && !empty(b) && a !== b) return cantTell;
+    }
     const said = reach(file);
     const held = reach(credential);
     if (said === "shut" || held === "shut") return cantTell;
@@ -849,6 +866,8 @@ export interface AccountLaunch {
   folder: string;
   /** The person asked to start there as it is, whoever is signed in. */
   asIs?: boolean;
+  /** For the usual folder: the home folder it is the usual folder of. A pane is told, so it is not the Rex server's. */
+  userHome?: string;
 }
 
 /**
@@ -859,7 +878,7 @@ export type LaunchDecision =
   /** The note says nothing about this harness. The command and its environment stay as they always were. */
   | { kind: "not_in_use" }
   /** Accounts are in use, and the folder this shell is on is certainly none of them. A pane gets that folder. */
-  | { kind: "unnamed"; prefix: string[] }
+  | { kind: "unnamed"; prefix: string[]; variable: string; folder: string | null }
   /** The folder has one name and its sign-in is the recorded one. Start there, without keys. */
   | { kind: "proven"; launch: AccountLaunch }
   /** The person said to start in that account's folder as it is. Nothing was checked, and that is recorded. */
@@ -904,10 +923,13 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
     home: profile.home === null ? null : home,
     folder: home,
     ...(asIs ? { asIs: true } : {}),
+    ...(profile.home === null ? { userHome: env.HOME?.trim() || homedir() } : {}),
   });
   if (profile.home !== null && isLink(home)) {
     return refused(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was started.`);
   }
+  const shared = Object.entries(note.profiles[harness] ?? {}).find(([other, p]) => other !== name && real(profileHome(harness, p, env).home) === real(home) && (p.home === null) === (profile.home === null));
+  if (shared) return refused(`"${name}" and "${shared[0]}" have the same ${harness} folder (${home}), so it can't be told which one is meant. Nothing was started.`);
   if (!known.checks) {
     // Where nobody can be checked, the folder at least has to be one.
     if (profile.home !== null) {
@@ -943,8 +965,9 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
       );
     case "signed_out":
     case "unrecorded":
-      if (keys.length > 0) return { kind: "key", account: name, keys };
+      // "As it is" was said in so many words, so it is not a key that decides.
       if (ask.asIs) return { kind: "as_is", launch: launch(false, true) };
+      if (keys.length > 0) return { kind: "key", account: name, keys };
       return refused(
         (state === "signed_out"
           ? `Nobody is signed in to ${harness} for "${name}". Sign in once: ${signInHint(harness, profile.home)}`
@@ -995,18 +1018,18 @@ export function decideLaunch(harness: string, ask: LaunchAsk, env: NodeJS.Proces
   if (at.name) return assess(harness, at.name, note, env, ask, false);
   // No name for this folder. That is "certainly none of them" only when no two names lead to this one place and
   // everything the note says about this harness was understood. Otherwise nobody can tell.
-  if (!ask.asIs) {
-    if (at.ambiguous) return refused(`Two ${harness} accounts lead to the folder this shell is on (${at.home}), so it can't be told which one is meant. Nothing was started.`);
-    if (murky(note, harness)) {
-      return refused(
-        `The note says something about ${harness} that this version doesn't understand, so it can't be told which account this shell is on. ` +
-          `See: rex-agents account list. Nothing was started.` +
-          AS_IS_HINT,
-      );
-    }
+  // "As it is" lifts neither: it stands for a sign-in nobody proved, not for a folder nobody can place.
+  if (at.ambiguous) return refused(`Two ${harness} accounts lead to the folder this shell is on (${at.home}), so it can't be told which one is meant. Nothing was started.`);
+  if (murky(note, harness)) {
+    return refused(
+      `The note says something about ${harness} that this version doesn't understand, so it can't be told which account this shell is on. ` +
+        `See: rex-agents account list. Nothing was started.`,
+    );
   }
   const told = env[known.variable]?.trim();
-  return { kind: "unnamed", prefix: told ? ["/usr/bin/env", `${known.variable}=${resolve(told)}`] : ["/usr/bin/env", "-u", known.variable] };
+  // The folder as a whole path: a peer may start in another directory, where a relative one means another place.
+  const folder = told ? resolve(told) : null;
+  return { kind: "unnamed", folder, variable: known.variable, prefix: folder ? ["/usr/bin/env", `${known.variable}=${folder}`] : ["/usr/bin/env", "-u", known.variable] };
 }
 
 /**
@@ -1094,8 +1117,9 @@ function findProfile(harness: string, note: AccountsNote, env: NodeJS.ProcessEnv
   const told = env[known.variable]?.trim();
   const home = told ? resolve(told) : usualHome(harness, env);
   const candidates = Object.entries(note.profiles[harness] ?? {}).filter(([, profile]) => sameSignIn(known, profile, Boolean(told)));
-  const exact = candidates.find(([, profile]) => profileHome(harness, profile, env).home === home);
-  if (exact) return { name: exact[0], ambiguous: false, home };
+  const exact = candidates.filter(([, profile]) => profileHome(harness, profile, env).home === home);
+  if (exact.length > 1) return { ambiguous: true, home };
+  if (exact.length === 1) return { name: exact[0]![0], ambiguous: false, home };
   const same = candidates.filter(([, profile]) => real(profileHome(harness, profile, env).home) === real(home));
   return same.length === 1 ? { name: same[0]![0], ambiguous: false, home } : { ambiguous: same.length > 1, home };
 }
@@ -1173,9 +1197,32 @@ export function processFolderEnv(harness: string, pid: number | undefined, env: 
 export function accountLaunchEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv, asIs = false): NodeJS.ProcessEnv {
   const decision = decideLaunch(harness, { account, how: "headless", asIs }, env);
   if (decision.kind === "refused") throw new Error(decision.reason);
+  if (decision.kind === "unnamed" && decision.folder) return { ...env, [decision.variable]: decision.folder };
   if (decision.kind !== "proven" && decision.kind !== "as_is") return env;
   warnUnchecked(decision.launch);
   return applyAccountLaunch(decision.launch, env);
+}
+
+/**
+ * Whether a record of what a pane was started with is about the program that runs there now. The same program:
+ * yes. Another one, as after a restart in that pane: yes unless it can be seen to use another folder. Where its
+ * folder can't be seen, the record still counts: checking a sign-in once too often costs nothing.
+ */
+export function stillThatPeer(harness: string, started: { folder: string; pid?: number }, pid: number | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+  const known = ACCOUNT_HARNESSES[harness];
+  if (!known || !started.pid || !pid || started.pid === pid) return true;
+  let raw: string;
+  try {
+    raw = readFileSync(`/proc/${pid}/environ`, "utf8");
+  } catch {
+    return true;
+  }
+  if (!raw) return true;
+  const entries = raw.split("\0");
+  const value = (name: string) => entries.find((entry) => entry.startsWith(`${name}=`))?.slice(name.length + 1).trim();
+  const told = value(known.variable);
+  const folder = told ? resolve(told) : join(value("HOME") || env.HOME?.trim() || homedir(), known.usual);
+  return real(folder) === real(started.folder);
 }
 
 /**
@@ -1215,7 +1262,9 @@ export function warnUnchecked(launch: AccountLaunch): void {
 export function accountCommandPrefix(launch: AccountLaunch): string[] {
   // Also what the caller's own shell carries under a newer name: the Rex server may well carry the same.
   const without = stripped(launch.harness, process.env).flatMap((name) => ["-u", name]);
-  return ["/usr/bin/env", ...without, ...(launch.home === null ? ["-u", launch.variable] : [`${launch.variable}=${launch.home}`])];
+  // The usual folder is the usual folder of the caller's home, whatever home the Rex server was started with.
+  const usual = [...(launch.userHome ? [`HOME=${launch.userHome}`] : []), "-u", launch.variable];
+  return ["/usr/bin/env", ...without, ...(launch.home === null ? usual : [`${launch.variable}=${launch.home}`])];
 }
 
 function quote(value: string): string {

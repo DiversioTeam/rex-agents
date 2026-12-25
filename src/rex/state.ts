@@ -467,12 +467,18 @@ export function writeAccountBinding(binding: Omit<AccountBinding, "at">, env?: N
   const path = bindingPath(binding.blockId, env);
   const folder = ensurePrivateDir(join(getStateRoot(env), "account-bindings"));
   writePrivateJson(path, { ...binding, at: new Date().toISOString() });
-  // Panes come and go, and a pane's name is never used twice. Records of long ago are cleared away.
+  // Panes come and go, and a pane's name is never used twice. A record is cleared away only when the program it
+  // was written for is gone and a day has passed, or, where no program was ever noted, after two months.
   try {
-    const old = Date.now() - 60 * 24 * 60 * 60 * 1000;
+    const day = 24 * 60 * 60 * 1000;
     for (const name of readdirSync(folder)) {
       const file = join(folder, name);
-      if (file !== path && statSync(file).mtimeMs < old) unlinkSync(file);
+      if (file === path) continue;
+      const age = Date.now() - statSync(file).mtimeMs;
+      if (age < day) continue;
+      const pid = (readJsonIfExists<Partial<AccountBinding>>(file) ?? {}).pid;
+      const gone = typeof pid === "number" ? getProcessStartSignature(pid) === null : age > 60 * day;
+      if (gone) unlinkSync(file);
     }
   } catch {
     // Tidying is never a reason to fail a launch.
@@ -488,12 +494,13 @@ export function readAccountBinding(
   env?: NodeJS.ProcessEnv,
 ): { state: "none" } | { state: "damaged"; path: string } | { state: "found"; binding: AccountBinding } {
   const path = bindingPath(blockId, env);
-  if (!existsSync(path)) return { state: "none" };
   let parsed: Partial<AccountBinding> | null;
   try {
     parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<AccountBinding> | null;
-  } catch {
-    return { state: "damaged", path };
+  } catch (err) {
+    // Not there is no record. Anything else, as a folder that may not be entered, is a record that can't be read.
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? { state: "none" } : { state: "damaged", path };
   }
   const whole =
     parsed !== null &&

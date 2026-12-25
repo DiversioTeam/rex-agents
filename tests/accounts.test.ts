@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -32,6 +32,7 @@ import {
   removeAccount,
   resolveAccountLaunch,
   decideLaunch,
+  stillThatPeer,
   noteTrouble,
   paneLaunch,
   shellLaunch,
@@ -634,7 +635,9 @@ test("which reads the file the harness would read, and says when a shell is on f
   assert.deepEqual([told?.account, told?.state], [null, "unnamed"]);
   assert.equal(shellAccount("claude", named), undefined);
   assert.deepEqual(shellFolderPrefix("claude", named), ["/usr/bin/env", `CLAUDE_CONFIG_DIR=${join(env.HOME!, ".claude")}`], "the pane gets the variable as the shell has it");
-  assert.equal(whichAccounts(env).find((row) => row.harness === "claude")?.state, "ok");
+  // And the usual account itself is now in doubt: its folder has one credential and two files that name two
+  // accounts for it.
+  assert.equal(whichAccounts(env).find((row) => row.harness === "claude")?.state, "unknown");
   // Codex keeps its sign-in inside its folder either way, so there the variable changes nothing.
   assert.equal(shellAccount("codex", { ...env, CODEX_HOME: join(env.HOME!, ".codex") }), "company");
 
@@ -1233,8 +1236,9 @@ test("every launch gets exactly one answer, and only a proof, a key that arrives
   // A key that Codex really reads, in a peer that really gets it. The name other tools use for their key is neither.
   assert.equal(kinds({ ...moved, CODEX_API_KEY: "invented-key-never-shown" }), "refused / key");
   assert.equal(kinds({ ...moved, OPENAI_API_KEY: "invented-key-never-shown" }), "refused / refused");
-  // The plain word.
+  // The plain word. It was said, so it decides, also where a key would have: the peer then runs without that key.
   assert.equal(kinds(moved, { asIs: true }), "as_is / as_is");
+  assert.equal(kinds({ ...moved, CODEX_API_KEY: "invented-key-never-shown" }, { asIs: true }), "as_is / as_is");
   // By name the same, and a key excuses nothing: a named account is started without keys.
   assert.equal(kinds(env, { account: "personal" }), "refused / refused");
   assert.equal(kinds({ ...env, CODEX_API_KEY: "invented-key-never-shown" }, { account: "personal" }), "refused / refused");
@@ -1375,4 +1379,86 @@ test("a pane's record of what it was started with is written before anything is 
   // Refused: no pane, no record.
   await assert.rejects(open({ account: "personal" }), /Nobody is signed in to codex for "personal"/);
   assert.equal(block, 2);
+});
+
+test("what the reviewers of the rebuild found stays found", async () => {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...home() };
+  delete env.CODEX_HOME;
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  const folder = getAccountHome("codex", "personal", env);
+  const path = getAccountsPath(env);
+  const good = readFileSync(path, "utf8");
+  const edit = (change: (note: any) => void) => {
+    const note = JSON.parse(good);
+    change(note);
+    writeFileSync(path, JSON.stringify(note));
+  };
+
+  // The usual folder is the caller's, whatever home the Rex server was started with: a pane is told.
+  const usual = paneLaunch("codex", { account: "company" }, env).prefix;
+  assert.ok(usual.includes(`HOME=${env.HOME}`), usual.join(" "));
+  assert.ok(!paneLaunch("codex", { account: "personal" }, env).prefix.some((word) => word.startsWith("HOME=")));
+
+  // A folder written relative to where the shell stands still means that place when the peer starts elsewhere.
+  const elsewhere = { ...env, CODEX_HOME: "profiles/current" };
+  const from = decideLaunch("codex", { how: "headless" }, elsewhere);
+  assert.deepEqual(from.kind === "unnamed" ? from.folder : from, join(process.cwd(), "profiles", "current"));
+  assert.equal((await runHeadlessPeer(echoingCodex(), { harness: "codex", cwd: process.cwd(), prompt: "ping", env: elsewhere })).replyMarkdown, `home=${join(process.cwd(), "profiles", "current")}`);
+
+  // Two names written for one folder: nobody can tell which is meant, from the shell or by name, as it is or not.
+  edit((note) => (note.profiles.codex.other = { home: folder, identity: "acct-other" }) && (note.accounts.other = { label: "Other" }));
+  for (const asIs of [false, true]) {
+    assert.match(JSON.stringify(decideLaunch("codex", { how: "pane", asIs }, { ...env, CODEX_HOME: folder })), /refused.*Two codex accounts lead to the folder/);
+    assert.match(JSON.stringify(decideLaunch("codex", { how: "pane", account: "personal", asIs }, env)), /refused.*have the same codex folder/);
+  }
+  // Something in the note that isn't understood is not lifted by "as it is" either.
+  edit((note) => (note.profiles.codex.personal.home = "~/somewhere"));
+  assert.equal(decideLaunch("codex", { how: "pane", asIs: true }, { ...env, CODEX_HOME: folder }).kind, "refused");
+  writeFileSync(path, good);
+
+  // Claude: an older file in the folder says who, when it is there. And the usual folder's two files must agree.
+  addAccount("side", { harnesses: ["claude"] }, env);
+  const claude = getAccountHome("claude", "side", env);
+  writeFileSync(join(claude, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-side" } }));
+  adoptAccount("side", ["claude"], env);
+  const state = (account: string) => listProfiles(env).find((row) => row.account === account && row.harness === "claude")?.state;
+  assert.equal(state("side"), "ok");
+  writeFileSync(join(claude, ".config.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
+  assert.equal(state("side"), "other");
+  assert.equal(state("company"), "ok");
+  writeFileSync(join(env.HOME!, ".claude", ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
+  assert.equal(state("company"), "unknown");
+
+  // A record of a pane counts for another program in that pane too, unless that one can be seen in another folder.
+  const record = { folder, pid: process.pid + 100000 };
+  if (existsSync(`/proc/${process.pid}/environ`)) {
+    assert.equal(stillThatPeer("codex", record, process.pid, env), false, "this test runs with another folder than the record's");
+  }
+  assert.equal(stillThatPeer("codex", record, 2 ** 30, env), true, "a program whose folder can't be seen is still held to it");
+  assert.equal(stillThatPeer("codex", { folder }, process.pid, env), true);
+  assert.equal(stillThatPeer("codex", { folder, pid: process.pid }, process.pid, env), true);
+
+  // A record is not cleared away by age while its program runs, and one that can't be reached is not "none".
+  env.XDG_STATE_HOME = join(env.HOME!, ".local", "state");
+  delete env.REX_AGENTS_STATE_DIR;
+  const base = { harness: "codex", account: "personal", folder, usual: false, identity: "acct-personal", unchecked: false };
+  writeAccountBinding({ ...base, blockId: "block:alive", pid: process.pid }, env);
+  writeAccountBinding({ ...base, blockId: "block:gone", pid: 2 ** 30 }, env);
+  const dir = join(getStateRoot(env), "account-bindings");
+  const longAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  for (const name of ["block_alive.json", "block_gone.json"]) utimesSync(join(dir, name), longAgo, longAgo);
+  writeAccountBinding({ ...base, blockId: "block:new", pid: process.pid }, env);
+  assert.equal(readAccountBinding("block:alive", env).state, "found");
+  assert.equal(readAccountBinding("block:gone", env).state, "none");
+  if (process.getuid?.() !== 0) {
+    chmodSync(dir, 0o000);
+    try {
+      assert.equal(readAccountBinding("block:alive", env).state, "damaged");
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  }
 });

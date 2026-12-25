@@ -1,4 +1,4 @@
-import { accountFolderEnv, processFolderEnv, recheckAccount } from "./accounts.js";
+import { accountFolderEnv, processFolderEnv, recheckAccount, stillThatPeer } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
@@ -530,8 +530,10 @@ export async function askPeer(
   if (bound.state === "damaged") {
     throw new Error(`What the peer in ${peer.blockId} was started with can't be read (${bound.path}), so it can't be told whether its sign-in changed. Nothing was sent. Start a new peer.`);
   }
+  // Another program in that pane, as after a restart, is still held to the record unless it can be seen to use
+  // another folder.
   const startedWith =
-    bound.state === "found" && bound.binding.harness === peer.harness && (!bound.binding.pid || bound.binding.pid === peer.harnessPid) ? bound.binding : null;
+    bound.state === "found" && bound.binding.harness === peer.harness && stillThatPeer(peer.harness, bound.binding, peer.harnessPid, callerEnv) ? bound.binding : null;
   recheckAccount(peer.harness, startedWith, callerEnv);
   // A peer that was started on a named account keeps its conversation in that account's folder.
   env = accountFolderEnv(peer.harness, peer.lease?.account, env);
