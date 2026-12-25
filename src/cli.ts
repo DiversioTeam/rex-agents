@@ -107,6 +107,7 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
       if (next === undefined || (!HYPHEN_VALUE_FLAGS.has(arg) && next.startsWith("-") && next !== "-")) {
         throw new Error(`Flag ${arg} requires a value.`);
       }
+      if (!next.trim()) throw new Error(`Flag ${arg} requires a non-empty value.`);
       values.set(arg, argv[++i]!);
       continue;
     }
@@ -182,8 +183,10 @@ async function main(): Promise<void> {
     validateFlags(cmd, flags.values, flags.booleans, VALUE_FLAGS);
     const has = (flag: string) => flags.booleans.has(flag) || flags.values.has(flag);
     const writeDir = flags.values.get("--write-dir");
-    if (writeDir !== undefined && ["--host", "--server", "-H", "--dangerous", "--allow-actions", "--read-only"].some(has)) {
-      throw new Error("--write-dir is local and conflicts with --host and other permission profiles.");
+    const permissions = ["--dangerous", "--read-only", "--allow-actions"].filter(has);
+    const conflicts = [...permissions, ...["--host", "--server", "-H"].filter(has)];
+    if (writeDir !== undefined && conflicts.length) {
+      throw new Error(`--write-dir is local and conflicts with ${conflicts.join(", ")}.`);
     }
     const mode = flags.values.get("--mode");
     if (mode && (!["pane", "headless"].includes(mode) || (mode === "pane" && has("--headless")))) {
@@ -191,8 +194,8 @@ async function main(): Promise<void> {
     }
     const headless = mode === "headless" || has("--headless");
     if (headless && has("--keep")) throw new Error("--keep requires pane mode.");
-    if (["--allow-actions", "--dangerous", "--read-only"].filter(has).length > 1) {
-      throw new Error("Cannot combine --dangerous with --read-only or --allow-actions. Choose one permission option.");
+    if (permissions.length > 1) {
+      throw new Error(`Cannot combine ${permissions[0]} with ${permissions.slice(1).join(" or ")}. Choose one permission option.`);
     }
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");

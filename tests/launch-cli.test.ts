@@ -175,3 +175,25 @@ test("CLI-4 empty prompts never launch a peer or send the permission instruction
     assert.match(JSON.parse(out.stdout).error, /non-empty prompt/);
   }
 });
+
+test("CLI-5 blank launch options and permission conflicts identify only the supplied flags", t => {
+  const root = mkdtempSync(join(tmpdir(), "modes-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "rex");
+  const marker = join(root, "marker");
+  writeFileSync(bin, '#!/bin/sh\ntouch "$MARKER"\nexit 1\n', { mode: 0o700 });
+  const error = (...flags: string[]) => {
+    const out = cli(["ask", "new:agy", "--json", "check", ...flags], { MARKER: marker, REX_CLI_PATH: bin });
+    assert.equal(out.status, 1);
+    assert.equal(existsSync(marker), false);
+    return JSON.parse(out.stdout).error as string;
+  };
+  for (const flags of [["--mode="], ["--mode",""], ["--mode","  "]]) {
+    assert.match(error(...flags), /--mode requires a non-empty value/);
+  }
+  for (const flags of [["--allow-actions","--read-only"], ["--dangerous","--read-only"],
+    ["--dangerous","--allow-actions"], ["--read-only","--dangerous","--allow-actions"]]) {
+    assert.deepEqual(error(...flags).match(/--[a-z-]+/g)?.sort(), flags.sort());
+  }
+  assert.deepEqual(error("--write-dir", root, "--read-only").match(/--[a-z-]+/g)?.sort(), ["--read-only","--write-dir"]);
+});

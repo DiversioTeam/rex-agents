@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Reject blank launch options consistently and name the conflicting permissions in the error.
 - Verify Homebrew updates on the same branch the tap clone selected, including taps whose default branch has changed.
 
 - Restore the default depth of one for an empty `REX_AGENTS_MAX_DEPTH`. Explicit zero and invalid numeric limits remain errors.
