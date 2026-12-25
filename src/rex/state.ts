@@ -439,6 +439,24 @@ export async function updateLease(
   });
 }
 
+/**
+ * The account a pane's peer was started on, with the folder and number that were checked then. A lease stops
+ * giving its holder rights after some hours. What the peer was started with stays true for as long as that program
+ * runs, so this is read whatever the lease's age. The caller compares the program before trusting it.
+ */
+export function accountSnapshotForBlock(
+  filter: { serverInstanceId?: string; blockId: string },
+  env?: NodeJS.ProcessEnv,
+): Pick<PaneLease, "account" | "accountHome" | "accountIdentity" | "spawnedPid" | "spawnedStartSig" | "harness"> | null {
+  const storePath = join(getStateRoot(env), "leases.json");
+  const raw = readJsonIfExists<LeaseStoreFile>(storePath) ?? { leases: [] };
+  const found = raw.leases
+    .filter((l) => l.status !== "released" && l.blockId === filter.blockId && l.account)
+    .filter((l) => !filter.serverInstanceId || l.serverInstanceId === filter.serverInstanceId)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  return found ?? null;
+}
+
 export function listActiveLeases(
   filter?: { serverInstanceId?: string; blockId?: string; ownerBlockId?: string },
   env?: NodeJS.ProcessEnv,

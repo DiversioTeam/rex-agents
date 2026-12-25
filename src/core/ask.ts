@@ -8,6 +8,7 @@ import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } 
 import { confirmPaste, readComposer } from "./paste.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
+  accountSnapshotForBlock,
   DeliveryQueueTimeout,
   getProcessStartSignature,
   getReplyFilePath,
@@ -522,7 +523,11 @@ export async function askPeer(
   // Somebody may have signed in to that account's folder since the peer started. Then nothing is sent. Checked
   // here, and again right before the paste and before Enter: the wait for a turn can be minutes.
   const callerEnv = env;
-  recheckAccount(peer.harness, peer.lease, callerEnv);
+  // A lease gives its holder rights for some hours. What the peer was started with holds for as long as the same
+  // program runs in that pane, so it is looked up whatever the lease's age.
+  const snapshot = peer.lease ?? accountSnapshotForBlock({ serverInstanceId: discovery.serverInstanceId, blockId: peer.blockId }, callerEnv);
+  const startedWith = snapshot && (!snapshot.spawnedPid || snapshot.spawnedPid === peer.harnessPid) && snapshot.harness === peer.harness ? snapshot : null;
+  recheckAccount(peer.harness, startedWith, callerEnv);
   // A peer that was started on a named account keeps its conversation in that account's folder.
   env = accountFolderEnv(peer.harness, peer.lease?.account, env);
   if (opts.leaseId && (peer.blockId !== opts.target || peer.lease?.leaseId !== opts.leaseId)) {
@@ -613,7 +618,7 @@ export async function askPeer(
     let readyScreen: string;
     const checkPane = (pastedCaptureLimit?: number): ReturnType<typeof verifySendableNow> => {
       try {
-        recheckAccount(peer.harness, peer.lease, callerEnv);
+        recheckAccount(peer.harness, startedWith, callerEnv);
       } catch (err) {
         return { ok: false, permanent: true, reason: err instanceof Error ? err.message : String(err) } as const;
       }

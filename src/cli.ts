@@ -184,6 +184,7 @@ const SIGN_IN_WORDS: Record<string, string> = {
   signed_out: "not signed in",
   unrecorded: "signed in, not recorded",
   unchecked: "can't be checked",
+  unknown: "CAN'T TELL WHO",
   unnamed: "no name",
 };
 
@@ -216,6 +217,11 @@ function accountAdvice(
       `Somebody other than the recorded sign-in is signed in to ${row.harness} for "${row.account}". Nothing starts there until that is settled:`,
       `  sign in again with the account that belongs there: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
       `  or, if the new sign-in is the one you want under this name: rex-agents account adopt ${row.account} ${row.harness}`,
+    );
+  }
+  for (const row of rows.filter((one) => one.state === "unknown" && one.account)) {
+    lines.push(
+      `Can't tell who is signed in to ${row.harness} for "${row.account}": its sign-in is a link or can't be understood. Nothing starts there. Sign in there again: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
     );
   }
   for (const row of rows.filter((one) => one.state === "unrecorded" && one.account)) {
@@ -260,13 +266,13 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
         (nothing && names.length > 0 ? `\n\nThis shell is on folders without a name. Named: ${names.join(", ")}. See them with: rex-agents account list` : "") +
         advice,
     );
-    if (rows.some((row) => row.state === "other")) process.exitCode = 1;
+    if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
     return;
   }
   if (sub === "list" || sub === "ls") {
     const rows = only(listProfiles());
     say({ accounts: rows }, rows.length ? accountRows(rows) + accountAdvice(rows) : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
-    if (rows.some((row) => row.state === "other")) process.exitCode = 1;
+    if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
     return;
   }
   if (sub === "add") {

@@ -101,7 +101,9 @@ export type SignInState =
   /** Somebody is signed in, and no number was recorded yet. */
   | "unrecorded"
   /** This harness doesn't say who is signed in. */
-  | "unchecked";
+  | "unchecked"
+  /** Somebody may be signed in and it can't be told who: a link where the sign-in belongs, or a file that can't be understood. */
+  | "unknown";
 
 export interface ProfileRow {
   account: string;
@@ -129,11 +131,17 @@ export interface WhichRow {
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** What a provider's number for an account looks like. Anything else, an address for one, is not recorded or shown. */
-const IDENTITY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
+const IDENTITY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
 /** A provider's number, and nothing that has the shape of a key or a token. */
 function goodIdentity(value: unknown): value is string {
-  return typeof value === "string" && IDENTITY.test(value) && !/^(sk|pk|rk|key|tok|ghp|gho|xox[a-z])[-_]/i.test(value) && redactSecrets(value) === value;
+  return (
+    typeof value === "string" &&
+    IDENTITY.test(value) &&
+    !/^(sk|pk|rk|rt|at|hf|key|tok|token|secret|bearer|ghp|gho|ghs|ghu|github_pat|glpat|xox[a-z]|eyj)[-_.A-Z0-9]/i.test(value) &&
+    !/^[\w-]+\.[\w-]+\.[\w-]*$/.test(value) &&
+    redactSecrets(value) === value
+  );
 }
 
 /** What may be shown on a screen that gets shared: short, no address, and nothing that is not seen or turns text around. */
@@ -169,13 +177,15 @@ function emptyNote(): AccountsNote {
 
 export function readAccounts(env: NodeJS.ProcessEnv = process.env): AccountsNote {
   const path = getAccountsPath(env);
-  if (!existsSync(path)) return emptyNote();
   let parsed: unknown;
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
-  } catch {
-    throw new Error(`${path} can't be read. Check who may read it; nothing was changed.`);
+  } catch (err) {
+    // No note is no names. A note that is there and can't be reached is not that: a link whose end is missing,
+    // a folder that may not be entered. Then nobody knows which account is which, and that is said.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && !isLink(path)) return emptyNote();
+    throw new Error(`${path} can't be read. Check who may read it and where it points; nothing was changed.`);
   }
   try {
     parsed = JSON.parse(raw);
@@ -237,7 +247,8 @@ function forWriting(note: AccountsNote): Record<string, unknown> {
   const before = asRead.get(note);
   const raw = before?.raw ?? {};
   const used = before?.used ?? new Set<string>();
-  const accounts: Record<string, unknown> = {};
+  // Maps that hold only what is put into them, so a name such as "__proto__" in the note is kept like any other.
+  const accounts = bare<unknown>();
   for (const [name, value] of Object.entries(plain(raw.accounts))) if (!used.has(`a/${name}`)) accounts[name] = value;
   for (const [name, value] of Object.entries(note.accounts)) {
     const was = plain(plain(raw.accounts)[name]);
@@ -245,14 +256,14 @@ function forWriting(note: AccountsNote): Record<string, unknown> {
     const untouched = before?.labels.get(name) === value.label && "label" in was;
     accounts[name] = untouched ? was : { ...was, label: value.label };
   }
-  const profiles: Record<string, unknown> = {};
+  const profiles = bare<unknown>();
   for (const [harness, byName] of Object.entries(plain(raw.profiles))) {
-    const kept: Record<string, unknown> = {};
+    const kept = bare<unknown>();
     for (const [name, value] of Object.entries(plain(byName))) if (!used.has(`p/${harness}/${name}`)) kept[name] = value;
     if (Object.keys(kept).length > 0 || !ACCOUNT_HARNESSES[harness]) profiles[harness] = ACCOUNT_HARNESSES[harness] ? kept : byName;
   }
   for (const [harness, byName] of Object.entries(note.profiles)) {
-    const out = plain(profiles[harness]);
+    const out = Object.assign(bare<unknown>(), plain(profiles[harness]));
     for (const [name, value] of Object.entries(byName)) out[name] = { ...plain(plain(plain(raw.profiles)[harness])[name]), home: value.home, identity: value.identity };
     if (Object.keys(out).length > 0) profiles[harness] = out;
   }
@@ -271,6 +282,14 @@ function writeAccounts(note: AccountsNote, env: NodeJS.ProcessEnv): void {
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(forWriting(note), null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, path);
+}
+
+function statTime(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
 }
 
 function alive(pid: number): boolean {
@@ -323,16 +342,22 @@ function changing<T>(env: NodeJS.ProcessEnv, change: () => T): T {
       // Left behind by a command that was stopped: its program is gone, or it never got to write its name.
       const abandoned = held ? Number.isInteger(pid) && pid > 0 && !alive(pid) : age > 10_000;
       if (abandoned) {
-        // Only if it is still the same one that was looked at.
-        if (holder() === held) {
-          try {
-            rmSync(lock, { recursive: true, force: true });
-          } catch {
-            // Waits below like any other.
-          }
+        // The right to remove this one abandoned lock is taken first, by making a folder named after it, which
+        // only one waiter can. Whoever comes second finds that name taken and removes nothing: so a lock somebody
+        // has just taken over is never removed by another waiter. The small folder stays.
+        const tag = (held ?? `nobody-${Math.round(statTime(lock))}`).replace(/[^A-Za-z0-9-]/g, "-");
+        let won = false;
+        try {
+          mkdirSync(`${lock}.taken-${tag}`);
+          won = true;
+        } catch {
+          // Somebody else has that right. Tried again below like any other wait.
         }
+        if (won) rmSync(lock, { recursive: true, force: true });
       }
-      if (Date.now() > patience) throw new Error("Another rex-agents account command is still changing the names. Nothing was changed. Try again.");
+      if (Date.now() > patience) {
+        throw new Error(`Another rex-agents account command is still changing the names. Nothing was changed. Try again. If none is running, remove ${lock}`);
+      }
       if (!abandoned) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
     }
   }
@@ -369,23 +394,29 @@ function isLink(path: string): boolean {
 }
 
 /**
- * Who is signed in there, as the number the provider gives the account. These files also hold the keys
- * to the account: only that number leaves this function.
+ * Who is signed in there, as the number the provider gives the account. These files also hold the keys to the
+ * account: only that number leaves this function. `unknown` says that somebody may be signed in and it can't be
+ * told who: a link where the file belongs, a file that can't be understood, a number that doesn't look like one.
+ * That is not the same as nobody being signed in.
  */
+function readSignIn(harness: string, home: string, usual: boolean): { identity: string | null; unknown: boolean } {
+  const file = harness === "claude" ? (usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json")) : harness === "codex" ? join(home, "auth.json") : null;
+  if (!file) return { identity: null, unknown: false };
+  // A link in an account's own folder could point at another account's sign-in. The usual places may be links.
+  if (!usual && isLink(file)) return { identity: null, unknown: true };
+  if (!existsSync(file)) return { identity: null, unknown: false };
+  const parsed = readJson(file);
+  if (!parsed) return { identity: null, unknown: true };
+  const holder = (harness === "claude" ? parsed.oauthAccount : parsed.tokens) as Record<string, unknown> | undefined;
+  // In its usual place Claude keeps this file beside its folder, not in it.
+  const said = harness === "claude" ? (holder?.organizationUuid ?? holder?.accountUuid) : holder?.account_id;
+  if (said === undefined || said === null || said === "") return { identity: null, unknown: false };
+  const identity = text(said);
+  return { identity, unknown: identity === null };
+}
+
 export function signedInIdentity(harness: string, home: string, usual: boolean): string | null {
-  if (harness === "claude") {
-    // In its usual place Claude keeps this file beside its folder, not in it.
-    const file = usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json");
-    if (!usual && isLink(file)) return null;
-    const account = readJson(file)?.oauthAccount as Record<string, unknown> | undefined;
-    return text(account?.organizationUuid) ?? text(account?.accountUuid);
-  }
-  if (harness === "codex") {
-    if (!usual && isLink(join(home, "auth.json"))) return null;
-    const tokens = readJson(join(home, "auth.json"))?.tokens as Record<string, unknown> | undefined;
-    return text(tokens?.account_id);
-  }
-  return null;
+  return readSignIn(harness, home, usual).identity;
 }
 
 function checkHarness(harness: string): AccountHarness {
@@ -406,6 +437,15 @@ function checkName(name: string | undefined): string {
   return name;
 }
 
+/**
+ * Whether a shell and a profile that name the same folder also mean the same sign-in. Claude keeps its sign-in
+ * beside its usual folder, and inside the folder once the variable names one. So the usual account is the shell
+ * without the variable, and a profile that names a folder by its path is the shell with it, also for the usual folder.
+ */
+function sameSignIn(known: AccountHarness, profile: AccountProfile, told: boolean): boolean {
+  return !known.beside || (profile.home === null) === !told;
+}
+
 function profileHome(harness: string, profile: AccountProfile, env: NodeJS.ProcessEnv): { home: string; usual: boolean } {
   return profile.home === null ? { home: usualHome(harness, env), usual: true } : { home: resolve(profile.home), usual: false };
 }
@@ -413,7 +453,9 @@ function profileHome(harness: string, profile: AccountProfile, env: NodeJS.Proce
 function stateOf(harness: string, profile: AccountProfile, note: AccountsNote, env: NodeJS.ProcessEnv): { state: SignInState; signedInAs: string | null } {
   const { home, usual } = profileHome(harness, profile, env);
   if (!ACCOUNT_HARNESSES[harness]!.checks) return { state: "unchecked", signedInAs: null };
-  const now = signedInIdentity(harness, home, usual);
+  const read = readSignIn(harness, home, usual);
+  if (read.unknown) return { state: "unknown", signedInAs: null };
+  const now = read.identity;
   if (!now) return { state: "signed_out", signedInAs: null };
   if (profile.identity === now) return { state: "ok", signedInAs: null };
   // A sign-in that already has another name is that account, whatever this folder was meant for.
@@ -446,8 +488,7 @@ export function whichAccounts(env: NodeJS.ProcessEnv = process.env): WhichRow[] 
     const home = told ? resolve(told) : usualHome(harness, env);
     // With the variable set, Claude reads the sign-in inside the folder, not the one beside it: another place
     // than the usual account, also when the variable names the usual folder.
-    const elsewhere = Boolean(told) && known.beside === true && home === usualHome(harness, env);
-    const found = elsewhere ? undefined : Object.entries(note.profiles[harness] ?? {}).find(([, profile]) => profileHome(harness, profile, env).home === home);
+    const found = Object.entries(note.profiles[harness] ?? {}).find(([, profile]) => sameSignIn(known, profile, Boolean(told)) && profileHome(harness, profile, env).home === home);
     const overriddenBy = accountOverrides(harness, env);
     if (!found) return { harness, account: null, label: null, home, state: "unnamed" as const, signedInAs: null, overriddenBy };
     const [account, profile] = found;
@@ -607,6 +648,11 @@ export function resolveAccountLaunch(harness: string, nameIn: string | undefined
   }
   const { state, signedInAs } = stateOf(harness, profile, note, env);
   const label = note.accounts[name]!.label;
+  if (state === "unknown") {
+    throw new Error(
+      `Can't tell who is signed in to ${harness} for "${name}": its sign-in is a link or can't be understood. Nothing was started. Sign in there again: ${signInHint(harness, profile.home)}`,
+    );
+  }
   if (state === "signed_out") {
     throw new Error(`Nobody is signed in to ${harness} for "${name}". Sign in once: ${signInHint(harness, profile.home)}`);
   }
@@ -671,9 +717,8 @@ export function shellAccount(harness: string, env: NodeJS.ProcessEnv = process.e
   const told = env[known.variable]?.trim();
   // With the variable set, a harness that keeps its sign-in beside its usual folder reads another file. That
   // is not the usual account, also when the variable names the usual folder.
-  if (told && known.beside && resolve(told) === usualHome(harness, env)) return undefined;
   const home = told ? resolve(told) : usualHome(harness, env);
-  return Object.entries(profiles).find(([, profile]) => profileHome(harness, profile, env).home === home)?.[0];
+  return Object.entries(profiles).find(([, profile]) => sameSignIn(known, profile, Boolean(told)) && profileHome(harness, profile, env).home === home)?.[0];
 }
 
 /**
@@ -687,6 +732,10 @@ export function shellLaunch(harness: string, env: NodeJS.ProcessEnv = process.en
   const note = readAccounts(env);
   const profile = note.profiles[harness]![name]!;
   const { state } = stateOf(harness, profile, note, env);
+  // Not being able to tell is no reason to let it through: that is refused, with words.
+  if (state === "unknown") return resolveAccountLaunch(harness, name, env);
+  // Never recorded: nobody said yet which sign-in belongs here, so there is nothing to hold the launch to.
+  if (ACCOUNT_HARNESSES[harness]!.checks && !profile.identity) return undefined;
   if (state === "signed_out" || state === "unrecorded") return undefined;
   return resolveAccountLaunch(harness, name, env);
 }

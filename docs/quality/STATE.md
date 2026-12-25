@@ -11,3 +11,10 @@ The [three passes](FINDINGS.md) cover #22, #25, #26, #27 and #32, including the 
 ## Next
 
 After any change, run the [gate](gates.md), and verify the reviewed commit before merging. Keep the live and simulated results separate.
+
+## Accounts (branch `accounts`, not pushed)
+
+Read "Accounts, pass 1 to 3" in [findings](FINDINGS.md) first. Three review rounds on 2026-12-25, each by two model families, plus one tester and three first-time users in invented homes. Verdict: **not ready**. The last commit answers pass 3 and was read by nobody else. Next: a fourth round by two families on the head; a delivery test through `askPeer`; one try with real sign-ins on the owner's machine with their yes. Pushing this branch needs the owner's yes ([AGENTS.md](../../AGENTS.md)); the repository is public.
+
+To try the commands without touching a real home, point `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` at an empty folder and unset `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`. Leaving one out writes into the real one.
+

@@ -31,8 +31,10 @@ import {
   readAccounts,
   removeAccount,
   resolveAccountLaunch,
+  shellLaunch,
   whichAccounts,
 } from "../src/core/accounts.js";
+import { accountSnapshotForBlock, createPreSpawnLease, listActiveLeases, updateLease } from "../src/rex/state.js";
 
 /** A home folder where a company account is signed in to Claude and Codex in the usual places. */
 function home(): NodeJS.ProcessEnv {
@@ -401,7 +403,19 @@ test("a link in place of an account's folder or sign-in is refused", () => {
   const file = join(getAccountHome("codex", "personal", env), "auth.json");
   spawnSync("rm", [file]);
   symlinkSync(join(elsewhere, "auth.json"), file);
-  assert.throws(() => resolveAccountLaunch("codex", "personal", env), /Nobody is signed in to codex for "personal"/);
+  assert.throws(() => resolveAccountLaunch("codex", "personal", env), /Can't tell who is signed in to codex for "personal".*Nothing was started/);
+  assert.equal(listProfiles(env).find((row) => row.account === "personal")?.state, "unknown");
+  // Not being able to tell is not "nobody is signed in": a launch from a shell on that account is refused too.
+  assert.throws(() => shellLaunch("codex", { ...env, CODEX_HOME: getAccountHome("codex", "personal", env) }), /Can't tell who is signed in/);
+  // So is a sign-in file that can't be understood, or a number that doesn't look like one.
+  spawnSync("rm", [file]);
+  writeFileSync(file, "{half a file");
+  assert.throws(() => shellLaunch("codex", { ...env, CODEX_HOME: getAccountHome("codex", "personal", env) }), /Can't tell who is signed in/);
+  writeFileSync(file, JSON.stringify({ tokens: { account_id: "glpat-" + "abcdefghij0123456789" } }));
+  assert.throws(() => shellLaunch("codex", { ...env, CODEX_HOME: getAccountHome("codex", "personal", env) }), /Can't tell who is signed in/);
+  // A file with no account in it, as after signing in with a key, is nobody: the launch goes on as it always did.
+  writeFileSync(file, JSON.stringify({ OPENAI_API_KEY: "invented", tokens: null }));
+  assert.equal(shellLaunch("codex", { ...env, CODEX_HOME: getAccountHome("codex", "personal", env) }), undefined);
 });
 
 test("a prompt is held back when the sign-in changed after the peer started", () => {
@@ -628,7 +642,7 @@ test("which reads the file the harness would read, and says when a shell is on f
     chmodSync(getAccountsPath(env), 0o000);
     const unreadable = run(["account"]);
     chmodSync(getAccountsPath(env), 0o600);
-    assert.match(unreadable.stderr, /can't be read\. Check who may read it; nothing was changed/);
+    assert.match(unreadable.stderr, /can't be read\. Check who may read it and where it points; nothing was changed/);
   }
 });
 
@@ -780,4 +794,88 @@ test("the command a pane is opened with carries the account, and a wrong sign-in
     await assert.rejects(openPeerPaneInRex(rex, echoingCodex(), { harness: "codex", cwd: process.cwd(), ...opts }), /not as the one recorded\. Nothing was started/);
   }
   assert.equal(opened, false);
+});
+
+test("a note that is there and can't be reached is not the same as no note", () => {
+  const env = home();
+  addAccount("company", { usual: true }, env);
+  // The note is a link into a folder of settings that is not there right now.
+  const kept = mkdtempSync(join(tmpdir(), "rex-agents-away-"));
+  const note = getAccountsPath(env);
+  spawnSync("mv", [note, join(kept, "accounts.json")]);
+  symlinkSync(join(kept, "accounts.json"), note);
+  assert.equal(shellAccount("codex", env), "company");
+  spawnSync("mv", [join(kept, "accounts.json"), join(kept, "elsewhere.json")]);
+  assert.throws(() => shellAccount("codex", env), /can't be read\. Check who may read it and where it points/);
+  assert.throws(() => whichAccounts(env), /can't be read/);
+  // A config folder that may not be entered.
+  if (process.getuid?.() !== 0) {
+    const other = home();
+    addAccount("company", { usual: true }, other);
+    chmodSync(join(other.XDG_CONFIG_HOME!, "rex-agents"), 0o000);
+    try {
+      assert.throws(() => shellAccount("codex", other), /can't be read/);
+    } finally {
+      chmodSync(join(other.XDG_CONFIG_HOME!, "rex-agents"), 0o700);
+    }
+  }
+});
+
+test("a folder nobody recorded holds a launch to nothing, whoever is signed in there", async () => {
+  // personal was made and never adopted. The company sign-in is in its folder, and the shell carries a key.
+  const env: NodeJS.ProcessEnv = { ...process.env, ...home(), CODEX_API_KEY: "invented-key-never-shown" };
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  signIn(env, "codex", "personal", "acct-company");
+  const folder = getAccountHome("codex", "personal", env);
+  assert.equal(shellLaunch("codex", { ...env, CODEX_HOME: folder }), undefined);
+  assert.equal((await runHeadlessPeer(echoingCodex(), { harness: "codex", cwd: process.cwd(), prompt: "ping", env: { ...env, CODEX_HOME: folder } })).replyMarkdown, `home=${folder} key`);
+  // Asked for by name, it is still refused: the name was given and nothing backs it.
+  await assert.rejects(runHeadlessPeer(echoingCodex(), { harness: "codex", cwd: process.cwd(), prompt: "ping", account: "personal", env }), /signed in as "company"/);
+});
+
+test("a name spelled like something every object has survives in the note", () => {
+  const env = home();
+  mkdirSync(join(env.XDG_CONFIG_HOME!, "rex-agents"), { recursive: true });
+  writeFileSync(
+    getAccountsPath(env),
+    '{"version": 1, "accounts": {"__proto__": {"label": "x"}, "company": {"label": "Company"}}, "profiles": {"__proto__": {"a": {"home": null}}, "codex": {"__proto__": {"home": "/x"}, "company": {"home": null, "identity": "acct-1"}}}}',
+  );
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  removeAccount("personal", env);
+  const text = readFileSync(getAccountsPath(env), "utf8");
+  assert.equal((text.match(/"__proto__"/g) ?? []).length, 3, text);
+  assert.match(text, /"acct-1"/);
+});
+
+test("what a peer was started with outlives its lease, and two waiters can't both take an abandoned lock", async () => {
+  const env: NodeJS.ProcessEnv = { ...home() };
+  env.XDG_STATE_HOME = join(env.HOME!, ".local", "state");
+  const lease = await createPreSpawnLease(
+    { hostId: "host-1", serverInstanceId: "instance-1", sessionId: "session-1", harness: "codex", cwd: process.cwd(), account: "personal", accountHome: "/folders/personal", accountIdentity: "acct-personal", ephemeral: false, ttlMs: 1 },
+    env,
+  );
+  await updateLease(lease.leaseId, { blockId: "block:peer", status: "active", spawnedPid: 4242 }, env);
+  await new Promise((done) => setTimeout(done, 20));
+  assert.deepEqual(listActiveLeases({ blockId: "block:peer" }, env), [], "the lease itself has run out");
+  const snapshot = accountSnapshotForBlock({ serverInstanceId: "instance-1", blockId: "block:peer" }, env);
+  assert.deepEqual([snapshot?.account, snapshot?.accountHome, snapshot?.accountIdentity, snapshot?.spawnedPid], ["personal", "/folders/personal", "acct-personal", 4242]);
+  assert.throws(() => recheckAccount("codex", snapshot, env), /no longer signed in\. Nothing was sent/);
+  assert.equal(accountSnapshotForBlock({ serverInstanceId: "instance-2", blockId: "block:peer" }, env), null);
+  await updateLease(lease.leaseId, { status: "released" }, env);
+  assert.equal(accountSnapshotForBlock({ blockId: "block:peer" }, env), null, "a pane that was closed tells nothing about the next one");
+
+  // The right to remove an abandoned lock is taken once. A second waiter that saw the same abandoned owner can't
+  // remove what is there now.
+  addAccount("company", { usual: true }, env);
+  const lock = `${getAccountsPath(env)}.lock`;
+  mkdirSync(lock);
+  writeFileSync(join(lock, "owner"), `${2 ** 30}:gone`);
+  addAccount("first", { harnesses: ["codex"] }, env);
+  assert.equal(existsSync(`${lock}.taken-${2 ** 30}-gone`), true);
+  mkdirSync(lock);
+  writeFileSync(join(lock, "owner"), `${2 ** 30}:gone`);
+  assert.throws(() => addAccount("second", { harnesses: ["codex"] }, env), /still changing the names.*If none is running, remove .*accounts\.json\.lock/);
+  assert.equal(readFileSync(join(lock, "owner"), "utf8"), `${2 ** 30}:gone`, "it was not removed a second time");
+  spawnSync("rm", ["-r", lock]);
 });
