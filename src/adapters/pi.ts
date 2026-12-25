@@ -39,8 +39,9 @@ function outputArgs(bin: { executable: string; prefixArgs: string[] }, root: str
   const probe = spawnSync(bin.executable, [...bin.prefixArgs, ...isolation, "--help"], {
     env, encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "ignore"],
   });
+  const flags = new Set(probe.stdout?.split(/[\s,=]+/));
   if (probe.status !== 0 || !["--no-mcp","--no-extensions","--rex-output-scope","--tools","--exclude-tools"]
-    .every((flag) => probe.stdout?.includes(flag))) {
+    .every((flag) => flags.has(flag))) {
     throw new Error("--write-dir requires local Pi with extension isolation, tool filtering and --no-mcp.");
   }
   const st = lstatSync(root, { bigint: true });
@@ -501,7 +502,7 @@ export const piAdapter: HarnessAdapter = {
       dangerousFlagsUsed = resolved.flags;
       dangerousModeApplied = resolved.flags.length > 0;
     }
-    if (opts.subagentPolicy === "forbid") {
+    if (opts.subagentPolicy === "forbid" && !subagentPolicyEnforced) {
       excluded.push("subagent");
       subagentPolicyEnforced = true;
     }
@@ -550,7 +551,7 @@ export const piAdapter: HarnessAdapter = {
       dangerousFlagsUsed = resolved.flags;
       dangerousModeApplied = resolved.flags.length > 0;
     }
-    if (opts.subagentPolicy === "forbid") {
+    if (opts.subagentPolicy === "forbid" && !subagentPolicyEnforced) {
       excluded.push("subagent");
       subagentPolicyEnforced = true;
     }

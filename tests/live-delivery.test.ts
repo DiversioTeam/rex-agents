@@ -1,4 +1,4 @@
-import { cleanupLiveSession, newAnswer } from "./live-cleanup.js";
+import { cleanupLiveSession, closeTestLeases, testBlockIds, newAnswer } from "./live-cleanup.js";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -14,6 +14,7 @@ import { resolveRexBinary } from "../src/rex/client.js";
 const cwd = process.env.REX_AGENTS_LIVE_CWD;
 test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "rex-live-"));
+  let preserveState = false;
   let sessionStarted = false;
   const sentinel = join(root, "anchor");
   t.after(() => {
@@ -24,6 +25,7 @@ test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" 
   const cli = resolve("dist/src/cli.js");
   function run(bin: string, args: string[], input = "") {
     const res = spawnSync(bin, [...args, "--json"], { cwd, env, input, encoding: "utf8", timeout: 120000 });
+    if ((args[1] === "close" || args[0] === "block") && res.status !== 0) throw new Error("Close failed");
     assert.ok(res.stdout?.trim(), `No JSON from ${args[1] ?? args[0]}`);
     return JSON.parse(res.stdout);
   }
@@ -45,17 +47,15 @@ test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" 
   sessionStarted = true;
   t.after(() => cleanupLiveSession({
     anchor: env.REX_BLOCK,
-    blocks: () => run(binary, ["block", "ls", "-s", sid]).blocks.map((b: { block_id: string }) => b.block_id),
+    blocks: () => testBlockIds(() => run(binary, ["block", "ls", "-s", sid])),
     closeOwned: () => {
       // The state root and caller block are unique to this test. Retry only its
       // leases through normal CLI identity checks, including blocked startups.
-      const result = invoke(["close", "--mine", "--include-needs-human"]);
-      assert.ok(result.skipped.every((s: { blockId: string }) => result.alreadyClosedBlocks.includes(s.blockId)),
-        "Test lease retained. Inspect the private rex-live-* state directory.");
+      closeTestLeases(invoke);
     },
     killSession: () => assert.equal(spawnSync(binary, ["kill", sid], { env }).status, 0, "Test session cleanup failed"),
     stopAnchor: () => rmSync(sentinel, { force: true }),
-    removeState: () => rmSync(root, { recursive: true, force: true }),
+    removeState: () => { if (!preserveState) rmSync(root, { recursive: true, force: true }); },
   }));
   const prompts = [
     ['First token is "AM". Read café 🐈. Do not use tools.\n\nLast token is BER. Reply only with the joined tokens.', "AMBER"],
@@ -112,8 +112,12 @@ test("Live Rex pane delivery", { skip: !cwd && "set REX_AGENTS_LIVE_CWD to run" 
           assert.ok(turns[0].text.includes(prompts[i]![0]), "Incomplete multiline input");
         }
       } finally {
-        const close = invoke(["close", block, "--include-needs-human"]);
-        assert.ok(close.closedBlocks.includes(block) || close.alreadyClosedBlocks.includes(block), "Cleanup failed");
+        try {
+          closeTestLeases(invoke, block);
+        } catch (err) {
+          preserveState = true;
+          throw err;
+        }
       }
     });
   }

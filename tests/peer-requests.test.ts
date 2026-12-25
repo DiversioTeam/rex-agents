@@ -107,3 +107,39 @@ test("PEER-5 inspection and launch agree on version-specific flags", (t) => {
     }
   }
 });
+
+test("PEER-6 remote trust recovery quotes the host and omits local advice", t => {
+  const dir = mkdtempSync(join(tmpdir(), "remote-hint-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "rex");
+  writeFileSync(bin, readFileSync("tests/fixtures/rex.cjs"), { mode: 0o755 });
+  const env = { ...process.env, REX_AGENTS_STATE_DIR: dir, REX_CLI_PATH: bin, REX_AGENTS_REMOTE_BIN_AGY: "/opt/bin/agy",
+    LOG: join(dir, "log"), FAULT: "trust" };
+  for (const json of [false, true]) {
+    const res = spawnSync(process.execPath, ["dist/src/cli.js", "spawn", "agy", "--host", "team's lab",
+      "--read-only", "--session", "session:target", ...(json ? ["--json"] : [])], { env, encoding: "utf8" });
+    const message = json ? JSON.parse(res.stdout).error : res.stderr;
+    assert.equal(res.status, 1);
+    assert.ok(message.includes("close block:target --include-needs-human --host 'team'\\''s lab'"), message);
+    assert.doesNotMatch(message, /--headless/);
+  }
+});
+
+test("PEER-7 text failures show safe session IDs without disclosing arbitrary metadata", t => {
+  const dir = mkdtempSync(join(tmpdir(), "session-failure-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "agy");
+  const env = { ...process.env, AGY_CLI_PATH: bin, REX_AGENTS_STATE_DIR: dir };
+  for (const session of ["session-123", "private\nline", "a".repeat(300), "sk-" + "x".repeat(30), null, 42]) {
+    const payload = JSON.stringify({ status: "SUCCESS", response: "", conversation_id: session });
+    writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' '${payload}'\n`, { mode: 0o755 });
+    for (const args of [["ask","new:agy"], ["fanout","--harnesses","agy"]]) {
+      const res = spawnSync(process.execPath, ["dist/src/cli.js", ...args, "--headless", "hello"], { env, encoding: "utf8" });
+      assert.equal(res.status, 1);
+      const text = res.stdout + res.stderr;
+      assert.match(text, /empty|no (?:usable )?reply/i);
+      if (session === "session-123") assert.match(text, /session=session-123/);
+      else assert.doesNotMatch(text, /session=|private|x{20}|a{100}/);
+    }
+  }
+});

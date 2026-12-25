@@ -289,7 +289,11 @@ export async function waitForTargetTurnOrder(
   const deadline = Date.now() + timeoutMs;
 
   while (true) {
-    const isHead = await withFileMutex(lockPath, () => {
+    // Atomic graph snapshots can tell us to keep waiting. Only the locked
+    // check below can grant a turn or remove a stale predecessor.
+    const first = readJsonIfExists<WaitGraphFile>(graphPath)?.edges.find(e => e.targetBlockId === targetBlockId);
+    const waiting = first && first.requestId !== requestId && isProcessInstanceAlive(first.waiterPid, first.waiterStartSig);
+    const isHead = !waiting && await withFileMutex(lockPath, () => {
       const raw = readJsonIfExists<WaitGraphFile>(graphPath) ?? { edges: [] };
       const liveEdges = raw.edges.filter((e) => isProcessInstanceAlive(e.waiterPid, e.waiterStartSig));
       if (liveEdges.length !== raw.edges.length) {

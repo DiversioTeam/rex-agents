@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { redactSecrets } from "./security/redact.js";
 import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
@@ -107,12 +108,20 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
       if (next === undefined || (!HYPHEN_VALUE_FLAGS.has(arg) && next.startsWith("-") && next !== "-")) {
         throw new Error(`Flag ${arg} requires a value.`);
       }
+      if (!next.trim()) throw new Error(`Flag ${arg} requires a non-empty value.`);
       values.set(arg, argv[++i]!);
       continue;
     }
     booleans.add(arg);
   }
   return { positionals, booleans, values };
+}
+
+// A session identifier comes from provider output. Never turn arbitrary
+// metadata into terminal text or print a misleading partial identifier.
+function sessionHint(id: unknown): string {
+  return typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(id) && redactSecrets(id) === id
+    ? ` (session=${id})` : "";
 }
 
 function readPromptArg(flags: ParsedFlags, positionalStartIdx: number): string {
@@ -182,8 +191,10 @@ async function main(): Promise<void> {
     validateFlags(cmd, flags.values, flags.booleans, VALUE_FLAGS);
     const has = (flag: string) => flags.booleans.has(flag) || flags.values.has(flag);
     const writeDir = flags.values.get("--write-dir");
-    if (writeDir !== undefined && ["--host", "--server", "-H", "--dangerous", "--allow-actions", "--read-only"].some(has)) {
-      throw new Error("--write-dir is local and conflicts with --host and other permission profiles.");
+    const permissions = ["--dangerous", "--read-only", "--allow-actions"].filter(has);
+    const conflicts = [...permissions, ...["--host", "--server", "-H"].filter(has)];
+    if (writeDir !== undefined && conflicts.length) {
+      throw new Error(`--write-dir is local and conflicts with ${conflicts.join(", ")}.`);
     }
     const mode = flags.values.get("--mode");
     if (mode && (!["pane", "headless"].includes(mode) || (mode === "pane" && has("--headless")))) {
@@ -191,8 +202,8 @@ async function main(): Promise<void> {
     }
     const headless = mode === "headless" || has("--headless");
     if (headless && has("--keep")) throw new Error("--keep requires pane mode.");
-    if (["--allow-actions", "--dangerous", "--read-only"].filter(has).length > 1) {
-      throw new Error("Cannot combine --dangerous with --read-only or --allow-actions. Choose one permission option.");
+    if (permissions.length > 1) {
+      throw new Error(`Cannot combine ${permissions[0]} with ${permissions.slice(1).join(" or ")}. Choose one permission option.`);
     }
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
@@ -200,7 +211,7 @@ async function main(): Promise<void> {
         : ["--model", "--effort", "--write-dir", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
-    if (cmd === "spawn" && has("--split") && (has("--session") || has("--window"))) {
+    if (cmd === "spawn" && has("--split") && (has("--session") || has("-s") || has("--window"))) {
       throw new Error("--split targets the caller and conflicts with --session and --window.");
     }
     if (has("--ratio") && !has("--split")) throw new Error("--ratio requires --split.");
@@ -383,7 +394,7 @@ async function main(): Promise<void> {
           harness,
           sessionId,
           transcriptPath: flags.values.get("--transcript"),
-          cwd: flags.values.get("--cwd") || process.cwd(),
+          cwd: flags.values.get("--cwd") ?? flags.values.get("-c") ?? process.cwd(),
         });
       }
       return;
@@ -716,7 +727,7 @@ async function main(): Promise<void> {
           } else if (hRes.ok) {
             console.log(hRes.framedReply);
           } else {
-            console.error(`Headless ${hRes.harness} failed: ${hRes.error ?? "unknown error"}`);
+            console.error(`Headless ${hRes.harness} failed${sessionHint(hRes.sessionId)}: ${hRes.error ?? "unknown error"}`);
           }
           process.exitCode = hRes.ok ? 0 : 1;
           return;
@@ -858,7 +869,7 @@ async function main(): Promise<void> {
         : {
             kind: "window" as const,
             name: flags.values.get("--window") || (spawnAlias ? `@${normalizeAliasName(spawnAlias)}` : `Peer: ${harnessName}`),
-            sessionId: flags.values.get("--session") ?? (isSameLocal ? who.session_id : undefined),
+            sessionId: flags.values.get("--session") ?? flags.values.get("-s") ?? (isSameLocal ? who.session_id : undefined),
           };
 
       const permissionProfile = resolveLaunchPermissionProfile({
@@ -965,7 +976,7 @@ async function main(): Promise<void> {
           if (r.ok) {
             console.log(r.framedReply);
           } else {
-            console.log(`ERROR: ${r.error ?? "failed"}`);
+            console.log(`ERROR: ${r.error ?? "failed"}${sessionHint(r.sessionId)}`);
           }
         }
       }

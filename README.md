@@ -413,8 +413,9 @@ rex-agents result <request_id> [--json]
 rex-agents fanout --harnesses claude,codex,agy [--host <label>] [--mode pane|headless] [--effort <level>] [--write-dir <dir>] \
   [--read-only|--allow-actions|--dangerous] [--subagents allow|encourage|forbid] [--keep] <prompt> [--json]
 
-# Spawn persistent leased panes & safely close them
-rex-agents spawn <harness> [--as <@alias>] [--host <label>] [--window <name> | --split right|below|left|above] \
+# Spawn persistent leased panes and safely close them
+# Use -s as a shortcut for --session. A split targets the caller instead of a session or window.
+rex-agents spawn <harness> [--as <@alias>] [--host <label>] [--session <id>] [--window <name>] [--split right|below|left|above] \
   [--cwd <dir>] [--read-only|--dangerous] [--subagents allow|encourage|forbid] [--model <m>] [--effort <level>] [--write-dir <dir>] [--json]
 rex-agents leases [--host <label>] [--json]
 rex-agents close [<@alias|block_id...> | --mine] [--host <label>] [--include-needs-human] [--json]

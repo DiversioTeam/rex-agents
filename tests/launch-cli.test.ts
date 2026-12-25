@@ -175,3 +175,85 @@ test("CLI-4 empty prompts never launch a peer or send the permission instruction
     assert.match(JSON.parse(out.stdout).error, /non-empty prompt/);
   }
 });
+
+test("CLI-5 blank launch options and permission conflicts identify only the supplied flags", t => {
+  const root = mkdtempSync(join(tmpdir(), "modes-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "rex");
+  const marker = join(root, "marker");
+  writeFileSync(bin, '#!/bin/sh\ntouch "$MARKER"\nexit 1\n', { mode: 0o700 });
+  const error = (...flags: string[]) => {
+    const out = cli(["ask", "new:agy", "--json", "check", ...flags], { MARKER: marker, REX_CLI_PATH: bin });
+    assert.equal(out.status, 1);
+    assert.equal(existsSync(marker), false);
+    return JSON.parse(out.stdout).error as string;
+  };
+  for (const flags of [["--mode="], ["--mode",""], ["--mode","  "]]) {
+    assert.match(error(...flags), /--mode requires a non-empty value/);
+  }
+  for (const flags of [["--allow-actions","--read-only"], ["--dangerous","--read-only"],
+    ["--dangerous","--allow-actions"], ["--read-only","--dangerous","--allow-actions"]]) {
+    assert.deepEqual(error(...flags).match(/--[a-z-]+/g)?.sort(), flags.sort());
+  }
+  assert.deepEqual(error("--write-dir", root, "--read-only").match(/--[a-z-]+/g)?.sort(), ["--read-only","--write-dir"]);
+});
+
+test("CLI-6 spawn routes both advertised session flags and rejects either with a split", t => {
+  const root = mkdtempSync(join(tmpdir(), "session-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bin = join(root, "rex");
+  writeFileSync(bin, readFileSync("tests/fixtures/rex.cjs"), { mode: 0o700 });
+  const help = cli(["spawn", "--help"]).stdout;
+  assert.match(help, /--session, -s ID/);
+  for (const flag of ["--session", "-s"]) {
+    const env = { REX_CLI_PATH: bin, AGY_CLI_PATH: bin, REX_AGENTS_STATE_DIR: join(root, flag), LOG: join(root, flag + ".log") };
+    const args = ["spawn", "agy", "--json", flag, "session:chosen"];
+    assert.match(JSON.parse(cli([...args, "--split", "right"], env).stdout).error, /--split.*conflicts/);
+    assert.ok(!existsSync(env.LOG));
+    const out = cli(args, env);
+    assert.equal(out.status, 0, out.stdout);
+    assert.equal(JSON.parse(out.stdout).lease.sessionId, "session:chosen");
+    assert.match(readFileSync(env.LOG, "utf8"), /"window".*"session:chosen"/);
+  }
+});
+
+test("CLI-7 scoped Pi rejects old controls before launch and excludes subagents once", async t => {
+  const { piAdapter } = await import("../src/adapters/pi.js");
+  const dir = mkdtempSync(join(tmpdir(), "pi-old-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "pi");
+  const marker = join(dir, "launched");
+  writeFileSync(bin, '#!/bin/sh\ncase "$*" in *--help*) echo "$SUPPORT";; *) touch "$MARKER";; esac\n', { mode: 0o700 });
+  const required = ["--no-extensions", "--no-mcp", "--tools", "--exclude-tools", "--rex-output-scope"];
+  for (const support of [
+    "--tools",
+    ...required.map(missing => required.filter(f => f !== missing).join(" ")),
+    required.join(" ").replace("--no-mcp", "--no-mcp-cache"),
+  ]) {
+    const env = { PI_CLI_PATH: bin, MARKER: marker, SUPPORT: support };
+    const res = cli(["ask","new:pi","--write-dir",process.cwd(),"--headless","--json","test"], env);
+    assert.equal(existsSync(marker), false);
+    assert.match(JSON.parse(res.stdout).error, /requires local Pi/);
+  }
+  const opts = { env: { ...process.env, PI_CLI_PATH: bin, MARKER: marker, SUPPORT: required.join(" ") },
+    cwd: dir, writeDir: dir, permissionProfile: "default" as const, subagentPolicy: "forbid" as const };
+  for (const argv of [piAdapter.buildInteractiveLaunch(opts).command, piAdapter.buildHeadlessExec!({ ...opts, prompt: "test" }).args]) {
+    assert.equal(argv.filter(f => f === "--exclude-tools").length, 1);
+    assert.deepEqual(argv[argv.indexOf("--exclude-tools")+1]!.split(",").sort(), ["bash", "edit", "subagent", "write"]);
+  }
+  assert.equal(existsSync(marker), false);
+});
+
+test("CLI-8 register-session stores the hook directory with either advertised spelling", async t => {
+  const { readPaneRegistration } = await import("../src/rex/state.js");
+  const root = mkdtempSync(join(tmpdir(), "register-hook-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  assert.match(cli(["register-session", "--help"]).stdout, /--cwd, -c DIR/);
+  for (const flag of ["--cwd", "-c"]) {
+    const env = { REX_AGENTS_STATE_DIR: root, REX_BLOCK: "block:hook" + flag };
+    const result = cli(["register-session", "--harness", "pi", "--session-id", "test-hook", flag, root], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.equal(readPaneRegistration(env.REX_BLOCK, process.pid, env)?.cwd, root);
+  }
+});

@@ -27,7 +27,7 @@ export function readComposer(screen: string, harness: string): { text: string; o
     for (let i = lines.length - 1; i >= 0; i--) {
       if (!glyph.test(lines[i]!)) continue;
       if (i + 2 < lines.length && i + 4 >= lines.length && !lines[i+1] &&
-          /^  GPT-[\w.-]+ .* · /i.test(lines[i+2]!) &&
+          /^  [a-z0-9][\w.:\/-]{0,127} [\w-]+(?: [\w-]+)* · \S/i.test(lines[i+2]!) &&
           (!lines[i+3] || /^\s+(?:⚠|←|\?)/.test(lines[i+3]!)) &&
           /^› \[Pasted Content \d+ chars\]$/.test(lines[i]!)) {
         return { text: stripPrompt(lines[i]!), outside: [...lines.slice(0, i), ...lines.slice(i+1)].join("\n") };

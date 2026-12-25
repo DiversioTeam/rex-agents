@@ -31,6 +31,15 @@ function aiderComposer(screen: string) {
   let first = lines.length;
   while (first && prompt.test(lines[first - 1]!)) first--;
   if (first === lines.length) return { text: "", outside: screen };
+  // Aider repeats the active mode on every continuation, including lines
+  // containing Markdown quotes. Only bare quotes before a named editor
+  // are history. Keep bare-mode and interleaved rows as possible drafts.
+  const mode = /^(?:ask|code|architect|aider)>/i.exec(lines.at(-1)!)?.[0];
+  if (mode) {
+    let start = lines.length - 1;
+    while (start > first && lines[start - 1]!.startsWith(mode)) start--;
+    if (lines.slice(first, start).every(row => row.startsWith("> "))) first = start;
+  }
   return {
     text: lines.slice(first).map(row => row.replace(prompt, "")).join("\n"),
     outside: lines.slice(0, first).join("\n"),

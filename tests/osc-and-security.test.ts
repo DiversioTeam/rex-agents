@@ -13,9 +13,14 @@ import {
 import {
   createPreSpawnLease,
   DeadlockCycleError,
+  DeliveryQueueTimeout,
   getStateRoot,
+  readJsonIfExists,
   releaseWaitEdge,
   reserveWaitEdge,
+  waitForTargetTurnOrder,
+  withFileMutex,
+  writePrivateJson,
 } from "../src/rex/state.js";
 import { detectPrivilegePosture } from "../src/security/policy.js";
 import {
@@ -117,6 +122,32 @@ test("Privilege posture detection never exposes raw argv secrets", () => {
     "read-only",
   );
   assert.equal(detectPrivilegePosture(["codex"]), "standard");
+});
+
+test("SESSION-10 queued callers can observe a live predecessor while the graph is locked", async t => {
+  const root = mkdtempSync(join(tmpdir(), "rex-agents-queue-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const env = { REX_AGENTS_STATE_DIR: root };
+  const targetBlockId = "block:busy";
+  const edge = { targetBlockId, state: "queued", callerNode: "external:demo" } as const;
+  await reserveWaitEdge({ ...edge, requestId: "first" }, env);
+  await reserveWaitEdge({ ...edge, requestId: "second" }, env);
+  await withFileMutex(join(root, "graph.lock"), async () => {
+    await assert.rejects(waitForTargetTurnOrder("second", targetBlockId, 0, env), DeliveryQueueTimeout);
+  });
+  await releaseWaitEdge("first", env);
+  await waitForTargetTurnOrder("second", targetBlockId, 0, env);
+
+  // A stale predecessor must still be pruned before the next delivery.
+  const current = { ...edge, waiterPid: process.pid, waiterStartSig: null };
+  const graph = join(root, "wait-graph.json");
+  writePrivateJson(graph, { edges: [
+    { ...current, requestId: "stale", waiterPid: -1 },
+    { ...current, requestId: "second" },
+  ] });
+  await waitForTargetTurnOrder("second", targetBlockId, 0, env);
+  assert.deepEqual(readJsonIfExists(graph), { edges: [{ ...current, requestId: "second" }] });
+  await releaseWaitEdge("second", env);
 });
 
 test("State directory enforces 0700 mode and detects A -> B -> C -> A wait cycles atomically", async () => {

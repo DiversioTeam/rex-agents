@@ -12,9 +12,9 @@ The CLI owns text, JSON and exit status. Rex owns the terminal, and each harness
 | F006 | Name and resolve targets with alias in rex/state.ts and core/discovery.ts | Set, list, remove, conflicting name, stale, wrong scope, other server | mcp-aliases-hosts |
 | F007 | Spawn a window or split in core/spawn.ts | Booting, ready, timeout, exited, approval, trust, read-only, default, explicit dangerous | orchestration, adapters, mcp-aliases-hosts |
 | F008 | Peek at turns in core/peek.ts | Pending first turn, one or many turns, search, missing transcript, redacted, screen fallback | orchestration, mcp-aliases-hosts |
-| F009 | Ask an alias, block or fresh pane in core/ask.ts, core/paste.ts and rex/client.ts | Queued, busy, draft, dialog, long or wrapped input, collapsed paste, changed editor, lost connection, Enter failure, delivered | rex-delivery, orchestration, mcp-aliases-hosts |
+| F009 | Ask an alias, block or fresh pane in core/ask.ts, core/paste.ts and rex/client.ts | Queued behind a live or stale caller, busy, draft, dialog, long or wrapped input, collapsed paste, changed editor, lost connection, Enter failure, delivered | rex-delivery, orchestration, mcp-aliases-hosts, osc-and-security, demo |
 | F010 | Resume or read results with wait and result in core/ask.ts and rex/state.ts | Running, completed, timed out, blocked, failed, unknown ID, reconnect | mcp-aliases-hosts, osc-and-security |
-| F011 | Run a headless request in core/spawn.ts | Unsupported, successful, timed out, stdin error, nonzero exit, empty output | adapters, orchestration, peer-requests |
+| F011 | Run a headless request in core/spawn.ts | Unsupported, successful, timed out, stdin error, zero exit with an unfinished write, nonzero exit, empty output | adapters, orchestration, peer-requests |
 | F012 | Fan out in core/fanout.ts | Invalid set, concurrent boot, partial failure, complete, keep, cleanup | orchestration, mcp-aliases-hosts |
 | F013 | List leases and close panes in core/spawn.ts and rex/state.ts | No leases, leased, busy, needs human, replaced process, unleased, already gone | mcp-aliases-hosts, orchestration |
 | F014 | Configure and serve MCP in mcp/server.ts | Config, tool discovery, requests, malformed frames, errors, redaction, disconnect | mcp-aliases-hosts |
@@ -53,3 +53,13 @@ The product surfaces are the text stream, JSON stream, stderr and exit code. The
 | Wait and result | Unknown ID, delivered, running, blocked before or after delivery, timed out, completed, failed | Read saved result, resume a delivered ID after reconnect, preserve an uncertain paste |
 | Fanout | No selection, one or many workers, long response, progress, early exit, mixed failure, complete, kept panes | Unsupported flags, blocked worker, ownership checked on cleanup |
 | MCP and Pi | Config, initialization, tool listing, malformed frame, tool error, EOF, reload, silent RPC | Stdio client, scoped output tool, denied path, replaced directory |
+
+## Follow-up checks
+
+| ID | Action and implementation | Observable states | Checks |
+| --- | --- | --- | --- |
+| F026 | Verify a release tree and tap update in docs/runbooks/release.md and scripts/update-tap.sh | Uncached head, squash merge, wrong tree, renamed default branch, unchanged or divergent formula | release |
+| F027 | Recover a failed live gate in tests/live-cleanup.ts | Closed, already gone, skipped, disconnected, malformed reply, private state retained | live-safety |
+| F006, F007, F011 | Pick an alias or session, recover after startup or headless failure | Repeated prefix, quoted host, local and remote hints, absent or untrusted session ID | orchestration, peer-requests, launch-cli |
+| F016, F017 | Select a launch mode and restricted Pi profile | Empty argument, conflicting permissions, old and compatible controls, disabled subagents | launch-cli |
+| F009, F020 | Verify the editor and recover a delayed reply | Quoted history, multiline draft, wide model footer, later tool foreground, original process restored | adapters, rex-delivery, orchestration |

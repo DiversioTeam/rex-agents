@@ -4,6 +4,18 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Reduce lock contention when several callers wait to ask the same pane. Only a locked queue check can grant permission to send.
+- Report a headless delivery failure when a worker exits successfully with part of the prompt still queued.
+- Honor `register-session -c DIR` when a harness hook specifies its working directory.
+- Verify wide Codex paste chips with model footers such as `o3 default`.
+- Separate leading Markdown quotes from named Aider editors while preserving ambiguous drafts.
+- Show a safe session ID on headless ask and fanout failures when the provider supplies one.
+- Match repeated @ prefixes consistently when a registered alias targets a leased sibling worktree.
+- Require exact Pi control flags for scoped output. Exclude subagents once when explicit restrictions overlap.
+- Accept the advertised `spawn -s ID` shortcut and reject it with a split.
+- Reject blank launch options consistently and name the conflicting permissions in the error.
+- Verify Homebrew updates on the same branch the tap clone selected, including taps whose default branch has changed.
+
 - Restore the default depth of one for an empty `REX_AGENTS_MAX_DEPTH`. Explicit zero and invalid numeric limits remain errors.
 - Keep nested consultations in the original recipient’s repository, including after a directory change.
 - Keep approval and busy indicators visible to the OpenCode delivery check on tall terminals.

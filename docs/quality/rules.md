@@ -40,3 +40,21 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 | PASTE-5 | A padded OpenCode viewport retains approval and busy states. | adapters appends 20 blank or 25 whitespace-only rows after each indicator. |
 | SESSION-7 | A parent request fixes the repository for child delivery. | orchestration starts a child from another Git checkout and checks that no message is sent. |
 | SESSION-8 | An empty depth setting uses the default limit of one. | orchestration exercises an empty variable, an attempted second level, zero, fractional, negative and malformed values. |
+
+## Follow-up rehearsals
+
+- RELEASE-3 starts with a transport clone missing the reviewed commit. The test removes the pull request fetch from the runbook in memory and requires verification to fail, then checks the tagged squash and a changed tree.
+- RELEASE-4 verifies the formula on the default branch selected by the clone. The fixture uses both main and stable/tap and rolls back each remote after an apparently successful push.
+- LIVE-4 supplies malformed close responses, missing block lists and transport failures during both cleanup phases. Uncertain cleanup stops only the anchor, keeps private recovery state and reports a generic hint.
+- CLI-5 supplies blank values both ways and checks each combination of permission flags against the diagnostic before any launch.
+- CLI-6 passes both advertised session spellings through the compiled spawn command, checks the selected window and rejects each spelling with a split.
+- CLI-7 tests missing extension, MCP and tool controls plus a misleading --no-mcp-cache prefix against a launch marker and checks the exact exclusion list on both compatible Pi paths.
+- PEER-2 also exercises a repeated @ prefix with mixed case, valid ownership and a stale lease.
+- PEER-6 simulates a remote trust prompt with an apostrophe and space in the host. Both output formats must quote the cleanup target and omit local advice.
+- PEER-7 supplies valid, missing, control-bearing, oversized, sensitive and wrong-type session IDs to failed headless asks and fanouts. Only safe IDs appear in text.
+- PEER-8 in orchestration sends 2,000,000 bytes to two workers. One exits zero with a pending write while a descendant holds stdin open. It must report a delivery failure. The other must receive every byte and return success.
+- PASTE-6 uses a quote followed by a named Aider prompt and a multiline draft. Bare and interleaved prompts still block delivery.
+- PASTE-7 verifies the observed o3 footer and rejects changes to the chip, count, separator, model token or last prompt.
+- SESSION-9 moves the original process into the ancestor list during a tool call and restores it. The same request ID returns the complete answer after restoration with exactly one delivery.
+- SESSION-10 holds the graph lock with a live caller ahead of a second request. The second caller must observe its queue deadline. Only a locked check can prune a stale predecessor or permit delivery. The live demo also checks six distinct turns and an empty queue.
+- CLI-8 registers two synthetic hooks with --cwd and -c, then reads both registrations and checks the saved working directory and silent stdout.

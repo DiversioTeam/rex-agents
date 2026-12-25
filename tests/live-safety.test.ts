@@ -1,4 +1,4 @@
-import { cleanupLiveSession, newAnswer } from "./live-cleanup.js";
+import { cleanupLiveSession, closeTestLeases, testBlockIds, newAnswer } from "./live-cleanup.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { confirmPaste, readComposer } from "../src/core/paste.js";
@@ -24,7 +24,7 @@ test("LIVE-1 refuse unverifiable trailing whitespace lost in Rex text capture", 
 
 
 test("LIVE-2 clean lingering leases, preserve foreign panes and retain recovery state offline", () => {
-  for (const mode of ["normal", "foreign", "offline", "close-failed"]) {
+  for (const mode of ["normal", "foreign", "offline", "close-failed", "kill-failed"]) {
     const events: string[] = [];
     const attempt = () => cleanupLiveSession({
       anchor: "own",
@@ -36,7 +36,7 @@ test("LIVE-2 clean lingering leases, preserve foreign panes and retain recovery 
         events.push("close leases");
         if (mode === "close-failed") throw new Error("close failed");
       },
-      killSession: () => events.push("kill"),
+      killSession: () => { if (mode === "kill-failed") throw new Error("kill failed"); events.push("kill"); },
       stopAnchor: () => events.push("stop anchor"),
       removeState: () => events.push("remove"),
     });
@@ -71,5 +71,37 @@ test("LIVE-1 protect Pi drafts with content scrolled below the viewport", () => 
   for (const border of [top, "─".repeat(40)]) {
     const screen = [border, "draft", bottom].join("\n");
     assert.equal(piAdapter.classifyScreen(screen).hasUnsentDraft, true);
+  }
+});
+
+test("LIVE-4 an uncertain pane close or final sweep retains private state without echoing diagnostics", () => {
+  assert.deepEqual(testBlockIds(() => ({ blocks: [{ block_id: "anchor" }] })), ["anchor"]);
+  for (const bad of [{ error: "offline" }, { blocks: [] }, { blocks: [null] }]) {
+    assert.throws(() => testBlockIds(() => bad), /Inspect the private rex-live-/);
+  }
+  const good = { closedBlocks: ["own"], alreadyClosedBlocks: [], skipped: [] };
+  const gone = { closedBlocks: [], alreadyClosedBlocks: ["own"], skipped: [{ blockId: "own" }] };
+  for (const block of ["own", undefined]) {
+    for (const value of [good, gone]) closeTestLeases(() => value, block);
+    for (const value of [null, { ok: false, error: "/private/pane" }, { ...good, error: "failed" },
+      { ...good, skipped: [null] }, { ...good, alreadyClosedBlocks: null }, { ...good, closedBlocks: "own" },
+      { ...good, skipped: [{ blockId: "other" }] }, undefined]) {
+      const events: string[] = [];
+      assert.throws(() => cleanupLiveSession({
+        anchor: "anchor", blocks: () => ["anchor"],
+        closeOwned: () => closeTestLeases(() => {
+          if (value === undefined) throw new Error("/private/pane");
+          return value;
+        }, block),
+        killSession: () => events.push("kill"), stopAnchor: () => events.push("stop"),
+        removeState: () => events.push("remove"),
+      }), (err: Error) => {
+        assert.equal(err.name, "Error");
+        assert.match(err.message, /Inspect the private rex-live-/);
+        assert.doesNotMatch(err.message, /private\/pane/);
+        return true;
+      });
+      assert.deepEqual(events, ["stop"]);
+    }
   }
 });

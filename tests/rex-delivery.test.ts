@@ -303,3 +303,15 @@ test("Codex wide layout accepts only a complete chip above the model footer", as
     await assert.rejects(confirmPaste({ ...opts, capture: () => edit }), /verify/);
   }
 });
+
+test("PASTE-7 a non-GPT Codex footer must follow a complete chip in the current editor", async () => {
+  const text = "hello".repeat(220);
+  const screen = "› [Pasted Content 1100 chars]\n\n  o3 default · ~";
+  const opts = { harness: "codex", text, before: "› ", capture: () => screen, recheck: () => screen, timeoutMs: 0 };
+  await confirmPaste(opts);
+  for (const next of [screen + "\n› ", screen + "\nother", screen.replace("1100", "2000"),
+    screen.replace("\n\n", "\n"), screen.replace("chars]", "chars] more"), screen.replace("o3", "!bad")]) {
+    await assert.rejects(confirmPaste({ ...opts, capture: () => next, recheck: () => next }), /verify/);
+  }
+  await assert.rejects(confirmPaste({ ...opts, recheck: () => screen + "\n› draft" }), /changed/);
+});

@@ -36,7 +36,7 @@ switch (args[0]) {
     setTimeout(() => process.exit(0), 5000);
     break;
   }
-  case "whoami": out({ instance_id: "test", host_id: "home", session_id }); break;
+  case "whoami": out({ instance_id: FAULT === "trust" && argv[0] === "--server" ? "remote-test" : "test", host_id: "home", session_id }); break;
   case "ls": out({ sessions: [{ session_id }] }); break;
   case "session": out({ session_id }); break;
   case "window": out({ block_ids: [block_id] }); break;
