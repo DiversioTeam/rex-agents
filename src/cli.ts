@@ -394,7 +394,7 @@ async function main(): Promise<void> {
           harness,
           sessionId,
           transcriptPath: flags.values.get("--transcript"),
-          cwd: flags.values.get("--cwd") || process.cwd(),
+          cwd: flags.values.get("--cwd") ?? flags.values.get("-c") ?? process.cwd(),
         });
       }
       return;

@@ -243,3 +243,17 @@ test("CLI-7 scoped Pi rejects old controls before launch and excludes subagents 
   }
   assert.equal(existsSync(marker), false);
 });
+
+test("CLI-8 register-session stores the hook directory with either advertised spelling", async t => {
+  const { readPaneRegistration } = await import("../src/rex/state.js");
+  const root = mkdtempSync(join(tmpdir(), "register-hook-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  assert.match(cli(["register-session", "--help"]).stdout, /--cwd, -c DIR/);
+  for (const flag of ["--cwd", "-c"]) {
+    const env = { REX_AGENTS_STATE_DIR: root, REX_BLOCK: "block:hook" + flag };
+    const result = cli(["register-session", "--harness", "pi", "--session-id", "test-hook", flag, root], env);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.equal(readPaneRegistration(env.REX_BLOCK, process.pid, env)?.cwd, root);
+  }
+});

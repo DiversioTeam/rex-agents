@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Honor `register-session -c DIR` when a harness hook specifies its working directory.
 - Verify wide Codex paste chips with model footers such as `o3 default`.
 - Separate leading Markdown quotes from named Aider editors while preserving ambiguous drafts.
 - Show a safe session ID on headless ask and fanout failures when the provider supplies one.

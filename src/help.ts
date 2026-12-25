@@ -64,7 +64,7 @@ const topics: Record<string, Topic> = {
   remove: { usage: "remove", flags: "--dry-run", summary: "Remove managed skill copies.", example: "remove --dry-run" },
   mcp: { usage: "mcp", flags: host + " --print-config", summary: "Run the stdio MCP server or print client configuration.",
     example: "mcp --print-config", details: "Without --print-config the command reads JSON-RPC requests until EOF." },
-  "register-session": { usage: "register-session --session-id <id> --harness <id>", flags: "--session-id --harness --transcript --cwd",
+  "register-session": { usage: "register-session --session-id <id> --harness <id>", flags: "--session-id --harness --transcript --cwd -c",
     summary: "Register the current pane from a harness hook.", example: "register-session --session-id ID --harness pi" },
 };
 
