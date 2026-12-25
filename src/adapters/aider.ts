@@ -25,12 +25,25 @@ import type {
  * - Disables auto-commits (`--no-auto-commits`) by default on spawned/headless runs.
  * - Uses `--message` + `--yes-always` + isolated chat history in headless mode.
  */
+function aiderComposer(screen: string) {
+  const lines = screen.trimEnd().split(/\r?\n/);
+  const prompt = /^(?:ask|code|architect|aider)?> ?/i;
+  let first = lines.length;
+  while (first && prompt.test(lines[first - 1]!)) first--;
+  if (first === lines.length) return { text: "", outside: screen };
+  return {
+    text: lines.slice(first).map(row => row.replace(prompt, "")).join("\n"),
+    outside: lines.slice(0, first).join("\n"),
+  };
+}
+
 export const aiderAdapter: HarnessAdapter = {
   id: "aider",
   displayName: "Aider",
   aliases: ["aider-chat"],
   testedVersions: "0.75+",
   capabilities: {
+    effortLevels: ["low", "medium", "high"],
     interactiveTui: true,
     headlessExec: true,
     structuredTranscript: "shared_markdown",
@@ -96,24 +109,23 @@ export const aiderAdapter: HarnessAdapter = {
     };
   },
 
+  readComposer: aiderComposer,
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-12).join("\n");
+    const tail = screenText.trimEnd().split(/\r?\n/).slice(-12).join("\n");
     if (/\(Y\)es\/\(N\)o/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false, reason: "yes_no_prompt" };
     }
-    const promptLine = tail.split(/\r?\n/).find((ln) => /^(?:ask|code|architect)?>\s*/i.test(ln.trim()));
-    if (promptLine !== undefined) {
-      const after = promptLine.trim().replace(/^(?:ask|code|architect)?>\s*/i, "");
-      return { state: "ready", hasUnsentDraft: after.length > 0 };
-    }
+    const editor = aiderComposer(screenText);
+    if (editor.outside !== screenText) return { state: "ready", hasUnsentDraft: !!editor.text };
     return { state: "unknown", hasUnsentDraft: false };
   },
 
   buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
     const bin = this.resolveBinary(opts.env);
     if (!bin) throw new Error("Aider (`aider`) binary not found");
-    const args: string[] = [...bin.prefixArgs, "--no-auto-commits"];
+    const args: string[] = [...bin.prefixArgs, "--no-auto-commits", "--no-show-release-notes"];
     if (opts.model) args.push("--model", opts.model);
+    if (opts.effort) args.push("--reasoning-effort", opts.effort);
     let dangerousModeApplied = false;
     let dangerousFlagsUsed: string[] = [];
     if (opts.permissionProfile === "read-only") {
@@ -162,6 +174,7 @@ export const aiderAdapter: HarnessAdapter = {
       dangerousModeApplied = resolved.flags.length > 0;
     }
     if (opts.model) args.push("--model", opts.model);
+    if (opts.effort) args.push("--reasoning-effort", opts.effort);
     args.push("--message", opts.prompt);
 
     return {

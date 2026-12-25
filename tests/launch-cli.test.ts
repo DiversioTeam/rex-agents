@@ -41,9 +41,9 @@ test("CLI-2 effort is independent of permissions and fanout validates before lau
   const log = join(dir, "log");
   const binary = join(dir,"agy");
   writeFileSync(binary, '#!/bin/sh\nprintf "%s\\n" "$@" >> "$LOG"\necho \'{"status":"SUCCESS","response":"answer"}\'\n', {mode: 0o755});
-  const env = { AGY_CLI_PATH: binary, AIDER_CLI_PATH: binary, LOG: log };
+  const env = { AGY_CLI_PATH: binary, OPENCODE_CLI_PATH: binary, LOG: log };
   const opts = ["--headless","--effort","high","--json","test"];
-  for (const args of [["fanout","--harnesses","agy,aider",...opts], ["ask","new:agy",...opts,"--effort","bad"]]) {
+  for (const args of [["fanout","--harnesses","agy,opencode",...opts], ["ask","new:agy",...opts,"--effort","bad"]]) {
     const res = cli(args,env);
     assert.equal(res.status, 1);
     assert.match(JSON.parse(res.stdout).error, /effort/i);

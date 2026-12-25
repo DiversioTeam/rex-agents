@@ -3,7 +3,7 @@ import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { inspect } from "node:util";
 import { AdapterRegistry } from "../adapters/registry.js";
-import { checkEffort, getRemoteBinaryEnvVar, isShellProcessName } from "../adapters/helpers.js";
+import { checkEffort, getRemoteBinaryEnvVar, hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
@@ -201,6 +201,9 @@ export async function openPeerPaneInRex(
     );
   }
 
+  if (!adapter.capabilities.interactiveTui) {
+    throw new Error(`${adapter.id} only supports --headless execution`);
+  }
   const permissionProfile = opts.permissionProfile ?? "default";
   const writeDir = checkedWriteDir(adapter, { ...opts, permissionProfile }, Boolean(rex.server));
   checkEffort(adapter, opts.effort);
@@ -411,7 +414,7 @@ export async function waitForOpenedPeerPane(
     const statusRecords = rex.getBlockProgramStatus(blockId);
     const resumeRecords = rex.getBlockResumeRecords(blockId);
     const registration = isEffectivelyRemote ? null : readPaneRegistration(blockId, undefined, env);
-    const detected = adapter.detectProcess({
+    const detected = !hasNestedMultiplexer(proc) && adapter.detectProcess({
       blockId,
       title: "",
       process: proc,
@@ -470,7 +473,8 @@ export async function waitForOpenedPeerPane(
 
       const readyByOsc = adapter.capabilities.osc7501Support !== "none" && st.isResting;
       const readyByScreen =
-        adapter.capabilities.osc7501Support === "none" && classified.state === "ready";
+        (adapter.capabilities.osc7501Support === "none" ||
+          (adapter.capabilities.screenWhenNoStatus === true && !statusRecords.length)) && classified.state === "ready";
       if (readyByOsc || readyByScreen) {
         const harnessEntry =
           proc.foreground?.pid === detected.harnessPid

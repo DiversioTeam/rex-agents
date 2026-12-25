@@ -462,8 +462,8 @@ export const piAdapter: HarnessAdapter = {
     if (/Thinking|Working|esc to cancel|esc to interrupt/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false };
     }
-    if (tail.trim().length > 0) {
-      const draft = frame && (frame.hiddenBelow || frame.piScroll || lines.slice(frame.top + 1, frame.bottom).join("").trim());
+    if (frame) {
+      const draft = frame.hiddenBelow || frame.piScroll || lines.slice(frame.top + 1, frame.bottom).join("").trim();
       return { state: "ready", hasUnsentDraft: Boolean(draft) };
     }
     return { state: "unknown", hasUnsentDraft: false };

@@ -1221,6 +1221,7 @@ console.log("{}");
     assert.equal(getPeerRequestResult(remoteRaceAsk.requestId, { env }).replyMarkdown, "Winning remote answer");
 
     // 3e. Transient post-delivery `captureBlock` failure MUST retry cleanly with exactly ONE submission!
+    remoteRex.screens.set("block:remote-claude", "❯ ");
     let transientSubmits = 0;
     let postSubmitCaptures = 0;
     let transientReqId = "";
@@ -1426,6 +1427,7 @@ console.log("{}");
     remoteRex.statuses.set("block:remote-claude", [
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
+    remoteRex.screens.set("block:remote-claude", "❯ ");
 
     // 3j-2. Two-turn `working` precedence: while later turn B stays `working` throughout, `wait(A)`
     // MUST still recover A's marked answer from the screen instead of returning `running`!
@@ -1459,6 +1461,7 @@ console.log("{}");
     remoteRex.statuses.set("block:remote-claude", [
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
+    remoteRex.screens.set("block:remote-claude", "❯ ");
 
     // 3k. Confirmed remote process exit (`last_exit: 1`, no foreground, empty OSC records) in a
     // retained pane: (1) recovers a complete reply if markers are visible, (2) records `failed` if
@@ -1505,6 +1508,7 @@ console.log("{}");
     remoteRex.statuses.set("block:remote-claude", [
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
+    remoteRex.screens.set("block:remote-claude", "❯ ");
     remoteRex.onSubmit = (blockId, text) => {
       remoteRex.screens.set(blockId, `${text}\nFatal crash without reply\n`);
     };
@@ -1532,6 +1536,7 @@ console.log("{}");
     remoteRex.statuses.set("block:remote-claude", [
       { owner: { pid: 9001, name: "claude" }, state: "idle", msg: "ready" },
     ]);
+    remoteRex.screens.set("block:remote-claude", "❯ ");
 
     // 3l. `last_exit: 1` with no foreground and empty OSC records MUST NOT declare exit while `proc.child`
     // is still present; request stays resumable and recovers its reply once complete!
@@ -1928,7 +1933,7 @@ console.log("{}");
     });
     localRex.processes.set("block:local-pi", { foreground: { pid: process.pid, name: "pi", cwd } });
     localRex.statuses.set("block:local-pi", [{ owner: { pid: process.pid, name: "pi" }, state: "idle" }]);
-    localRex.screens.set("block:local-pi", "> ");
+    localRex.screens.set("block:local-pi", "──────────\n\n──────────\nfixture");
     const piReqA = await askPeer(localRex, piLocalReg, {
       target: "block:local-pi",
       prompt: "Pi Turn A question",
@@ -3039,7 +3044,7 @@ console.log("{}");
       env: aiderOverrideEnv,
     });
     remoteRex.onOpenWindow = prevRemoteOpenForAider;
-    assert.deepEqual(capturedAiderCmd, ["/opt/bin/aider-stable", "--no-auto-commits"]);
+    assert.deepEqual(capturedAiderCmd, ["/opt/bin/aider-stable", "--no-auto-commits", "--no-show-release-notes"]);
     remoteRex.blocks.push({
       block_id: "block:remote-aider-wrong-path",
       window_id: "window:remote-aider-override",
@@ -3850,7 +3855,7 @@ console.log("{}");
       bootTimeoutMs: 4000,
       env: spaceAiderEnv,
     });
-    assert.deepEqual(capturedSpaceAiderCmd, ["/opt/Agent Tools/aider", "--no-auto-commits"]);
+    assert.deepEqual(capturedSpaceAiderCmd, ["/opt/Agent Tools/aider", "--no-auto-commits", "--no-show-release-notes"]);
     await closeLeasedPanes(remoteRex, { blockIds: ["block:remote-space-aider"], env: spaceAiderEnv });
 
     const spaceDeclAdapter = createDeclarativeAdapter({
@@ -4044,6 +4049,7 @@ console.log("{}");
 
     // 4. Remote ask with a prompt that quotes `--- END PEER QUESTION ---` extracts ONLY the peer's answer,
     //    preserves readOnlyMode="off", and resumeCommand omits `--host` while waitForPeerRequest routes via stored server!
+    remoteRex.screens.set("block:remote-claude", "❯ ");
     let capturedEnvelope = "";
     remoteRex.onSubmit = (blockId, text) => {
       capturedEnvelope = text;
