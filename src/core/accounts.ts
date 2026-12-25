@@ -15,7 +15,7 @@
  * an address, a name or a key.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -39,14 +39,42 @@ interface AccountHarness {
   usual: string;
   /** Whether the provider's number for the account can be read. */
   checks: boolean;
+  /**
+   * Variables that make the harness use another credential than the sign-in in its folder: a key, a token or
+   * another provider. Each provider ranks these above its own sign-in.
+   */
+  overrides: readonly string[];
 }
 
 /** Harnesses whose sign-in can be moved with a variable. Antigravity has none, so it is not here. */
-export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = {
-  claude: { variable: "CLAUDE_CONFIG_DIR", usual: ".claude", checks: true },
-  codex: { variable: "CODEX_HOME", usual: ".codex", checks: true },
-  pi: { variable: "PI_CODING_AGENT_DIR", usual: join(".pi", "agent"), checks: false },
-};
+export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = Object.assign(Object.create(null) as Record<string, AccountHarness>, {
+  claude: {
+    variable: "CLAUDE_CONFIG_DIR",
+    usual: ".claude",
+    checks: true,
+    overrides: [
+      "ANTHROPIC_API_KEY",
+      "ANTHROPIC_AUTH_TOKEN",
+      "ANTHROPIC_PROFILE",
+      "CLAUDE_CODE_OAUTH_TOKEN",
+      "CLAUDE_CODE_USE_BEDROCK",
+      "CLAUDE_CODE_USE_VERTEX",
+      "CLAUDE_CODE_USE_FOUNDRY",
+    ],
+  },
+  codex: { variable: "CODEX_HOME", usual: ".codex", checks: true, overrides: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"] },
+  pi: { variable: "PI_CODING_AGENT_DIR", usual: join(".pi", "agent"), checks: false, overrides: [] },
+});
+
+/** A map that has only what was put into it: no name is found in it because every object has one ("constructor"). */
+function bare<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+/** The names of the variables set here that would be used instead of the sign-in. Never their values. */
+export function accountOverrides(harness: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  return (ACCOUNT_HARNESSES[harness]?.overrides ?? []).filter((name) => Boolean(env[name]?.trim()));
+}
 
 export type SignInState =
   /** The recorded account is the one signed in. */
@@ -80,9 +108,18 @@ export interface WhichRow {
   home: string;
   state: SignInState | "unnamed";
   signedInAs: string | null;
+  /** Variables set in this environment that the harness would use instead of this sign-in. Names only. */
+  overriddenBy: string[];
 }
 
 const NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+/** What a provider's number for an account looks like. Anything else, an address for one, is not recorded or shown. */
+const IDENTITY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+
+/** What may be shown on a screen that gets shared: short, no address, and nothing that is not seen or turns text around. */
+function goodLabel(label: unknown): label is string {
+  return typeof label === "string" && label.trim().length > 0 && label.length <= 24 && !/[@\uff20\ufe6b]/.test(label) && !/\p{C}/u.test(label);
+}
 
 export function getAccountsPath(env: NodeJS.ProcessEnv = process.env): string {
   const config = env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config");
@@ -100,15 +137,21 @@ function usualHome(harness: string, env: NodeJS.ProcessEnv): string {
 }
 
 function emptyNote(): AccountsNote {
-  return { version: 1, accounts: {}, profiles: {} };
+  return { version: 1, accounts: bare(), profiles: bare() };
 }
 
 export function readAccounts(env: NodeJS.ProcessEnv = process.env): AccountsNote {
   const path = getAccountsPath(env);
   if (!existsSync(path)) return emptyNote();
   let parsed: unknown;
+  let raw: string;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    raw = readFileSync(path, "utf8");
+  } catch {
+    throw new Error(`${path} can't be read. Check who may read it; nothing was changed.`);
+  }
+  try {
+    parsed = JSON.parse(raw);
   } catch {
     throw new Error(`${path} is not valid JSON. Fix or remove it; nothing was changed.`);
   }
@@ -116,19 +159,85 @@ export function readAccounts(env: NodeJS.ProcessEnv = process.env): AccountsNote
   if (!note || typeof note !== "object" || note.version !== 1) {
     throw new Error(`${path} is not a version 1 accounts note. Nothing was changed.`);
   }
-  return { version: 1, accounts: note.accounts ?? {}, profiles: note.profiles ?? {} };
+  // The note may have been written by hand or by another tool. Only what has the shape of a name, a label, a
+  // folder and a provider's number is used, so nothing else in it can reach a screen or a command.
+  const accounts: AccountsNote["accounts"] = bare();
+  for (const [name, value] of Object.entries(note.accounts && typeof note.accounts === "object" ? note.accounts : {})) {
+    if (!NAME.test(name)) continue;
+    const label = (value as { label?: unknown } | null)?.label;
+    accounts[name] = { label: goodLabel(label) ? label : name[0]!.toUpperCase() + name.slice(1) };
+  }
+  const profiles: AccountsNote["profiles"] = bare();
+  for (const [harness, byName] of Object.entries(note.profiles && typeof note.profiles === "object" ? note.profiles : {})) {
+    if (!ACCOUNT_HARNESSES[harness] || !byName || typeof byName !== "object") continue;
+    for (const [name, value] of Object.entries(byName)) {
+      const profile = value as Partial<AccountProfile> | null;
+      if (!accounts[name] || !profile || typeof profile !== "object") continue;
+      const home = typeof profile.home === "string" && profile.home.trim() ? profile.home : null;
+      const identity = typeof profile.identity === "string" && IDENTITY.test(profile.identity) ? profile.identity : null;
+      (profiles[harness] ??= bare())[name] = { home, identity };
+    }
+  }
+  return { version: 1, accounts, profiles };
 }
 
 function writeAccounts(note: AccountsNote, env: NodeJS.ProcessEnv): void {
-  const path = getAccountsPath(env);
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const named = getAccountsPath(env);
+  mkdirSync(dirname(named), { recursive: true, mode: 0o700 });
+  // A note that is a link, as in a folder of settings kept elsewhere, is written where it points. The link stays.
+  const path = isLink(named) ? realpathSync(named) : named;
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(note, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, path);
 }
 
+/**
+ * One change to the note at a time. Two commands that each read, change and write would otherwise lose one of
+ * the two changes and both say they succeeded.
+ */
+function changing<T>(env: NodeJS.ProcessEnv, change: () => T): T {
+  const lock = `${getAccountsPath(env)}.lock`;
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+  const patience = Date.now() + 5000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch {
+      // A lock nobody gave back, from a command that was stopped: after ten seconds it is taken over.
+      let age = 0;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age > 10_000) {
+        try {
+          rmdirSync(lock);
+        } catch {
+          // Somebody else took it over first.
+        }
+        continue;
+      }
+      if (Date.now() > patience) throw new Error("Another rex-agents account command is still changing the names. Nothing was changed. Try again.");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try {
+    return change();
+  } finally {
+    try {
+      rmdirSync(lock);
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
 function readJson(path: string): Record<string, unknown> | null {
   try {
+    // Only an ordinary file is a sign-in. Reading anything else could wait for ever.
+    if (!statSync(path).isFile()) return null;
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
     return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
   } catch {
@@ -136,8 +245,18 @@ function readJson(path: string): Record<string, unknown> | null {
   }
 }
 
+/** A provider's number, when it looks like one. A file that holds an address or a key in its place gives nothing. */
 function text(value: unknown): string | null {
-  return typeof value === "string" && value.length > 0 ? value : null;
+  return typeof value === "string" && IDENTITY.test(value) ? value : null;
+}
+
+/** A link in place of a folder or a file could be pointed elsewhere after it was checked. */
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -148,10 +267,12 @@ export function signedInIdentity(harness: string, home: string, usual: boolean):
   if (harness === "claude") {
     // In its usual place Claude keeps this file beside its folder, not in it.
     const file = usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json");
+    if (!usual && isLink(file)) return null;
     const account = readJson(file)?.oauthAccount as Record<string, unknown> | undefined;
     return text(account?.organizationUuid) ?? text(account?.accountUuid);
   }
   if (harness === "codex") {
+    if (!usual && isLink(join(home, "auth.json"))) return null;
     const tokens = readJson(join(home, "auth.json"))?.tokens as Record<string, unknown> | undefined;
     return text(tokens?.account_id);
   }
@@ -180,10 +301,17 @@ function profileHome(harness: string, profile: AccountProfile, env: NodeJS.Proce
   return profile.home === null ? { home: usualHome(harness, env), usual: true } : { home: resolve(profile.home), usual: false };
 }
 
-function stateOf(harness: string, profile: AccountProfile, note: AccountsNote, env: NodeJS.ProcessEnv): { state: SignInState; signedInAs: string | null } {
+function stateOf(
+  harness: string,
+  profile: AccountProfile,
+  note: AccountsNote,
+  env: NodeJS.ProcessEnv,
+  /** The folder was named by the variable, so the harness reads what is inside it, also when it is the usual one. */
+  told = false,
+): { state: SignInState; signedInAs: string | null } {
   const { home, usual } = profileHome(harness, profile, env);
   if (!ACCOUNT_HARNESSES[harness]!.checks) return { state: "unchecked", signedInAs: null };
-  const now = signedInIdentity(harness, home, usual);
+  const now = signedInIdentity(harness, home, usual && !told);
   if (!now) return { state: "signed_out", signedInAs: null };
   if (profile.identity === now) return { state: "ok", signedInAs: null };
   // A sign-in that already has another name is that account, whatever this folder was meant for.
@@ -215,9 +343,10 @@ export function whichAccounts(env: NodeJS.ProcessEnv = process.env): WhichRow[] 
     const told = env[known.variable]?.trim();
     const home = told ? resolve(told) : usualHome(harness, env);
     const found = Object.entries(note.profiles[harness] ?? {}).find(([, profile]) => profileHome(harness, profile, env).home === home);
-    if (!found) return { harness, account: null, label: null, home, state: "unnamed" as const, signedInAs: null };
+    const overriddenBy = accountOverrides(harness, env);
+    if (!found) return { harness, account: null, label: null, home, state: "unnamed" as const, signedInAs: null, overriddenBy };
     const [account, profile] = found;
-    return { harness, account, label: note.accounts[account]?.label ?? account, home, ...stateOf(harness, profile, note, env) };
+    return { harness, account, label: note.accounts[account]?.label ?? account, home, ...stateOf(harness, profile, note, env, Boolean(told)), overriddenBy };
   });
 }
 
@@ -233,29 +362,47 @@ export interface AddAccountOptions {
  * in the usual folders. Otherwise it makes empty folders, and somebody signs in there once.
  */
 export function addAccount(nameIn: string | undefined, opts: AddAccountOptions = {}, env: NodeJS.ProcessEnv = process.env): ProfileRow[] {
+  return changing(env, () => addAccountNow(nameIn, opts, env));
+}
+
+function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env: NodeJS.ProcessEnv): ProfileRow[] {
   const name = checkName(nameIn);
-  const label = (opts.label ?? name[0]!.toUpperCase() + name.slice(1)).trim();
-  if (!label || label.length > 24 || label.includes("@") || /[\u0000-\u001f\u007f]/.test(label)) {
-    throw new Error("A label is 1 to 24 characters and never an address. It is what shows on screens that get shared.");
-  }
   const harnesses = (opts.harnesses?.length ? opts.harnesses : Object.keys(ACCOUNT_HARNESSES)).map((h) => (checkHarness(h), h));
   const note = readAccounts(env);
+  // A label that was given changes it. Otherwise the one it has stays.
+  const label = (opts.label ?? note.accounts[name]?.label ?? name[0]!.toUpperCase() + name.slice(1)).trim();
+  if (!goodLabel(label)) {
+    throw new Error("A label is 1 to 24 characters and never an address. It is what shows on screens that get shared.");
+  }
+  // Only what this call makes is recorded. A folder that already has this name keeps the sign-in that was
+  // recorded for it: somebody else signed in there since is a matter for `adopt`, which says so.
+  const made: string[] = [];
   for (const harness of harnesses) {
-    const profiles = (note.profiles[harness] ??= {});
-    if (profiles[name]) continue;
+    const profiles = (note.profiles[harness] ??= bare());
+    if (profiles[name]) {
+      if (opts.usual && profiles[name]!.home !== null) {
+        throw new Error(`"${name}" already has a ${harness} folder of its own, so --usual can't name the usual one too. Nothing was changed.`);
+      }
+      continue;
+    }
     if (opts.usual) {
       const taken = Object.entries(profiles).find(([, profile]) => profile.home === null)?.[0];
       if (taken) throw new Error(`The usual ${harness} folder is already named "${taken}". Remove that first, or leave out --usual.`);
       profiles[name] = { home: null, identity: null };
+      made.push(harness);
     } else {
       const home = getAccountHome(harness, name, env);
-      mkdirSync(home, { recursive: true, mode: 0o700 });
-      chmodSync(home, 0o700);
+      if (isLink(home)) throw new Error(`${home} is a link, not a folder. Nothing was changed. An account keeps its sign-in in a folder of its own.`);
+      // A folder that is already there is somebody's: it is used as it is, and whoever is signed in there is
+      // recorded only by `adopt`.
+      const fresh = !existsSync(home);
+      if (fresh) mkdirSync(home, { recursive: true, mode: 0o700 });
       profiles[name] = { home, identity: null };
+      if (fresh) made.push(harness);
     }
   }
   note.accounts[name] = { label };
-  recordIdentities(note, name, harnesses, env);
+  recordIdentities(note, name, opts.usual ? made : [], env);
   writeAccounts(note, env);
   return listProfiles(env).filter((row) => row.account === name);
 }
@@ -281,17 +428,23 @@ function recordIdentities(note: AccountsNote, name: string, harnesses: readonly 
 
 /** After signing in: records who is signed in in this account's folders. */
 export function adoptAccount(nameIn: string | undefined, harnessesIn: readonly string[] | undefined, env: NodeJS.ProcessEnv = process.env): ProfileRow[] {
-  const name = checkName(nameIn);
-  const note = readAccounts(env);
-  if (!note.accounts[name]) throw new Error(`No account named "${name}". Add it with: rex-agents account add ${name}`);
-  const harnesses = (harnessesIn?.length ? harnessesIn : Object.keys(ACCOUNT_HARNESSES)).map((h) => (checkHarness(h), h));
-  recordIdentities(note, name, harnesses, env);
-  writeAccounts(note, env);
-  return listProfiles(env).filter((row) => row.account === name && harnesses.includes(row.harness));
+  return changing(env, () => {
+    const name = checkName(nameIn);
+    const note = readAccounts(env);
+    if (!note.accounts[name]) throw new Error(`No account named "${name}". Add it with: rex-agents account add ${name}`);
+    const harnesses = (harnessesIn?.length ? harnessesIn : Object.keys(ACCOUNT_HARNESSES)).map((h) => (checkHarness(h), h));
+    recordIdentities(note, name, harnesses, env);
+    writeAccounts(note, env);
+    return listProfiles(env).filter((row) => row.account === name && harnesses.includes(row.harness));
+  });
 }
 
 /** Forgets a name. The folder and its sign-in stay where they are. */
 export function removeAccount(nameIn: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
+  return changing(env, () => removeAccountNow(nameIn, env));
+}
+
+function removeAccountNow(nameIn: string | undefined, env: NodeJS.ProcessEnv): string[] {
   const name = checkName(nameIn);
   const note = readAccounts(env);
   if (!note.accounts[name]) throw new Error(`No account named "${name}".`);
@@ -311,6 +464,8 @@ export interface AccountLaunch {
   account: string;
   label: string;
   harness: string;
+  /** Whether the sign-in could be compared with the recorded one. Pi doesn't say who is signed in. */
+  checked: boolean;
   variable: string;
   /** The folder to start in. `null`: the usual one, so the variable must be unset. */
   home: string | null;
@@ -333,6 +488,9 @@ export function resolveAccountLaunch(harness: string, nameIn: string | undefined
     );
   }
   const { home } = profileHome(harness, profile, env);
+  if (profile.home !== null && isLink(home)) {
+    throw new Error(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was started.`);
+  }
   const { state, signedInAs } = stateOf(harness, profile, note, env);
   const label = note.accounts[name]!.label;
   if (state === "signed_out") {
@@ -347,15 +505,74 @@ export function resolveAccountLaunch(harness: string, nameIn: string | undefined
   if (state === "unrecorded") {
     throw new Error(`"${name}" has a ${harness} sign-in that was never recorded. Check it is the right one, then: rex-agents account adopt ${name} ${harness}`);
   }
-  return { account: name, label, harness, variable: known.variable, home: profile.home === null ? null : home };
+  return { account: name, label, harness, checked: known.checks, variable: known.variable, home: profile.home === null ? null : home };
 }
 
-/** The environment for a harness started on that account. */
+/**
+ * Before a prompt goes to a peer that was started on a named account: is the recorded sign-in still the one in
+ * its folder? Somebody may have signed in there since the peer started. A name that was forgotten since can't be
+ * checked and holds nothing back.
+ */
+export function recheckAccount(harness: string, account: string | undefined, env: NodeJS.ProcessEnv = process.env): void {
+  if (!account || !ACCOUNT_HARNESSES[harness]) return;
+  let known = false;
+  try {
+    known = Boolean(readAccounts(env).profiles[harness]?.[account]);
+  } catch {
+    return;
+  }
+  if (known) resolveAccountLaunch(harness, account, env);
+}
+
+/**
+ * The environment for a harness started on that account. A key or token the caller's shell carries would be
+ * used instead of the account's sign-in, so none of them goes along.
+ */
 export function applyAccountLaunch(launch: AccountLaunch, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const next = { ...env };
   if (launch.home === null) delete next[launch.variable];
   else next[launch.variable] = launch.home;
+  for (const name of ACCOUNT_HARNESSES[launch.harness]?.overrides ?? []) delete next[name];
   return next;
+}
+
+/**
+ * The named account this environment starts a harness on, when its folder is a named one. A shell that was moved
+ * with `acct use` is on that account, and what is started from it gets the same check as `--account`.
+ */
+export function shellAccount(harness: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const known = ACCOUNT_HARNESSES[harness];
+  if (!known) return undefined;
+  let note: AccountsNote;
+  try {
+    note = readAccounts(env);
+  } catch {
+    return undefined;
+  }
+  const profiles = note.profiles[harness];
+  if (!profiles || Object.keys(profiles).length === 0) return undefined;
+  const told = env[known.variable]?.trim();
+  const home = told ? resolve(told) : usualHome(harness, env);
+  return Object.entries(profiles).find(([, profile]) => profileHome(harness, profile, env).home === home)?.[0];
+}
+
+/**
+ * The words that give a pane the folder the caller's shell is on, when no account was named. A pane inherits
+ * nothing from the caller, so without them it would start wherever the Rex server was started. Only for people
+ * who use accounts or moved the folder themselves: everybody else's command stays as it was.
+ */
+export function shellFolderPrefix(harness: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const known = ACCOUNT_HARNESSES[harness];
+  if (!known) return [];
+  const told = env[known.variable]?.trim();
+  if (told) return ["/usr/bin/env", `${known.variable}=${resolve(told)}`];
+  let named = false;
+  try {
+    named = Object.keys(readAccounts(env).profiles[harness] ?? {}).length > 0;
+  } catch {
+    named = false;
+  }
+  return named ? ["/usr/bin/env", "-u", known.variable] : [];
 }
 
 /**
@@ -372,7 +589,7 @@ export function accountFolderEnv(harness: string, account: string | undefined, e
     return env;
   }
   if (!profile) return env;
-  return applyAccountLaunch({ account, label: account, harness, variable: known.variable, home: profile.home }, env);
+  return applyAccountLaunch({ account, label: account, harness, checked: known.checks, variable: known.variable, home: profile.home }, env);
 }
 
 /**
@@ -397,14 +614,31 @@ export function processFolderEnv(harness: string, pid: number | undefined, env: 
   return next;
 }
 
-/** The environment for a new peer on that account, after checking the sign-in. Without an account, unchanged. */
+/**
+ * The environment for a new peer on that account, after checking the sign-in. Without an account it is the one
+ * the caller's shell is on, when that is a named one: it gets the same check. Otherwise unchanged.
+ */
 export function accountLaunchEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return account ? applyAccountLaunch(resolveAccountLaunch(harness, account, env), env) : env;
+  const name = account ?? shellAccount(harness, env);
+  if (!name) return env;
+  const launch = resolveAccountLaunch(harness, name, env);
+  warnUnchecked(launch);
+  return applyAccountLaunch(launch, env);
 }
 
-/** The words that start a program with that account's folder, for a pane that inherits nothing from the caller. */
+/** Says once, beside the answer and not in it, that a harness was started without its sign-in being checked. */
+export function warnUnchecked(launch: AccountLaunch): void {
+  if (launch.checked) return;
+  process.stderr.write(`rex-agents: ${launch.harness} doesn't say who is signed in, so "${launch.account}" was not checked. It starts in that account's folder as it is.\n`);
+}
+
+/**
+ * The words that start a program with that account's folder, for a pane that inherits nothing from the caller.
+ * Whatever the Rex server's own environment carries that would be used instead of the sign-in is taken away too.
+ */
 export function accountCommandPrefix(launch: AccountLaunch): string[] {
-  return ["/usr/bin/env", ...(launch.home === null ? ["-u", launch.variable] : [`${launch.variable}=${launch.home}`])];
+  const without = (ACCOUNT_HARNESSES[launch.harness]?.overrides ?? []).flatMap((name) => ["-u", name]);
+  return ["/usr/bin/env", ...without, ...(launch.home === null ? ["-u", launch.variable] : [`${launch.variable}=${launch.home}`])];
 }
 
 function quote(value: string): string {
@@ -413,7 +647,8 @@ function quote(value: string): string {
 
 export function signInHint(harness: string, home: string | null): string {
   const variable = ACCOUNT_HARNESSES[harness]!.variable;
-  const start = home === null ? harness : `${variable}=${quote(home)} ${harness}`;
+  // In the usual folder, also from a shell that is on another account.
+  const start = home === null ? `env -u ${variable} ${harness}` : `${variable}=${quote(home)} ${harness}`;
   return harness === "codex" ? `${start} login` : `${start}  (then /login)`;
 }
 
@@ -425,18 +660,37 @@ export function accountShellLines(nameIn: string | undefined, harnessesIn: reado
   const harnesses = harnessesIn?.length ? harnessesIn : Object.keys(ACCOUNT_HARNESSES).filter((h) => note.profiles[h]?.[name]);
   if (harnesses.length === 0) throw new Error(`"${name}" has no folder on any harness yet.`);
   // All of them are checked before one line is printed: half a switch is worse than none.
-  return harnesses.map((harness) => {
+  const lines = harnesses.map((harness) => {
     const launch = resolveAccountLaunch(harness, name, env);
     return launch.home === null ? `unset ${launch.variable}` : `export ${launch.variable}=${quote(launch.home)}`;
   });
+  // A key or token in this shell would be used instead of the account, so the switch takes it out of this shell.
+  const keys = [...new Set(harnesses.flatMap((harness) => accountOverrides(harness, env)))];
+  return [...lines, ...keys.map((key) => `unset ${key}`)];
+}
+
+/** Harnesses this shell keeps on another named account after a switch to `name`: that account has no folder there. */
+export function leftBehind(nameIn: string | undefined, env: NodeJS.ProcessEnv = process.env): { harness: string; account: string }[] {
+  const name = checkName(nameIn);
+  const note = readAccounts(env);
+  return Object.keys(ACCOUNT_HARNESSES)
+    .filter((harness) => !note.profiles[harness]?.[name])
+    .map((harness) => ({ harness, account: shellAccount(harness, env) }))
+    .filter((row): row is { harness: string; account: string } => Boolean(row.account) && row.account !== name);
 }
 
 /** A shell function that makes `acct use NAME` change the shell it is typed in. */
 export const ACCOUNT_SHELL_FUNCTION = `acct() {
   if [ "$1" = use ]; then
     shift
+    case "$1" in
+      ""|-*) command rex-agents account env "$@"; return $? ;;
+    esac
     _acct_lines="$(command rex-agents account env "$@")" || return 1
-    eval "$_acct_lines"
+    case "$_acct_lines" in
+      "export "*|"unset "*) eval "$_acct_lines" ;;
+      *) unset _acct_lines; echo "acct: that was not a switch, so nothing changed" >&2; return 1 ;;
+    esac
     unset _acct_lines
     command rex-agents account which
   else

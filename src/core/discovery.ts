@@ -364,7 +364,9 @@ export function discoverAgents(
           }
         : matchedAdapter.resolveTranscript(snapshot, detected, {
             // Without a lease, the running program itself says which folder it uses, where the system shows that.
-            env: started?.account ? paneEnv : processFolderEnv(matchedAdapter.id, detected.harnessPid, paneEnv),
+            // The running program says which folder it uses, where the system shows that. A lease's account name
+            // can be forgotten or given to another folder while the peer runs; its process cannot.
+            env: processFolderEnv(matchedAdapter.id, detected.harnessPid, paneEnv),
             captureScreen:
               opts.resolveScreenUuid !== false
                 ? () => rex.captureBlock(blk.block_id, { trim: true, maxChars: 4096 })

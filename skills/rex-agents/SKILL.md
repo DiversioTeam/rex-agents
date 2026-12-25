@@ -123,6 +123,9 @@ An account is a name the user gave to one sign-in, with its own folder per harne
 - Before a long or costly run, check `rex-agents account`. If it says `ANOTHER SIGN-IN`, `not signed in` or `signed in, not recorded`, stop and tell the user. Do not sign in, adopt or rename anything for them.
 - A launch on an account whose folder holds another sign-in is refused before anything starts. Report it. Do not retry on another account.
 - `--account` starts local peers only. A peer that is already running stays on the account it was started on.
+- Without `--account`, a new peer starts on the account the calling shell is on. Say which one that is (`rex-agents account`) before a costly run.
+- A key in the shell (`ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like) outranks a sign-in. `rex-agents account` names it. Never unset, print or move a key yourself: tell the user.
+- Pi's sign-in can't be checked, and two people in one Claude organization or Codex workspace look the same. Say so when it matters.
 - Labels are what screens show. They are never addresses: do not put an email address or a person's name in `--label`.
 
 ## Safety Rules (Enforced by `rex-agents`)

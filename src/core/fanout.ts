@@ -1,3 +1,4 @@
+import { resolveAccountLaunch } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { checkEffort } from "../adapters/helpers.js";
 import { randomBytes } from "node:crypto";
@@ -24,7 +25,7 @@ function formatWorkerError(err: unknown, doRedact: boolean): string {
 export interface FanoutOptions {
   effort?: string;
   writeDir?: string;
-  /** Start every peer on this named account. A harness without it fails alone. */
+  /** Start every peer on this named account. Nothing starts unless every harness has it and its sign-in is the recorded one. */
   account?: string;
   harnesses: readonly string[];
   prompt: string;
@@ -135,6 +136,8 @@ export async function fanoutPeers(
     }
     writeDir = checkedWriteDir(ad, { ...opts, permissionProfile, subagentPolicy: subagents }, isRemoteServer);
     checkEffort(ad, opts.effort);
+    // Every sign-in is checked before the first peer starts: one wrong folder stops all of them.
+    if (opts.account) resolveAccountLaunch(ad.id, opts.account, env);
     if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);
       if (!bin) {

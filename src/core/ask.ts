@@ -1,4 +1,4 @@
-import { accountFolderEnv } from "./accounts.js";
+import { accountFolderEnv, recheckAccount } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
@@ -519,6 +519,8 @@ export async function askPeer(
     }
   }
   const peer = resolveTargetPeer(discovery, registry, opts.target);
+  // Somebody may have signed in to that account's folder since the peer started. Then nothing is sent.
+  recheckAccount(peer.harness, peer.lease?.account, env);
   // A peer that was started on a named account keeps its conversation in that account's folder.
   env = accountFolderEnv(peer.harness, peer.lease?.account, env);
   if (opts.leaseId && (peer.blockId !== opts.target || peer.lease?.leaseId !== opts.leaseId)) {

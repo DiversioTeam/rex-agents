@@ -78,7 +78,7 @@ This read-only headless run asks both peers the same question. Check each worker
 
 ### 5. See and switch accounts
 
-`rex-agents account` says which account each harness starts on from this shell. After `eval "$(rex-agents account shell)"` in your shell profile, `acct use NAME` moves the shell to another account, and every harness you start from it follows. Nothing switches on its own.
+`rex-agents account` says which account each harness starts on from this shell. After `eval "$(rex-agents account shell)"` in your shell profile, `acct use NAME` moves the shell to another account, and every harness you start from it follows, also the peers `rex-agents` opens in panes. Nothing switches on its own.
 
 ![Both harnesses are on the company account, and on the personal one after acct use personal](./docs/assets/accounts.gif)
 
@@ -381,8 +381,23 @@ acct use personal                           # harnesses started from this shell 
 acct use company
 ```
 
-A folder where somebody other than the recorded account is signed in is refused before anything starts. Labels are what
-screens show and are never addresses. Antigravity keeps one sign-in per machine user, so it has no accounts here.
+A folder where somebody other than the recorded account is signed in is refused before anything starts, and a prompt to a
+peer that is already running is held back when its folder changed hands since. `account list` shows every named account
+and says what to do about one that is not as recorded. Labels are what screens show and are never addresses.
+
+What it can and can't know:
+
+- **A key in the shell outranks a sign-in.** Claude and Codex use `ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like before
+  the sign-in in their folder. `rex-agents account` says when one is set. A peer on a named account is started without it,
+  and `acct use` takes it out of the shell it is typed in.
+- **A shell on a named account starts its peers there**, in a pane or headless, with or without `--account`, and with the
+  same check.
+- **The number recorded is the organization's on Claude and the workspace's on Codex.** Two people in one of those look the
+  same, so an account here tells a company plan from a personal one, not two seats of one team.
+- **Pi doesn't say who is signed in.** Its folder is used as it is, and the launch says that it was not checked.
+- **`add` never changes what was recorded.** Only `adopt` records a sign-in, and it refuses one that already has another name.
+
+Antigravity keeps one sign-in per machine user, so it has no accounts here.
 
 ## Supported Harnesses
 

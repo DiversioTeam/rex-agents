@@ -4,6 +4,7 @@ import {
   accountShellLines,
   addAccount,
   adoptAccount,
+  leftBehind,
   listProfiles,
   removeAccount,
   signInHint,
@@ -195,12 +196,42 @@ function accountRows(
     row.harness,
     row.account ?? "-",
     row.label ?? "-",
-    SIGN_IN_WORDS[row.state] + (row.state === "other" ? ` (${row.signedInAs ?? "no name"})` : ""),
+    SIGN_IN_WORDS[row.state] + (row.state === "other" ? ` (${row.signedInAs ? `it is "${row.signedInAs}"` : "not one of your names"})` : ""),
     ...(folders ? [row.home] : []),
   ]);
   const head = ["harness", "account", "label", "sign-in", ...(folders ? ["folder"] : [])];
   const widths = head.map((title, i) => Math.max(title.length, ...cells.map((cell) => cell[i]!.length)));
   return [head, ...cells].map((cell) => cell.map((value, i) => (i === cell.length - 1 ? value : value.padEnd(widths[i]!))).join("  ")).join("\n");
+}
+
+/** What to do about the rows that are not as recorded, in words under the table. The exit status is 1 then. */
+function accountAdvice(
+  rows: readonly { account: string | null; harness: string; home: string; state: string; usual?: boolean; overriddenBy?: readonly string[] }[],
+  /** The short answer to "which account am I on" leaves out what the longer list and the help explain. */
+  brief = false,
+): string {
+  const lines: string[] = [];
+  for (const row of rows.filter((one) => one.state === "other" && one.account)) {
+    lines.push(
+      `Somebody other than the recorded sign-in is signed in to ${row.harness} for "${row.account}". Nothing starts there until that is settled:`,
+      `  sign in again with the account that belongs there: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
+      `  or, if the new sign-in is the one you want under this name: rex-agents account adopt ${row.account} ${row.harness}`,
+    );
+  }
+  for (const row of rows.filter((one) => one.state === "unrecorded" && one.account)) {
+    lines.push(`"${row.account}" has a ${row.harness} sign-in that was never recorded. Check it is the right one, then: rex-agents account adopt ${row.account} ${row.harness}`);
+  }
+  for (const row of rows.filter((one) => (one.overriddenBy?.length ?? 0) > 0)) {
+    lines.push(
+      `${row.overriddenBy!.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of the account shown.` +
+        " A peer started by rex-agents on a named account leaves it out.",
+    );
+  }
+  const unchecked = [...new Set(rows.filter((row) => row.state === "unchecked").map((row) => row.harness))];
+  if (unchecked.length && !brief) {
+    lines.push(`can't be checked: ${unchecked.join(", ")} doesn't say who is signed in, so only its folder is known.`);
+  }
+  return lines.length ? `\n\n${lines.join("\n")}` : "";
 }
 
 /** `rex-agents account ...`: names for sign-ins. Never starts, stops or signs in anything itself. */
@@ -209,15 +240,32 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   const name = flags.positionals[1];
   const harnesses = [...(flags.values.get("--harness")?.split(",") ?? []), ...flags.positionals.slice(2)].map((h) => h.trim()).filter(Boolean);
   const say = (value: unknown, plain: string) => console.log(jsonOut ? JSON.stringify(value, null, 2) : plain);
+  // An option that a command doesn't take is refused. Ignoring one makes a command do more than was asked.
+  const takes: Record<string, readonly string[]> = { which: ["--harness"], list: ["--harness"], ls: ["--harness"], add: ["--harness", "--label", "--usual"], adopt: ["--harness"], env: ["--harness"] };
+  const given = [...["--harness", "--label"].filter((flag) => flags.values.has(flag)), ...(flags.booleans.has("--usual") ? ["--usual"] : [])];
+  const refused = given.find((flag) => !(takes[sub] ?? []).includes(flag));
+  if (refused) throw new Error(`account ${sub} doesn't take ${refused}. Nothing was changed.`);
+  const only = <T extends { harness: string }>(rows: T[]): T[] => (harnesses.length ? rows.filter((row) => harnesses.includes(row.harness)) : rows);
   if (sub === "which") {
-    const rows = whichAccounts();
-    say({ harnesses: rows }, accountRows(rows, false) + (rows.every((row) => row.state === "unnamed") ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : ""));
+    const rows = only(whichAccounts());
+    const nothing = rows.every((row) => row.state === "unnamed");
+    const names = [...new Set(listProfiles().map((row) => row.account))];
+    // Which sign-in a named usual folder holds is known from the note, so the hint can name the folder.
+    const usual = new Set(listProfiles().filter((row) => row.usual).map((row) => `${row.harness}:${row.account}`));
+    const advice = accountAdvice(rows.map((row) => ({ ...row, usual: usual.has(`${row.harness}:${row.account}`) })), true);
+    say(
+      { harnesses: rows },
+      accountRows(rows, false) +
+        (nothing && names.length === 0 ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : "") +
+        (nothing && names.length > 0 ? `\n\nThis shell is on folders without a name. Named: ${names.join(", ")}. See them with: rex-agents account list` : "") +
+        advice,
+    );
     if (rows.some((row) => row.state === "other")) process.exitCode = 1;
     return;
   }
   if (sub === "list" || sub === "ls") {
-    const rows = listProfiles();
-    say({ accounts: rows }, rows.length ? accountRows(rows) : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    const rows = only(listProfiles());
+    say({ accounts: rows }, rows.length ? accountRows(rows) + accountAdvice(rows) : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
     if (rows.some((row) => row.state === "other")) process.exitCode = 1;
     return;
   }
@@ -231,11 +279,24 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   }
   if (sub === "adopt") {
     const rows = adoptAccount(name, harnesses);
-    say({ accounts: rows }, accountRows(rows));
+    say({ accounts: rows }, accountRows(rows) + accountAdvice(rows));
+    // Nothing to record is not a success: the folders are there and nobody is signed in to them.
+    const empty = rows.filter((row) => row.state === "signed_out");
+    if (rows.length > 0 && empty.length === rows.filter((row) => row.state !== "unchecked").length && empty.length > 0) {
+      process.stderr.write(`rex-agents: nobody is signed in for "${name}", so nothing was recorded. Sign in first: ${signInHint(empty[0]!.harness, empty[0]!.usual ? null : empty[0]!.home)}\n`);
+      process.exitCode = 1;
+    }
     return;
   }
   if (sub === "env") {
     const lines = accountShellLines(name, harnesses);
+    // Beside the lines and never among them: a shell evaluates what is printed.
+    for (const kept of harnesses.length ? [] : leftBehind(name)) {
+      process.stderr.write(`rex-agents: "${name}" has no ${kept.harness} folder, so ${kept.harness} stays on "${kept.account}" in this shell.\n`);
+    }
+    for (const line of lines.filter((one) => /^unset [A-Z_]+$/.test(one) && !/(CONFIG_DIR|CODEX_HOME|AGENT_DIR)$/.test(one))) {
+      process.stderr.write(`rex-agents: ${line.slice(6)} would be used instead of the account, so it is taken out of this shell.\n`);
+    }
     say({ lines }, lines.join("\n"));
     return;
   }

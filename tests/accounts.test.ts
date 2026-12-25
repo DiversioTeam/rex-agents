@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
+import { fanoutPeers } from "../src/core/fanout.js";
 import { runHeadlessPeer } from "../src/core/spawn.js";
+import type { RexClient } from "../src/rex/client.js";
 import {
+  ACCOUNT_SHELL_FUNCTION,
+  accountOverrides,
+  leftBehind,
+  recheckAccount,
+  shellAccount,
+  shellFolderPrefix,
+  signedInIdentity,
   accountCommandPrefix,
   accountFolderEnv,
   accountShellLines,
@@ -59,8 +69,8 @@ test("naming the usual sign-ins records the provider's number and nothing else",
     ["pi", "unchecked", true],
   ]);
   const note = readAccounts(env);
-  assert.deepEqual(note.profiles.claude, { company: { home: null, identity: "org-company" } });
-  assert.deepEqual(note.profiles.codex, { company: { home: null, identity: "acct-company" } });
+  assert.deepEqual({ ...note.profiles.claude }, { company: { home: null, identity: "org-company" } });
+  assert.deepEqual({ ...note.profiles.codex }, { company: { home: null, identity: "acct-company" } });
   const written = readFileSync(getAccountsPath(env), "utf8");
   assert.ok(!written.includes("@") && !written.includes("never-leaves"), "no address and no key in the note");
   assert.equal(statSync(getAccountsPath(env)).mode & 0o777, 0o600);
@@ -166,7 +176,7 @@ function echoingCodex(): AdapterRegistry {
     buildInteractiveLaunch: () => ({ command: [process.execPath, "-e", "process.exit(0)"], readOnlyEnforced: false, subagentPolicyEnforced: false }),
     buildHeadlessExec: (opts) => ({
       executable: process.execPath,
-      args: ["-e", "console.log('home=' + (process.env.CODEX_HOME ?? 'usual'))"],
+      args: ["-e", "console.log('home=' + (process.env.CODEX_HOME ?? 'usual') + (process.env.CODEX_API_KEY ? ' key' : ''))"],
       cwd: opts.cwd,
       readOnlyEnforced: false,
       subagentPolicyEnforced: false,
@@ -203,8 +213,14 @@ test("a pane gets the account's folder in its command, and its conversations are
   signIn(env, "claude", "personal", "org-personal");
   adoptAccount("personal", ["claude"], env);
   const folder = getAccountHome("claude", "personal", env);
-  assert.deepEqual(accountCommandPrefix(resolveAccountLaunch("claude", "personal", env)), ["/usr/bin/env", `CLAUDE_CONFIG_DIR=${folder}`]);
-  assert.deepEqual(accountCommandPrefix(resolveAccountLaunch("claude", "company", env)), ["/usr/bin/env", "-u", "CLAUDE_CONFIG_DIR"]);
+  const personal = accountCommandPrefix(resolveAccountLaunch("claude", "personal", env));
+  assert.equal(personal[0], "/usr/bin/env");
+  assert.equal(personal.at(-1), `CLAUDE_CONFIG_DIR=${folder}`);
+  // Whatever the Rex server's own environment carries that would be used instead of the sign-in is taken away.
+  for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"]) {
+    assert.equal(personal[personal.indexOf(key) - 1], "-u", key);
+  }
+  assert.deepEqual(accountCommandPrefix(resolveAccountLaunch("claude", "company", env)).slice(-2), ["-u", "CLAUDE_CONFIG_DIR"]);
   assert.equal(accountFolderEnv("claude", "personal", env).CLAUDE_CONFIG_DIR, folder);
   assert.equal(accountFolderEnv("claude", "company", { ...env, CLAUDE_CONFIG_DIR: "/else" }).CLAUDE_CONFIG_DIR, undefined);
   // No account on the lease, an account that was forgotten, or a harness without accounts: nothing changes.
@@ -226,4 +242,343 @@ test("a running harness says itself which folder it uses, where the system shows
   assert.equal(processFolderEnv("claude", undefined, env), env);
   assert.equal(processFolderEnv("claude", 2 ** 30, env), env, "a process that is gone changes nothing");
   assert.equal(processFolderEnv("agy", process.pid, env), env);
+});
+
+test("a key in the shell never takes the place of the account that was named", async () => {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...home(), CODEX_API_KEY: "invented-key-never-shown", ANTHROPIC_API_KEY: "invented-key-never-shown" };
+  addAccount("company", { usual: true }, env);
+  const run = (account?: string, from = env) => runHeadlessPeer(echoingCodex(), { harness: "codex", cwd: process.cwd(), prompt: "ping", account, env: from });
+
+  // Asked for by name, and also when the shell is on a named account: the peer starts without the key.
+  assert.equal((await run("company")).replyMarkdown, "home=usual");
+  assert.equal((await run()).replyMarkdown, "home=usual", "the shell is on company, so the peer is too");
+  // A shell on a folder nobody named is left alone, key and all.
+  assert.equal((await run(undefined, { ...env, CODEX_HOME: "/the/callers/own" })).replyMarkdown, "home=/the/callers/own key");
+
+  // The screen names the variable and never its value.
+  const which = whichAccounts(env);
+  assert.deepEqual(which.find((row) => row.harness === "codex")?.overriddenBy, ["CODEX_API_KEY"]);
+  assert.deepEqual(which.find((row) => row.harness === "claude")?.overriddenBy, ["ANTHROPIC_API_KEY"]);
+  assert.deepEqual(accountOverrides("pi", env), []);
+  assert.doesNotMatch(JSON.stringify(which), /invented-key/);
+  // A switch takes the key out of the shell it is typed in.
+  assert.deepEqual(accountShellLines("company", undefined, env), [
+    "unset CLAUDE_CONFIG_DIR",
+    "unset CODEX_HOME",
+    "unset PI_CODING_AGENT_DIR",
+    "unset ANTHROPIC_API_KEY",
+    "unset CODEX_API_KEY",
+  ]);
+});
+
+test("a shell that was moved to an account starts its peers there, with the same check", async () => {
+  const env = { ...process.env, ...home() };
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  const folder = getAccountHome("codex", "personal", env);
+  const moved = { ...env, CODEX_HOME: folder };
+  const run = (from: NodeJS.ProcessEnv) => runHeadlessPeer(echoingCodex(), { harness: "codex", cwd: process.cwd(), prompt: "ping", env: from });
+
+  assert.equal(shellAccount("codex", moved), "personal");
+  assert.equal(shellAccount("codex", env), "company");
+  assert.equal(shellAccount("codex", { ...env, CODEX_HOME: "/the/callers/own" }), undefined);
+  assert.equal((await run(moved)).replyMarkdown, `home=${folder}`);
+  // Somebody signs the company account in to the personal folder. The shell still says personal; nothing starts.
+  signIn(env, "codex", "personal", "acct-company");
+  await assert.rejects(run(moved), /signed in as "company".*Nothing was started/);
+
+  // A pane inherits nothing from the caller, so the folder goes into its command.
+  assert.deepEqual(shellFolderPrefix("codex", { ...env, CODEX_HOME: "/the/callers/own" }), ["/usr/bin/env", "CODEX_HOME=/the/callers/own"]);
+  assert.deepEqual(shellFolderPrefix("codex", env), ["/usr/bin/env", "-u", "CODEX_HOME"], "the usual folder, whatever the Rex server was started with");
+  // Somebody who never named an account and never moved the folder gets the command they always got.
+  assert.deepEqual(shellFolderPrefix("codex", home()), []);
+  assert.deepEqual(shellFolderPrefix("agy", env), []);
+});
+
+test("adding a name again never records a sign-in that changed", () => {
+  const env = home();
+  addAccount("company", { usual: true, label: "Work" }, env);
+  addAccount("personal", {}, env);
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  const state = (account: string, harness: string) => listProfiles(env).find((row) => row.account === account && row.harness === harness)?.state;
+
+  // Somebody else signs in to both folders. Running add again is the easy thing to try.
+  writeFileSync(join(env.HOME!, ".codex", "auth.json"), JSON.stringify({ tokens: { account_id: "acct-stranger" } }));
+  signIn(env, "codex", "personal", "acct-stranger-2");
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", {}, env);
+  assert.equal(state("company", "codex"), "other");
+  assert.equal(state("personal", "codex"), "other");
+  // The label it has stays, unless another is given.
+  assert.equal(readAccounts(env).accounts.company?.label, "Work");
+  addAccount("company", { usual: true, label: "Office" }, env);
+  assert.equal(readAccounts(env).accounts.company?.label, "Office");
+  assert.equal(state("company", "codex"), "other");
+
+  // A name that was forgotten and comes back doesn't trust what is in its old folder either.
+  removeAccount("personal", env);
+  addAccount("personal", {}, env);
+  assert.equal(state("personal", "codex"), "unrecorded");
+  assert.throws(() => resolveAccountLaunch("codex", "personal", env), /never recorded/);
+});
+
+test("only a provider's number is recorded and shown, whatever the files hold", () => {
+  const env = home();
+  // A sign-in file with an address where the number belongs.
+  writeFileSync(join(env.HOME!, ".codex", "auth.json"), JSON.stringify({ tokens: { account_id: "someone@example.com" } }));
+  assert.equal(signedInIdentity("codex", join(env.HOME!, ".codex"), true), null);
+  addAccount("company", { usual: true }, env);
+  assert.doesNotMatch(readFileSync(getAccountsPath(env), "utf8"), /example\.com/);
+
+  // A note written by hand, with an address as a label, an address as a number and a name no command would take.
+  mkdirSync(join(env.XDG_CONFIG_HOME!, "rex-agents"), { recursive: true });
+  writeFileSync(
+    getAccountsPath(env),
+    JSON.stringify({
+      version: 1,
+      accounts: { company: { label: "someone@example.com" }, "Bad Name": { label: "x" }, personal: { label: "Home" } },
+      profiles: { codex: { company: { home: null, identity: "someone@example.com" }, personal: { home: 7, identity: "acct-9" } }, other: { company: { home: null } } },
+    }),
+  );
+  const note = readAccounts(env);
+  assert.deepEqual(JSON.parse(JSON.stringify(note.accounts)), { company: { label: "Company" }, personal: { label: "Home" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(note.profiles)), { codex: { company: { home: null, identity: null }, personal: { home: null, identity: "acct-9" } } });
+  assert.doesNotMatch(JSON.stringify([listProfiles(env), whichAccounts(env)]), /example\.com/);
+});
+
+test("a link in place of an account's folder or sign-in is refused", () => {
+  const env = home();
+  const elsewhere = mkdtempSync(join(tmpdir(), "rex-agents-elsewhere-"));
+  const folder = getAccountHome("codex", "client", env);
+  mkdirSync(join(folder, ".."), { recursive: true });
+  symlinkSync(elsewhere, folder);
+  assert.throws(() => addAccount("client", { harnesses: ["codex"] }, env), /is a link, not a folder\. Nothing was changed/);
+  assert.equal(statSync(elsewhere).mode & 0o777, statSync(elsewhere).mode & 0o777, "the folder it points at is not touched");
+
+  // A folder that was already there keeps its permissions, and its sign-in is not taken on trust.
+  const kept = getAccountHome("codex", "kept", env);
+  mkdirSync(kept, { recursive: true, mode: 0o755 });
+  const before = statSync(kept).mode & 0o777;
+  addAccount("kept", { harnesses: ["codex"] }, env);
+  assert.equal(statSync(kept).mode & 0o777, before);
+
+  // The sign-in file itself as a link to another account's.
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  writeFileSync(join(elsewhere, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-personal" } }));
+  const file = join(getAccountHome("codex", "personal", env), "auth.json");
+  spawnSync("rm", [file]);
+  symlinkSync(join(elsewhere, "auth.json"), file);
+  assert.throws(() => resolveAccountLaunch("codex", "personal", env), /Nobody is signed in to codex for "personal"/);
+});
+
+test("a prompt is held back when the sign-in changed after the peer started", () => {
+  const env = home();
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  recheckAccount("codex", "personal", env);
+  recheckAccount("codex", undefined, env);
+  recheckAccount("agy", "personal", env);
+  signIn(env, "codex", "personal", "acct-somebody");
+  assert.throws(() => recheckAccount("codex", "personal", env), /not as the one recorded\. Nothing was started/);
+  // A name that was forgotten while the peer runs can't be checked and holds nothing back.
+  removeAccount("personal", env);
+  recheckAccount("codex", "personal", env);
+});
+
+test("a fanout starts nobody when one harness has the wrong sign-in", async () => {
+  const env = { ...process.env, ...home() };
+  addAccount("personal", {}, env);
+  signIn(env, "claude", "personal", "org-personal");
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", undefined, env);
+  signIn(env, "codex", "personal", "acct-somebody");
+  let started = 0;
+  const base = echoingCodex().get("codex")!;
+  const counting = (id: string): HarnessAdapter => ({
+    ...base,
+    id,
+    buildHeadlessExec: (opts) => {
+      started += 1;
+      return base.buildHeadlessExec!(opts);
+    },
+  });
+  const registry = new AdapterRegistry([counting("claude"), counting("codex")]);
+  const fan = () =>
+    fanoutPeers(null as unknown as RexClient, registry, { harnesses: ["claude", "codex"], prompt: "ping", cwd: process.cwd(), mode: "headless", account: "personal", env });
+  await assert.rejects(fan(), /codex for "personal" is signed in as an account without a name/);
+  assert.equal(started, 0, "Claude was fine, and still must not start alone");
+});
+
+test("the switch function runs only lines that switch, and survives any folder name", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-agents-acct-"));
+  const odd = join(dir, "it's $HOME `x` \"q\"");
+  mkdirSync(odd, { recursive: true });
+  const env: NodeJS.ProcessEnv = { ...home(), XDG_DATA_HOME: odd };
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  // A stand-in for the installed command: the built CLI, in this invented home.
+  const cli = join(process.cwd(), "dist", "src", "cli.js");
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "rex-agents"), `#!/bin/sh\nexec "${process.execPath}" "${cli}" "$@"\n`, { mode: 0o755 });
+  const sh = (script: string) =>
+    spawnSync("bash", ["-c", `${ACCOUNT_SHELL_FUNCTION}\n${script}`], {
+      encoding: "utf8",
+      cwd: dir,
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: env.HOME, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME, XDG_DATA_HOME: odd },
+    });
+
+  const used = sh('acct use personal >/dev/null && printf "%s" "$CODEX_HOME"');
+  assert.equal(used.status, 0, used.stderr);
+  assert.equal(used.stdout, getAccountHome("codex", "personal", env));
+  // Help is words, not a switch. Nothing of it is run, and the shell stays where it was. The help's first line
+  // ends in "rm NAME]", which a shell would run as a command: a file of that name must still be there.
+  writeFileSync(join(dir, "NAME]"), "");
+  for (const flag of ["--help", "-h", ""]) {
+    const helped = sh(`cd "${dir}" && acct use ${flag} >/dev/null 2>&1; printf "%s|%s" "\${CODEX_HOME:-unset}" "$(ls | tr "\n" " ")"`);
+    assert.equal(helped.stdout, "unset|NAME] bin it's $HOME `x` \"q\" ", flag);
+  }
+  const unknown = sh('acct use nobody 2>/dev/null; printf "%s|%s" "$?" "${CODEX_HOME:-unset}"');
+  assert.equal(unknown.stdout, "1|unset");
+});
+
+test("a switch says which harness it leaves on another account", () => {
+  const env = home();
+  addAccount("company", { usual: true }, env);
+  addAccount("client", { harnesses: ["claude"] }, env);
+  assert.deepEqual(leftBehind("client", env), [
+    { harness: "codex", account: "company" },
+    { harness: "pi", account: "company" },
+  ]);
+  assert.deepEqual(leftBehind("company", env), []);
+  assert.equal(resolveAccountLaunch("pi", "company", env).checked, false);
+});
+
+test("the screens say what is wrong and what to do about it", () => {
+  const env = home();
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  signIn(env, "codex", "personal", "acct-stranger");
+  const cli = join(process.cwd(), "dist", "src", "cli.js");
+  const run = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env: { PATH: process.env.PATH, ...env, ...extra } });
+
+  const list = run(["account", "list"]);
+  assert.equal(list.status, 1);
+  assert.match(list.stdout, /ANOTHER SIGN-IN \(not one of your names\)/);
+  assert.match(list.stdout, /Somebody other than the recorded sign-in is signed in to codex for "personal"\. Nothing starts there until that is settled:/);
+  assert.match(list.stdout, /rex-agents account adopt personal codex/);
+  assert.match(list.stdout, /can't be checked: pi doesn't say who is signed in, so only its folder is known/);
+
+  const which = run(["account"], { ANTHROPIC_API_KEY: "invented-key-never-shown" });
+  assert.equal(which.status, 0);
+  assert.match(which.stdout, /ANTHROPIC_API_KEY is set in this shell\. claude started by hand here uses that instead of the account shown/);
+  assert.doesNotMatch(which.stdout + which.stderr, /invented-key/);
+
+  // A switch says on the side what it takes out of the shell, and prints only lines a shell can run.
+  const moved = run(["account", "env", "company"], { CODEX_API_KEY: "invented-key-never-shown" });
+  assert.equal(moved.status, 0);
+  assert.match(moved.stderr, /CODEX_API_KEY would be used instead of the account, so it is taken out of this shell/);
+  assert.ok(moved.stdout.trim().split("\n").every((line) => /^(unset [A-Z_]+|export [A-Z_]+='.*')$/.test(line)), moved.stdout);
+  assert.doesNotMatch(moved.stdout + moved.stderr, /invented-key/);
+
+  const help = run(["help", "account"]);
+  assert.match(help.stdout, /list: every named account/);
+  assert.match(help.stdout, /eval "\$\(rex-agents account shell\)"/);
+});
+
+test("two commands at once both keep what they changed", async () => {
+  const env = home();
+  const cli = join(process.cwd(), "dist", "src", "cli.js");
+  const names = ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"];
+  const codes = await Promise.all(
+    names.map(
+      (name) =>
+        new Promise<number | null>((done) => {
+          const child = spawn(process.execPath, [cli, "account", "add", name, "--harness", "codex"], { env: { PATH: process.env.PATH, ...env }, stdio: "ignore" });
+          child.on("exit", done);
+        }),
+    ),
+  );
+  assert.deepEqual(codes, names.map(() => 0));
+  assert.deepEqual(Object.keys(readAccounts(env).accounts).sort(), names);
+  assert.equal(existsSync(`${getAccountsPath(env)}.lock`), false, "the lock is given back");
+});
+
+test("a note that is a link is written where it points, and the link stays", () => {
+  const env = home();
+  const kept = mkdtempSync(join(tmpdir(), "rex-agents-settings-"));
+  const real = join(kept, "accounts.json");
+  writeFileSync(real, JSON.stringify({ version: 1, accounts: {}, profiles: {} }));
+  mkdirSync(join(env.XDG_CONFIG_HOME!, "rex-agents"), { recursive: true });
+  symlinkSync(real, getAccountsPath(env));
+  addAccount("company", { usual: true }, env);
+  assert.equal(lstatSync(getAccountsPath(env)).isSymbolicLink(), true);
+  assert.match(readFileSync(real, "utf8"), /"company"/);
+});
+
+test("a name every object has is a name like any other, and odd labels are refused", () => {
+  const env = home();
+  assert.throws(() => removeAccount("constructor", env), /No account named "constructor"/);
+  assert.throws(() => resolveAccountLaunch("codex", "constructor", env), /No codex account named "constructor"/);
+  assert.throws(() => addAccount("personal", { harnesses: ["constructor"] }, env), /No accounts for "constructor"/);
+  addAccount("constructor", { harnesses: ["codex"] }, env);
+  assert.deepEqual(listProfiles(env).map((row) => [row.account, row.harness]), [["constructor", "codex"]]);
+  removeAccount("constructor", env);
+  assert.deepEqual(listProfiles(env), []);
+  // Not seen, turning text around, or an address written with another sign for "at".
+  for (const label of ["me\u202egro", "a\u009bb", "me\uff20example.com", "zero\u200bwidth", "tab\there"]) {
+    assert.throws(() => addAccount("personal", { label }, env), /A label is 1 to 24 characters/, JSON.stringify(label));
+  }
+  addAccount("personal", { label: "Zuhause ö" }, env);
+  assert.equal(readAccounts(env).accounts.personal?.label, "Zuhause ö");
+});
+
+test("which reads the file the harness would read, and says when a shell is on folders without a name", () => {
+  const env = home();
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["claude", "codex"] }, env);
+  // The variable names the usual folder. Claude then reads the file inside it, where somebody else is signed in.
+  writeFileSync(join(env.HOME!, ".claude", ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
+  const told = whichAccounts({ ...env, CLAUDE_CONFIG_DIR: join(env.HOME!, ".claude") }).find((row) => row.harness === "claude");
+  assert.deepEqual([told?.account, told?.state], ["company", "other"]);
+  assert.equal(whichAccounts(env).find((row) => row.harness === "claude")?.state, "ok");
+
+  const cli = join(process.cwd(), "dist", "src", "cli.js");
+  const run = (args: string[], extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", env: { PATH: process.env.PATH, ...env, ...extra } });
+  const elsewhere = run(["account"], { CLAUDE_CONFIG_DIR: "/somewhere/else", CODEX_HOME: "/somewhere/else", PI_CODING_AGENT_DIR: "/somewhere/else" });
+  assert.match(elsewhere.stdout, /This shell is on folders without a name\. Named: company, personal\./);
+  assert.doesNotMatch(elsewhere.stdout, /No accounts are named yet/);
+
+  // An option a command doesn't take is refused, not ignored.
+  const rm = run(["account", "rm", "personal", "--harness", "codex"]);
+  assert.equal(rm.status, 1);
+  assert.match(rm.stderr, /account rm doesn't take --harness\. Nothing was changed/);
+  assert.ok(readAccounts(env).accounts.personal);
+  assert.match(run(["account", "adopt", "personal", "--label", "X"]).stderr, /account adopt doesn't take --label/);
+  assert.match(run(["account", "add", "personal", "--usual"]).stderr, /already has a claude folder of its own/);
+  const codexOnly = run(["account", "list", "--harness", "codex"]).stdout;
+  assert.ok(/codex/.test(codexOnly) && !/claude/.test(codexOnly), codexOnly);
+
+  // Recording nothing is not a success.
+  const adopt = run(["account", "adopt", "personal"]);
+  assert.equal(adopt.status, 1);
+  assert.match(adopt.stderr, /nobody is signed in for "personal", so nothing was recorded/);
+
+  // A note that can't be read is said to be that, not to be damaged.
+  if (process.getuid?.() !== 0) {
+    chmodSync(getAccountsPath(env), 0o000);
+    const unreadable = run(["account"]);
+    chmodSync(getAccountsPath(env), 0o600);
+    assert.match(unreadable.stderr, /can't be read\. Check who may read it; nothing was changed/);
+  }
 });

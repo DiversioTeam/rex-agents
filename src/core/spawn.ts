@@ -1,5 +1,14 @@
 import { requirePrompt } from "./prompt.js";
-import { accountCommandPrefix, accountFolderEnv, accountLaunchEnv, applyAccountLaunch, resolveAccountLaunch } from "./accounts.js";
+import {
+  accountCommandPrefix,
+  accountFolderEnv,
+  accountLaunchEnv,
+  applyAccountLaunch,
+  resolveAccountLaunch,
+  shellAccount,
+  shellFolderPrefix,
+  warnUnchecked,
+} from "./accounts.js";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -206,11 +215,18 @@ export async function openPeerPaneInRex(
     );
   }
   // A named account is a folder on this machine. The sign-in is checked before anything opens.
-  const accountLaunch = opts.account ? resolveAccountLaunch(adapter.id, opts.account, env) : undefined;
-  if (accountLaunch && isRemoteServer) {
+  if (opts.account && isRemoteServer) {
     throw new Error("--account starts local peers only. Accounts are folders on this machine.");
   }
-  if (accountLaunch) env = applyAccountLaunch(accountLaunch, env);
+  // Without --account, a shell that is on a named account starts the peer on that one, with the same check.
+  // What the caller's shell says and what the pane does must not differ.
+  const callerEnv = env;
+  const accountName = opts.account ?? (isRemoteServer ? undefined : shellAccount(adapter.id, env));
+  const accountLaunch = accountName ? resolveAccountLaunch(adapter.id, accountName, env) : undefined;
+  if (accountLaunch) {
+    warnUnchecked(accountLaunch);
+    env = applyAccountLaunch(accountLaunch, env);
+  }
 
   if (!adapter.capabilities.interactiveTui) {
     throw new Error(`${adapter.id} only supports --headless execution`);
@@ -286,7 +302,7 @@ export async function openPeerPaneInRex(
     ? [remoteAbsBin!, ...plan.command.slice(1)]
     : accountLaunch
       ? [...accountCommandPrefix(accountLaunch), ...plan.command]
-      : plan.command;
+      : [...shellFolderPrefix(adapter.id, callerEnv), ...plan.command];
 
   const placement = opts.placement ?? {
     kind: "window",
