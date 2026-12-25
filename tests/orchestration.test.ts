@@ -1036,6 +1036,7 @@ test("PEER-2 only live leased aliases can cross sibling worktrees", async (t) =>
   await deny("@worker", process.cwd());
   assert.equal((await ask()).status, "delivered");
   assert.equal((await ask("worker", cwd)).status, "delivered");
+  assert.equal((await ask("@@@WoRkEr", cwd)).status, "delivered");
   await updateLease(lease.leaseId, { spawnedStartSig: "recycled" }, env);
   await deny();
   await updateLease(lease.leaseId, { spawnedStartSig: getProcessStartSignature(process.pid), hostId: "other" }, env);
@@ -1043,7 +1044,8 @@ test("PEER-2 only live leased aliases can cross sibling worktrees", async (t) =>
   await updateLease(lease.leaseId, { hostId: identity.hostId, cwd: join(tmp, "unrelated") }, env);
   rex.processes.set(blockId, { foreground: { pid: process.pid, name: "claude", cwd: join(tmp, "unrelated") } });
   await deny();
-  assert.equal(sends, 2);
+  await deny("@@worker");
+  assert.equal(sends, 3);
 });
 
 test("PEER-5 fanout emits its write advisory before the first launch", async (t) => {
