@@ -40,3 +40,8 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 | PASTE-5 | A padded OpenCode viewport retains approval and busy states. | adapters appends 20 blank or 25 whitespace-only rows after each indicator. |
 | SESSION-7 | A parent request fixes the repository for child delivery. | orchestration starts a child from another Git checkout and checks that no message is sent. |
 | SESSION-8 | An empty depth setting uses the default limit of one. | orchestration exercises an empty variable, an attempted second level, zero, fractional, negative and malformed values. |
+
+## Follow-up rehearsals
+
+- RELEASE-3 starts with a transport clone missing the reviewed commit. The test removes the pull request fetch from the runbook in memory and requires verification to fail, then checks the tagged squash and a changed tree.
+- RELEASE-4 verifies the formula on the default branch selected by the clone. The fixture uses both main and stable/tap and rolls back each remote after an apparently successful push.

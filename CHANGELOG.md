@@ -4,6 +4,8 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Verify Homebrew updates on the same branch the tap clone selected, including taps whose default branch has changed.
+
 - Restore the default depth of one for an empty `REX_AGENTS_MAX_DEPTH`. Explicit zero and invalid numeric limits remain errors.
 - Keep nested consultations in the original recipient’s repository, including after a directory change.
 - Keep approval and busy indicators visible to the OpenCode delivery check on tall terminals.
