@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Reduce lock contention when several callers wait to ask the same pane. Only a locked queue check can grant permission to send.
 - Report a headless delivery failure when a worker exits successfully with part of the prompt still queued.
 - Honor `register-session -c DIR` when a harness hook specifies its working directory.
 - Verify wide Codex paste chips with model footers such as `o3 default`.

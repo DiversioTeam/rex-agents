@@ -56,4 +56,5 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 - PASTE-6 uses a quote followed by a named Aider prompt and a multiline draft. Bare and interleaved prompts still block delivery.
 - PASTE-7 verifies the observed o3 footer and rejects changes to the chip, count, separator, model token or last prompt.
 - SESSION-9 moves the original process into the ancestor list during a tool call and restores it. The same request ID returns the complete answer after restoration with exactly one delivery.
+- SESSION-10 holds the graph lock with a live caller ahead of a second request. The second caller must observe its queue deadline. Only a locked check can prune a stale predecessor or permit delivery. The live demo also checks six distinct turns and an empty queue.
 - CLI-8 registers two synthetic hooks with --cwd and -c, then reads both registrations and checks the saved working directory and silent stdout.

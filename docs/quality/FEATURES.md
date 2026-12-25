@@ -12,7 +12,7 @@ The CLI owns text, JSON and exit status. Rex owns the terminal, and each harness
 | F006 | Name and resolve targets with alias in rex/state.ts and core/discovery.ts | Set, list, remove, conflicting name, stale, wrong scope, other server | mcp-aliases-hosts |
 | F007 | Spawn a window or split in core/spawn.ts | Booting, ready, timeout, exited, approval, trust, read-only, default, explicit dangerous | orchestration, adapters, mcp-aliases-hosts |
 | F008 | Peek at turns in core/peek.ts | Pending first turn, one or many turns, search, missing transcript, redacted, screen fallback | orchestration, mcp-aliases-hosts |
-| F009 | Ask an alias, block or fresh pane in core/ask.ts, core/paste.ts and rex/client.ts | Queued, busy, draft, dialog, long or wrapped input, collapsed paste, changed editor, lost connection, Enter failure, delivered | rex-delivery, orchestration, mcp-aliases-hosts |
+| F009 | Ask an alias, block or fresh pane in core/ask.ts, core/paste.ts and rex/client.ts | Queued behind a live or stale caller, busy, draft, dialog, long or wrapped input, collapsed paste, changed editor, lost connection, Enter failure, delivered | rex-delivery, orchestration, mcp-aliases-hosts, osc-and-security, demo |
 | F010 | Resume or read results with wait and result in core/ask.ts and rex/state.ts | Running, completed, timed out, blocked, failed, unknown ID, reconnect | mcp-aliases-hosts, osc-and-security |
 | F011 | Run a headless request in core/spawn.ts | Unsupported, successful, timed out, stdin error, zero exit with an unfinished write, nonzero exit, empty output | adapters, orchestration, peer-requests |
 | F012 | Fan out in core/fanout.ts | Invalid set, concurrent boot, partial failure, complete, keep, cleanup | orchestration, mcp-aliases-hosts |
