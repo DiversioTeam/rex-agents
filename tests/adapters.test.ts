@@ -1308,3 +1308,11 @@ test("Manifest aliases cannot shadow an installed harness or another manifest", 
   assert.equal(registry.get("codex")?.id, "codex");
   assert.equal(registry.warnings.length, 2);
 });
+
+test("PASTE-5 blank rows cannot hide OpenCode approval or active work", () => {
+  for (const [indicator, expected] of [["Allow access? [y/n]", "dialog_blocked"], ["esc to interrupt", "working"]]) {
+    for (const padding of ["", "\n".repeat(20), "\r\n   ".repeat(25)]) {
+      assert.equal(opencodeAdapter.classifyScreen("opencode >\n" + indicator + padding).state, expected);
+    }
+  }
+});

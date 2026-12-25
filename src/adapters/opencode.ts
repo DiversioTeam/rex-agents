@@ -144,7 +144,7 @@ export const opencodeAdapter: HarnessAdapter = {
 
   readComposer: openCodeComposer,
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenText.split(/\r?\n/).slice(-18).join("\n");
+    const tail = screenText.trimEnd().split(/\r?\n/).slice(-18).join("\n");
     if (/Allow|Permission|Confirm/i.test(tail) && /\[y\/n\]|Enter/i.test(tail)) {
       return { state: "dialog_blocked", hasUnsentDraft: false };
     }

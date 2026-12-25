@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Keep approval and busy indicators visible to the OpenCode delivery check on tall terminals.
 - Recover an earlier marked answer with `wait` even if a later turn is running or waiting for approval.
 
 - Reject empty questions before starting a worker. Check linked adapter manifests by file identity and wrap terminal help at the available width.
