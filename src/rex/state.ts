@@ -412,7 +412,11 @@ export async function createPreSpawnLease(
   };
 
   await withFileMutex(lockPath, () => {
-    const raw = readJsonIfExists<LeaseStoreFile>(storePath) ?? { leases: [] };
+    let raw = readJsonIfExists<LeaseStoreFile>(storePath);
+    // A record that is there and can't be read is put aside, not written over: it may say what running peers
+    // were started with.
+    if (!raw && existsSync(storePath)) renameSync(storePath, `${storePath}.unreadable-${now}`);
+    raw = raw && Array.isArray(raw.leases) ? raw : { leases: [] };
     raw.leases.push(lease);
     writePrivateJson(storePath, raw);
   });

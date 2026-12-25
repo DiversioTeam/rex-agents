@@ -16,7 +16,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
@@ -67,7 +67,10 @@ export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = Objec
       "ANTHROPIC_IDENTITY_TOKEN",
       "ANTHROPIC_IDENTITY_TOKEN_FILE",
       "ANTHROPIC_FEDERATION_RULE_ID",
+      "ANTHROPIC_AWS_API_KEY",
       "CLAUDE_CODE_OAUTH_TOKEN",
+      "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+      "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
       "CLAUDE_CODE_USE_BEDROCK",
       "CLAUDE_CODE_USE_VERTEX",
       "CLAUDE_CODE_USE_FOUNDRY",
@@ -216,9 +219,14 @@ export function readAccounts(env: NodeJS.ProcessEnv = process.env): AccountsNote
   for (const [harness, byName] of Object.entries(plain(note.profiles))) {
     if (ACCOUNT_HARNESSES[harness] && plain(byName) !== byName) unwritable = `profiles.${harness}`;
   }
+  // Where the note says something about a harness that was not understood. From then on nobody can tell which
+  // account a folder of that harness belongs to unless it matches an entry that was understood.
+  const skipped: string[] = [];
+  if (unwritable === "accounts" || unwritable === "profiles") skipped.push(unwritable);
   const accounts: AccountsNote["accounts"] = bare();
   for (const [name, value] of Object.entries(plain(note.accounts))) {
-    if (!goodName(name)) continue;
+    // Text or a list where an entry belongs is somebody's own note. It is kept, and it is not an account.
+    if (!goodName(name) || plain(value) !== value) continue;
     const label = (value as { label?: unknown } | null)?.label;
     // A label that may not be shown is not shown. The account still works under its name.
     accounts[name] = { label: goodLabel(label) ? label : name[0]!.toUpperCase() + name.slice(1) };
@@ -226,13 +234,20 @@ export function readAccounts(env: NodeJS.ProcessEnv = process.env): AccountsNote
   const profiles: AccountsNote["profiles"] = bare();
   for (const [harness, byName] of Object.entries(plain(note.profiles))) {
     if (!ACCOUNT_HARNESSES[harness]) continue;
+    if (plain(byName) !== byName) skipped.push(`profiles.${harness}`);
     for (const [name, value] of Object.entries(plain(byName))) {
       const profile = value as Partial<AccountProfile> | null;
-      if (!accounts[name] || !profile || typeof profile !== "object") continue;
+      if (!accounts[name] || !profile || typeof profile !== "object") {
+        skipped.push(`profiles.${harness}.${goodName(name) ? name : "(a name that can't be shown)"}`);
+        continue;
+      }
       // The usual folder is said with an explicit null. Anything else that is not a whole path is a mistake, and a
       // mistake must not turn into the usual folder: that is another account.
       const home = profile.home;
-      if (home !== null && !(typeof home === "string" && isAbsolute(home))) continue;
+      if (home !== null && !(typeof home === "string" && isAbsolute(home))) {
+        skipped.push(`profiles.${harness}.${name}`);
+        continue;
+      }
       const identity = goodIdentity(profile.identity) ? profile.identity : null;
       const kept: AccountProfile = { home, identity };
       // Something is recorded there that is not a provider's number. It is not thrown away and not trusted:
@@ -243,8 +258,34 @@ export function readAccounts(env: NodeJS.ProcessEnv = process.env): AccountsNote
   }
   const clean: AccountsNote = { version: 1, accounts, profiles };
   const labels = new Map(Object.entries(accounts).map(([name, value]) => [name, value.label]));
-  asRead.set(clean, { raw: note as Record<string, unknown>, used: usedKeys(clean), labels, unwritable });
+  asRead.set(clean, { raw: note as Record<string, unknown>, used: usedKeys(clean), labels, unwritable, skipped });
   return clean;
+}
+
+/**
+ * What the note says about accounts and was not understood, by where it stands in the note. Never the contents:
+ * they may be anything.
+ */
+export function noteTrouble(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [...(asRead.get(readAccounts(env))?.skipped ?? [])];
+}
+
+/** Whether accounts are in use for this harness at all: something is named, or something was written and not understood. */
+export function hasNamedAccounts(harness: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!ACCOUNT_HARNESSES[harness]) return false;
+  let note: AccountsNote;
+  try {
+    note = readAccounts(env);
+  } catch {
+    return true;
+  }
+  return Object.keys(note.profiles[harness] ?? {}).length > 0 || murky(note, harness);
+}
+
+/** Whether something the note says about this harness was not understood. */
+function murky(note: AccountsNote, harness: string): boolean {
+  const skipped = asRead.get(note)?.skipped ?? [];
+  return skipped.some((where) => where === "accounts" || where === "profiles" || where === `profiles.${harness}` || where.startsWith(`profiles.${harness}.`));
 }
 
 /** Profiles whose recorded number could not be used. They hold a launch back until somebody adopts again. */
@@ -264,7 +305,7 @@ function danglingLink(path: string): boolean {
 }
 
 /** What a note looked like when it was read, which of its entries were understood, and the labels shown for them. */
-const asRead = new WeakMap<AccountsNote, { raw: Record<string, unknown>; used: Set<string>; labels: Map<string, string>; unwritable: string | null }>();
+const asRead = new WeakMap<AccountsNote, { raw: Record<string, unknown>; used: Set<string>; labels: Map<string, string>; unwritable: string | null; skipped: string[] }>();
 
 function usedKeys(note: AccountsNote): Set<string> {
   const keys = new Set<string>(Object.keys(note.accounts).map((name) => `a/${name}`));
@@ -315,7 +356,12 @@ function forWriting(note: AccountsNote): Record<string, unknown> {
 /** Where the note really is: a note that is a link, as in a folder of settings kept elsewhere, is written where it points. */
 function notePath(env: NodeJS.ProcessEnv): string {
   const named = getAccountsPath(env);
-  return isLink(named) ? realpathSync(named) : named;
+  if (!isLink(named)) return named;
+  try {
+    return realpathSync(named);
+  } catch {
+    throw new Error(`${named} is a link to a place that is not there. Nothing was changed.`);
+  }
 }
 
 function writeAccounts(note: AccountsNote, env: NodeJS.ProcessEnv): void {
@@ -441,27 +487,42 @@ function isLink(path: string): boolean {
  * told who: a link where the file belongs, a file that can't be understood, a number that doesn't look like one.
  * That is not the same as nobody being signed in.
  */
-function readSignIn(harness: string, home: string, usual: boolean): { identity: string | null; unknown: boolean } {
+function readSignIn(harness: string, home: string, usual: boolean): { identity: string | null; unknown: boolean; keyed: boolean } {
   const file = harness === "claude" ? (usual ? join(dirname(home), ".claude.json") : join(home, ".claude.json")) : harness === "codex" ? join(home, "auth.json") : null;
-  if (!file) return { identity: null, unknown: false };
-  // A link in an account's own folder could point at another account's sign-in: the file that says who, or at
-  // Claude the file that holds the credential itself. The usual places may be links.
-  if (!usual && (isLink(file) || (harness === "claude" && isLink(join(home, ".credentials.json"))))) return { identity: null, unknown: true };
-  try {
-    statSync(file);
-  } catch (err) {
-    // Not there is nobody. Not reachable is not that.
-    const code = (err as NodeJS.ErrnoException).code;
-    return { identity: null, unknown: code !== "ENOENT" && code !== "ENOTDIR" };
-  }
+  if (!file) return { identity: null, unknown: false, keyed: false };
+  // At Claude the credential itself is in another file of the folder.
+  const credential = harness === "claude" ? join(home, ".credentials.json") : null;
+  // A link in an account's own folder could point at another account's sign-in: the file that says who, or the
+  // file that holds the credential itself. The usual places may be links.
+  if (!usual && (isLink(file) || (credential !== null && isLink(credential)))) return { identity: null, unknown: true, keyed: false };
+  const reach = (path: string): "there" | "absent" | "shut" => {
+    try {
+      accessSync(path, constants.R_OK);
+      return "there";
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === "ENOENT" || code === "ENOTDIR" ? "absent" : "shut";
+    }
+  };
+  // Not there is nobody. Not reachable is not that.
+  const said = reach(file);
+  const held = credential === null ? "absent" : reach(credential);
+  if (said === "shut" || held === "shut") return { identity: null, unknown: true, keyed: false };
+  if (said === "absent") return { identity: null, unknown: false, keyed: held === "there" };
   const parsed = readJson(file);
-  if (!parsed) return { identity: null, unknown: true };
+  if (!parsed) return { identity: null, unknown: true, keyed: false };
   const holder = (harness === "claude" ? parsed.oauthAccount : parsed.tokens) as Record<string, unknown> | undefined;
   // In its usual place Claude keeps this file beside its folder, not in it.
-  const said = harness === "claude" ? (holder?.organizationUuid ?? holder?.accountUuid) : holder?.account_id;
-  if (said === undefined || said === null || said === "") return { identity: null, unknown: false };
-  const identity = text(said);
-  return { identity, unknown: identity === null };
+  const number = harness === "claude" ? (holder?.organizationUuid ?? holder?.accountUuid) : holder?.account_id;
+  // Codex with a key in the file uses the key, whatever tokens were left beside it.
+  const byKey = harness === "codex" && typeof parsed.OPENAI_API_KEY === "string" && parsed.OPENAI_API_KEY.length > 0;
+  if (byKey) return { identity: null, unknown: false, keyed: true };
+  if (number === undefined || number === null || number === "") {
+    // Something to sign in with is there, and nothing says whose it is.
+    return { identity: null, unknown: false, keyed: (holder !== undefined && holder !== null) || held === "there" };
+  }
+  const identity = text(number);
+  return { identity, unknown: identity === null, keyed: false };
 }
 
 export function signedInIdentity(harness: string, home: string, usual: boolean): string | null {
@@ -515,6 +576,9 @@ function stateOf(harness: string, profile: AccountProfile, note: AccountsNote, e
   const read = readSignIn(harness, home, usual);
   if (read.unknown) return { state: "unknown", signedInAs: null };
   const now = read.identity;
+  // A recorded account whose folder now holds a way to sign in that says no number: a key, or a credential
+  // without its record. Whose it is can't be told, and that is not "nobody".
+  if (!now && read.keyed && profile.identity) return { state: "unknown", signedInAs: null };
   if (!now) return { state: "signed_out", signedInAs: null };
   if (profile.identity === now) return { state: "ok", signedInAs: null };
   // A sign-in that already has another name is that account, whatever this folder was meant for.
@@ -547,10 +611,16 @@ export function whichAccounts(env: NodeJS.ProcessEnv = process.env): WhichRow[] 
     const home = told ? resolve(told) : usualHome(harness, env);
     // With the variable set, Claude reads the sign-in inside the folder, not the one beside it: another place
     // than the usual account, also when the variable names the usual folder.
-    const found = Object.entries(note.profiles[harness] ?? {}).find(([, profile]) => sameSignIn(known, profile, Boolean(told)) && real(profileHome(harness, profile, env).home) === real(home));
+    const at = findProfile(harness, note, env);
     const overriddenBy = accountOverrides(harness, env);
-    if (!found) return { harness, account: null, label: null, home, state: "unnamed" as const, signedInAs: null, overriddenBy };
-    const [account, profile] = found;
+    if (!at.name) {
+      // A folder without a name can still hold a sign-in that has one. Then that is the plan in use here.
+      const here = known.checks ? readSignIn(harness, home, !told).identity : null;
+      const signedInAs = here ? (Object.entries(note.profiles[harness] ?? {}).find(([, profile]) => profile.identity === here)?.[0] ?? null) : null;
+      return { harness, account: null, label: null, home, state: "unnamed" as const, signedInAs, overriddenBy };
+    }
+    const account = at.name;
+    const profile = note.profiles[harness]![account]!;
     return { harness, account, label: note.accounts[account]?.label ?? account, home, ...stateOf(harness, profile, note, env), overriddenBy };
   });
 }
@@ -641,7 +711,10 @@ function recordIdentities(note: AccountsNote, name: string, harnesses: readonly 
     if (read.unknown) throw new Error(`Can't tell who is signed in to ${harness} for "${name}": its sign-in is a link or can't be understood. Nothing was recorded.`);
     const now = read.identity;
     if (!now) continue;
-    const other = Object.entries(note.profiles[harness] ?? {}).find(([account, p]) => account !== name && p.identity === now)?.[0];
+    const understood = Object.entries(note.profiles[harness] ?? {}).find(([account, p]) => account !== name && p.identity === now)?.[0];
+    // Also an entry that was not understood can hold this number: a second name for it would hide the first.
+    const written = Object.entries(plain(plain(asRead.get(note)?.raw.profiles)[harness])).find(([account, p]) => account !== name && plain(p).identity === now)?.[0];
+    const other = understood ?? (written !== undefined ? (goodName(written) ? written : "another entry of the note") : undefined);
     if (other) {
       throw new Error(
         `The ${harness} sign-in in ${home} is the one named "${other}". ` +
@@ -726,6 +799,17 @@ export function resolveAccountLaunch(
   if (profile.home !== null && isLink(home)) {
     throw new Error(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was started.`);
   }
+  // Where nobody can be checked, the folder at least has to be one.
+  if (!known.checks && profile.home !== null) {
+    let folder = false;
+    try {
+      accessSync(home, constants.R_OK | constants.X_OK);
+      folder = statSync(home).isDirectory();
+    } catch {
+      folder = false;
+    }
+    if (!folder) throw new Error(`The ${harness} folder of "${name}" is not there, is not a folder or can't be opened: ${home}. Nothing was started.`);
+  }
   const { state, signedInAs } = stateOf(harness, profile, note, env);
   const label = note.accounts[name]!.label;
   if (state === "unknown") {
@@ -760,7 +844,10 @@ export function recheckAccount(
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   const known = ACCOUNT_HARNESSES[harness];
-  if (!known || !known.checks || !started?.account || !started.accountIdentity) return;
+  if (!known || !known.checks || !started?.account) return;
+  if (!started.accountIdentity) {
+    throw new Error(`The record of this peer names the account "${started.account}" and not the sign-in that was checked, so it can't be told whether it changed. Nothing was sent. Start a new peer.`);
+  }
   const usual = started.accountHome === null || started.accountHome === undefined;
   const home = usual ? usualHome(harness, env) : resolve(started.accountHome!);
   const now = signedInIdentity(harness, home, usual);
@@ -795,12 +882,23 @@ export function shellAccount(harness: string, env: NodeJS.ProcessEnv = process.e
 }
 
 function accountOfShell(harness: string, note: AccountsNote, env: NodeJS.ProcessEnv): string | undefined {
+  return findProfile(harness, note, env).name;
+}
+
+/**
+ * The named account whose folder this environment is on. The folder as it is written decides first. A folder
+ * reached through a link is found by where it really is, and when two names lead to that same place, nobody can
+ * tell which is meant: `ambiguous`.
+ */
+function findProfile(harness: string, note: AccountsNote, env: NodeJS.ProcessEnv): { name?: string; ambiguous: boolean; home: string } {
   const known = ACCOUNT_HARNESSES[harness]!;
-  const profiles = note.profiles[harness];
-  if (!profiles || Object.keys(profiles).length === 0) return undefined;
   const told = env[known.variable]?.trim();
   const home = told ? resolve(told) : usualHome(harness, env);
-  return Object.entries(profiles).find(([, profile]) => sameSignIn(known, profile, Boolean(told)) && real(profileHome(harness, profile, env).home) === real(home))?.[0];
+  const candidates = Object.entries(note.profiles[harness] ?? {}).filter(([, profile]) => sameSignIn(known, profile, Boolean(told)));
+  const exact = candidates.find(([, profile]) => profileHome(harness, profile, env).home === home);
+  if (exact) return { name: exact[0], ambiguous: false, home };
+  const same = candidates.filter(([, profile]) => real(profileHome(harness, profile, env).home) === real(home));
+  return same.length === 1 ? { name: same[0]![0], ambiguous: false, home } : { ambiguous: same.length > 1, home };
 }
 
 /**
@@ -808,22 +906,36 @@ function accountOfShell(harness: string, note: AccountsNote, env: NodeJS.Process
  * its folder or its sign-in is the recorded one. A folder where nobody is signed in, or whose sign-in was never
  * recorded, is not a reason to refuse what always worked: somebody may use that harness with a key.
  */
-export function shellLaunch(harness: string, env: NodeJS.ProcessEnv = process.env): AccountLaunch | undefined {
+export function shellLaunch(harness: string, env: NodeJS.ProcessEnv = process.env, how: "pane" | "headless" = "headless"): AccountLaunch | undefined {
   const known = ACCOUNT_HARNESSES[harness];
   if (!known) return undefined;
   // One reading of the note for the whole decision: which name the shell's folder has, and what that name holds.
   const note = readAccounts(env);
-  const name = accountOfShell(harness, note, env);
-  if (!name) return undefined;
+  const at = findProfile(harness, note, env);
+  if (!at.name) {
+    // No name for this folder. That is "never named" only when everything the note says about this harness was
+    // understood, and when no two names lead to this one place. Otherwise nobody can tell, and that is refused.
+    if (at.ambiguous) throw new Error(`Two ${harness} accounts lead to the folder this shell is on (${at.home}), so it can't be told which one is meant. Nothing was started.`);
+    if (murky(note, harness)) {
+      throw new Error(
+        `The note says something about ${harness} that this version doesn't understand, so it can't be told which account this shell is on. ` +
+          `See: rex-agents account list. Nothing was started.`,
+      );
+    }
+    return undefined;
+  }
+  const name = at.name;
   const profile = note.profiles[harness]![name]!;
   const { state } = stateOf(harness, profile, note, env);
   // Not being able to tell is no reason to let it through: that is refused, with words.
   if (state === "unknown") return resolveAccountLaunch(harness, name, env, note);
-  // Never recorded: nobody said yet which sign-in belongs here. With a key in the shell that is how this
-  // harness is used here, and nothing holds the launch. Without one, another named sign-in in this folder is
-  // what the screen calls "ANOTHER SIGN-IN", and what the screen says starts nothing does not start.
+  // Never recorded: nobody said yet which sign-in belongs here. Another named sign-in in this folder is what the
+  // screen calls "ANOTHER SIGN-IN", and what the screen says starts nothing does not start. A key in the shell
+  // excuses that only where the key reaches the peer: a pane inherits nothing from the caller, and a headless
+  // peer is started without the variables of the harness that starts it.
   if (known.checks && !profile.identity) {
-    return state === "other" && accountOverrides(harness, env).length === 0 ? resolveAccountLaunch(harness, name, env, note) : undefined;
+    const reaches = how === "headless" && accountOverrides(harness, env).some((key) => !key.startsWith("CLAUDE_CODE_"));
+    return state === "other" && !reaches ? resolveAccountLaunch(harness, name, env, note) : undefined;
   }
   if (state === "signed_out" || state === "unrecorded") return undefined;
   return resolveAccountLaunch(harness, name, env, note);
@@ -838,7 +950,8 @@ export function shellFolderPrefix(harness: string, env: NodeJS.ProcessEnv = proc
   const known = ACCOUNT_HARNESSES[harness];
   if (!known) return [];
   // Somebody who never named an account gets the command they always got, whatever their shell has set.
-  const named = Object.keys(readAccounts(env).profiles[harness] ?? {}).length > 0;
+  const note = readAccounts(env);
+  const named = Object.keys(note.profiles[harness] ?? {}).length > 0 || murky(note, harness);
   if (!named) return [];
   const told = env[known.variable]?.trim();
   return told ? ["/usr/bin/env", `${known.variable}=${resolve(told)}`] : ["/usr/bin/env", "-u", known.variable];
@@ -926,6 +1039,13 @@ export function signInHint(harness: string, home: string | null): string {
 export function accountShellLines(nameIn: string | undefined, harnessesIn: readonly string[] | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
   const name = checkName(nameIn);
   const note = readAccounts(env);
+  // A switch moves every harness or none. With something not understood for a harness it can't say where that
+  // harness would be left, so it moves nothing. That is said before "no such account": the account may be among
+  // what was not understood.
+  const dim = Object.keys(ACCOUNT_HARNESSES).filter((h) => (harnessesIn?.length ? harnessesIn.includes(h) : true) && murky(note, h));
+  if (dim.length > 0) {
+    throw new Error(`This shell was not moved to "${name}".\n  The note says something about ${dim.join(", ")} that this version doesn't understand. See: rex-agents account list`);
+  }
   if (!note.accounts[name]) throw new Error(`No account named "${name}".`);
   const harnesses = harnessesIn?.length ? harnessesIn : Object.keys(ACCOUNT_HARNESSES).filter((h) => note.profiles[h]?.[name]);
   if (harnesses.length === 0) throw new Error(`"${name}" has no folder on any harness yet.`);

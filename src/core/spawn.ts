@@ -232,7 +232,7 @@ export async function openPeerPaneInRex(
   // Without --account, a shell that is on a named account starts the peer on that one, with the same check: what
   // the caller's shell says and what the pane does must not differ. This machine reached by its own host label is
   // this machine, so it is asked only once it is known where the pane really opens.
-  const accountLaunch = opts.account ? resolveAccountLaunch(adapter.id, opts.account, env) : isEffectivelyRemote ? undefined : shellLaunch(adapter.id, env);
+  const accountLaunch = opts.account ? resolveAccountLaunch(adapter.id, opts.account, env) : isEffectivelyRemote ? undefined : shellLaunch(adapter.id, env, "pane");
   if (accountLaunch) {
     warnUnchecked(accountLaunch);
     env = applyAccountLaunch(accountLaunch, env);

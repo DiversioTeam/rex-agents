@@ -404,7 +404,11 @@ What it can and can't know:
 - **`add` never changes what was recorded.** Only `adopt` records a sign-in, and it refuses one that already has another name.
   `add NAME --usual` names the harnesses somebody is signed in to, and leaves the others alone.
 - **The note is yours.** `accounts.json` can be edited by hand. What `rex-agents` doesn't understand in it is not used and is
-  written back untouched, and a note that can't be read stops a launch instead of switching the checks off.
+  written back untouched, and a note that can't be read stops a launch instead of switching the checks off. While something
+  in it about a harness is not understood, `account` and `account list` say where, a launch from a folder without a name is
+  refused, and `acct use` moves nothing.
+- **A key excuses only where it gets there.** A folder nobody recorded, with another named sign-in in it and a key in the
+  shell, starts a headless peer with that key. A pane inherits nothing from the shell, so there it is refused.
 
 Antigravity keeps one sign-in per machine user, so it has no accounts here.
 

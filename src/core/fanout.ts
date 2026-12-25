@@ -139,7 +139,7 @@ export async function fanoutPeers(
     // Every sign-in is checked before the first peer starts: one wrong folder stops all of them. Also the
     // account the caller's shell is on, when none was named.
     if (opts.account) resolveAccountLaunch(ad.id, opts.account, env);
-    else if (!isEffectivelyRemote) shellLaunch(ad.id, env);
+    else if (!isEffectivelyRemote) shellLaunch(ad.id, env, mode === "headless" ? "headless" : "pane");
     if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);
       if (!bin) {

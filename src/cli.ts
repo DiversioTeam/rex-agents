@@ -6,6 +6,7 @@ import {
   adoptAccount,
   leftBehind,
   listProfiles,
+  noteTrouble,
   removeAccount,
   signInHint,
   whichAccounts,
@@ -197,7 +198,10 @@ function accountRows(
     row.harness,
     row.account ?? "-",
     row.label ?? "-",
-    SIGN_IN_WORDS[row.state] + (row.state === "other" ? ` (${row.signedInAs ? `it is "${row.signedInAs}"` : "not one of your names"})` : ""),
+    SIGN_IN_WORDS[row.state] +
+      (row.state === "other" ? ` (${row.signedInAs ? `it is "${row.signedInAs}"` : "not one of your names"})` : "") +
+      // A folder without a name that holds a sign-in with one: that is the plan in use there.
+      (row.state === "unnamed" && row.signedInAs ? ` (signed in: "${row.signedInAs}")` : ""),
     ...(folders ? [row.home] : []),
   ]);
   const head = ["harness", "account", "label", "sign-in", ...(folders ? ["folder"] : [])];
@@ -222,7 +226,9 @@ function accountAdvice(
   }
   for (const row of rows.filter((one) => one.state === "unknown" && one.account)) {
     lines.push(
-      `Can't tell who is signed in to ${row.harness} for "${row.account}": its sign-in is a link or can't be understood. Nothing starts there. Sign in there again: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
+      `Can't tell who is signed in to ${row.harness} for "${row.account}": its sign-in or what was recorded for it can't be used. Nothing starts there.`,
+      `  sign in there again: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
+      `  then record it: rex-agents account adopt ${row.account} ${row.harness}`,
     );
   }
   for (const row of rows.filter((one) => one.state === "unrecorded" && one.account)) {
@@ -239,6 +245,16 @@ function accountAdvice(
     lines.push(`can't be checked: ${unchecked.join(", ")} doesn't say who is signed in, so only its folder is known.`);
   }
   return lines.length ? `\n\n${lines.join("\n")}` : "";
+}
+
+/** What the note says and was not understood, in words for the screen. With it, nothing is called fine. */
+function noteAdvice(): string {
+  const trouble = noteTrouble();
+  if (trouble.length === 0) return "";
+  return (
+    `\n\nThe note says things this version doesn't understand: ${trouble.join(", ")}.\n` +
+    "They are left as they are. Until they are mended by hand, nothing starts from a folder that has no name here."
+  );
 }
 
 /** `rex-agents account ...`: names for sign-ins. Never starts, stops or signs in anything itself. */
@@ -267,11 +283,13 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
     say(
       { harnesses: rows },
       accountRows(rows, false) +
-        (nothing && names.length === 0 ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : "") +
+        (nothing && names.length === 0 && noteTrouble().length === 0 ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : "") +
         (nothing && names.length > 0 ? `\n\nThis shell is on folders without a name. Named: ${names.join(", ")}. See them with: rex-agents account list` : "") +
         advice +
-        others,
+        others +
+        noteAdvice(),
     );
+    if (noteTrouble().length > 0) process.exitCode = 1;
     if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
     return;
   }
@@ -279,7 +297,9 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
     const rows = only(listProfiles());
     const keyed = whichAccounts().filter((row) => row.overriddenBy.length > 0 && rows.some((one) => one.harness === row.harness));
     const keys = keyed.map((row) => `${row.overriddenBy.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of a sign-in. A peer started by rex-agents on a named account leaves it out.`);
-    say({ accounts: rows }, rows.length ? accountRows(rows) + accountAdvice(rows) + (keys.length ? `\n${keys.join("\n")}` : "") : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    const trouble = noteAdvice();
+    if (trouble) process.exitCode = 1;
+    say({ accounts: rows, notUnderstood: noteTrouble() }, rows.length || trouble ? (rows.length ? accountRows(rows) : "No account in the note could be used.") + accountAdvice(rows) + (keys.length ? `\n${keys.join("\n")}` : "") + trouble : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
     if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
     return;
   }

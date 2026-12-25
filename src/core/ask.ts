@@ -1,4 +1,4 @@
-import { accountFolderEnv, processFolderEnv, recheckAccount } from "./accounts.js";
+import { accountFolderEnv, hasNamedAccounts, processFolderEnv, recheckAccount } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
@@ -527,12 +527,18 @@ export async function askPeer(
   // program runs in that pane, so it is looked up whatever the lease's age.
   // A live lease is the peer's own. A record whose lease ran out counts only for the very program it was written
   // for: the same process number, started at the same moment.
-  const old = peer.lease ? null : accountSnapshotForBlock({ serverInstanceId: discovery.serverInstanceId, blockId: peer.blockId }, callerEnv);
-  const sameProgram =
-    old !== null &&
-    old.harness === peer.harness &&
-    (!old.spawnedPid || old.spawnedPid === peer.harnessPid) &&
-    (!old.spawnedStartSig || !peer.harnessPid || old.spawnedStartSig === getProcessStartSignature(peer.harnessPid));
+  // for: the same process number. (How a start time reads depends on the asking shell's time zone, and a
+  // comparison that fails for that reason would switch the check off.)
+  let old: ReturnType<typeof accountSnapshotForBlock> = null;
+  if (!peer.lease) {
+    try {
+      old = accountSnapshotForBlock({ serverInstanceId: discovery.serverInstanceId, blockId: peer.blockId }, callerEnv);
+    } catch (err) {
+      // A record that can't be read matters to somebody who named accounts. Nobody else is held up by it.
+      if (hasNamedAccounts(peer.harness, callerEnv)) throw err;
+    }
+  }
+  const sameProgram = old !== null && old.harness === peer.harness && Boolean(old.spawnedPid) && old.spawnedPid === peer.harnessPid;
   const startedWith = peer.lease ?? (sameProgram ? old : null);
   recheckAccount(peer.harness, startedWith, callerEnv);
   // A peer that was started on a named account keeps its conversation in that account's folder.
