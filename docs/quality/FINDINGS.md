@@ -105,3 +105,7 @@ I13 (non-breaking, F009, PASTE-6). A bare quote separator above a named Aider pr
 ## PR #33, pass 2
 
 I14 (breaking, F011, PEER-8). [Ubuntu Node 24](https://github.com/DiversioTeam/rex-agents/actions/runs/51732446793/job/159924384024) reported success for an early exit with 2,000,000 prompt bytes offered. Reproduced locally by keeping the read end open in a descendant after exit. The worker closed before the pipe error arrived. Fixed in f2e22c3. Both the original and new cases passed twelve consecutive runs, then all twenty orchestration tests passed.
+
+## PR #33, pass 3
+
+I15 (breaking, F009, SESSION-10). Live run 20261225T053636Z-0c2445e7 failed one of six simultaneous requests with a five-second graph mutex timeout. The regression held the lock with a live request ahead of a second caller. The second caller hit the same mutex timeout instead of observing its queue deadline. Fixed in 975b194. Waiting on a live predecessor now uses an atomic snapshot. Granting a turn and pruning stale edges still require the lock. All 28 related tests passed, including the six-caller demo.
