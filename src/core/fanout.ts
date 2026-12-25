@@ -1,4 +1,4 @@
-import { resolveAccountLaunch } from "./accounts.js";
+import { resolveAccountLaunch, shellLaunch } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { checkEffort } from "../adapters/helpers.js";
 import { randomBytes } from "node:crypto";
@@ -136,8 +136,10 @@ export async function fanoutPeers(
     }
     writeDir = checkedWriteDir(ad, { ...opts, permissionProfile, subagentPolicy: subagents }, isRemoteServer);
     checkEffort(ad, opts.effort);
-    // Every sign-in is checked before the first peer starts: one wrong folder stops all of them.
+    // Every sign-in is checked before the first peer starts: one wrong folder stops all of them. Also the
+    // account the caller's shell is on, when none was named.
     if (opts.account) resolveAccountLaunch(ad.id, opts.account, env);
+    else if (!isEffectivelyRemote) shellLaunch(ad.id, env);
     if (!isEffectivelyRemote) {
       const bin = ad.resolveBinary(env);
       if (!bin) {

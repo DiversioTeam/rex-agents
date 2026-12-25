@@ -390,12 +390,18 @@ What it can and can't know:
 - **A key in the shell outranks a sign-in.** Claude and Codex use `ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like before
   the sign-in in their folder. `rex-agents account` says when one is set. A peer on a named account is started without it,
   and `acct use` takes it out of the shell it is typed in.
-- **A shell on a named account starts its peers there**, in a pane or headless, with or without `--account`, and with the
-  same check.
+- **A shell on a named account starts its peers there**, in a pane or headless, with or without `--account`. Without
+  `--account` a launch is refused only when somebody else is signed in to that folder. With it, the sign-in must be the
+  recorded one.
+- **A running peer is held to the folder and sign-in it started with.** A prompt is held back when that changed, whatever
+  its account's name means by then.
 - **The number recorded is the organization's on Claude and the workspace's on Codex.** Two people in one of those look the
   same, so an account here tells a company plan from a personal one, not two seats of one team.
 - **Pi doesn't say who is signed in.** Its folder is used as it is, and the launch says that it was not checked.
 - **`add` never changes what was recorded.** Only `adopt` records a sign-in, and it refuses one that already has another name.
+  `add NAME --usual` names the harnesses somebody is signed in to, and leaves the others alone.
+- **The note is yours.** `accounts.json` can be edited by hand. What `rex-agents` doesn't understand in it is not used and is
+  written back untouched, and a note that can't be read stops a launch instead of switching the checks off.
 
 Antigravity keeps one sign-in per machine user, so it has no accounts here.
 

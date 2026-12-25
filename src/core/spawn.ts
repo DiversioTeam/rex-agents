@@ -5,8 +5,8 @@ import {
   accountLaunchEnv,
   applyAccountLaunch,
   resolveAccountLaunch,
-  shellAccount,
   shellFolderPrefix,
+  shellLaunch,
   warnUnchecked,
 } from "./accounts.js";
 import { spawn } from "node:child_process";
@@ -218,15 +218,7 @@ export async function openPeerPaneInRex(
   if (opts.account && isRemoteServer) {
     throw new Error("--account starts local peers only. Accounts are folders on this machine.");
   }
-  // Without --account, a shell that is on a named account starts the peer on that one, with the same check.
-  // What the caller's shell says and what the pane does must not differ.
   const callerEnv = env;
-  const accountName = opts.account ?? (isRemoteServer ? undefined : shellAccount(adapter.id, env));
-  const accountLaunch = accountName ? resolveAccountLaunch(adapter.id, accountName, env) : undefined;
-  if (accountLaunch) {
-    warnUnchecked(accountLaunch);
-    env = applyAccountLaunch(accountLaunch, env);
-  }
 
   if (!adapter.capabilities.interactiveTui) {
     throw new Error(`${adapter.id} only supports --headless execution`);
@@ -237,6 +229,14 @@ export async function openPeerPaneInRex(
   const who = rex.whoami();
   const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
   const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
+  // Without --account, a shell that is on a named account starts the peer on that one, with the same check: what
+  // the caller's shell says and what the pane does must not differ. This machine reached by its own host label is
+  // this machine, so it is asked only once it is known where the pane really opens.
+  const accountLaunch = opts.account ? resolveAccountLaunch(adapter.id, opts.account, env) : isEffectivelyRemote ? undefined : shellLaunch(adapter.id, env);
+  if (accountLaunch) {
+    warnUnchecked(accountLaunch);
+    env = applyAccountLaunch(accountLaunch, env);
+  }
 
   let targetCwd: string;
   if (isEffectivelyRemote) {
@@ -323,6 +323,8 @@ export async function openPeerPaneInRex(
       ownerBlockId: callerBlockId,
       writeDir,
       account: accountLaunch?.account,
+      accountHome: accountLaunch?.home,
+      accountIdentity: accountLaunch?.identity,
       ephemeral: opts.ephemeral ?? false,
       ownsWindow,
       permissionProfile,

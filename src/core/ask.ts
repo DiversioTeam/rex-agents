@@ -1,4 +1,4 @@
-import { accountFolderEnv, recheckAccount } from "./accounts.js";
+import { accountFolderEnv, processFolderEnv, recheckAccount } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
@@ -519,8 +519,10 @@ export async function askPeer(
     }
   }
   const peer = resolveTargetPeer(discovery, registry, opts.target);
-  // Somebody may have signed in to that account's folder since the peer started. Then nothing is sent.
-  recheckAccount(peer.harness, peer.lease?.account, env);
+  // Somebody may have signed in to that account's folder since the peer started. Then nothing is sent. Checked
+  // here, and again right before the paste and before Enter: the wait for a turn can be minutes.
+  const callerEnv = env;
+  recheckAccount(peer.harness, peer.lease, callerEnv);
   // A peer that was started on a named account keeps its conversation in that account's folder.
   env = accountFolderEnv(peer.harness, peer.lease?.account, env);
   if (opts.leaseId && (peer.blockId !== opts.target || peer.lease?.leaseId !== opts.leaseId)) {
@@ -610,6 +612,11 @@ export async function askPeer(
     let preSendStatus: PeerRequestRecord["preSendStatus"] = null;
     let readyScreen: string;
     const checkPane = (pastedCaptureLimit?: number): ReturnType<typeof verifySendableNow> => {
+      try {
+        recheckAccount(peer.harness, peer.lease, callerEnv);
+      } catch (err) {
+        return { ok: false, permanent: true, reason: err instanceof Error ? err.message : String(err) } as const;
+      }
       if (parent) {
         const current = readRequestRecord(parent.requestId, env);
         if (!current || !["delivered", "running"].includes(current.status)) {
@@ -1415,7 +1422,8 @@ async function pollWithStatusWatch(
             },
             detected,
             {
-              env: opts.env,
+              // From the folder the running program itself uses, as discovery does.
+              env: processFolderEnv(adapter.id, detected.harnessPid, opts.env ?? process.env),
               captureScreen: () => {
                 try {
                   return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });

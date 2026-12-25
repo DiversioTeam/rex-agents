@@ -8,7 +8,9 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Show the account commands in the README with two recordings, made from invented accounts by `node scripts/record-demos.mjs --accounts`. `rex-agents account` no longer prints folders; `account list` and `--json` still do.
 - Start peers on the account the caller's shell is on, in panes as well as headless, with the same sign-in check as `--account`. A pane no longer starts wherever the Rex server was started.
 - Leave a key or token in the shell (`ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like) out of a peer on a named account, say in `rex-agents account` when one is set, and take it out of the shell on `acct use`.
-- Record a sign-in only with `account adopt`. Running `account add` again keeps what was recorded and the label it has.
+- Record a sign-in only with `account adopt`. Running `account add` again keeps what was recorded and the label it has. `account add NAME --usual` names only the harnesses somebody is signed in to.
+- Hold a running peer to the folder and sign-in it was started with, checked again right before a prompt is pasted and before it is sent.
+- Stop a launch when `accounts.json` is there and can't be understood. Keep what is not understood in it untouched when it is written, and never read a damaged folder entry as the usual folder.
 - Check every harness's sign-in before a fanout starts anyone, and again before a prompt goes to a running peer on a named account.
 - Keep help text and JSON from being run by `acct use`, refuse account options a command doesn't take, keep both changes when two account commands run at once, and write a linked `accounts.json` where it points.
 - Tell agents in the bundled skill when to use `--account`, and that they never switch, sign in or adopt on their own.

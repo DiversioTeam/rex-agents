@@ -272,6 +272,12 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   if (sub === "add") {
     const rows = addAccount(name, { label: flags.values.get("--label"), harnesses, usual: flags.booleans.has("--usual") });
     const todo = rows.filter((row) => row.state === "signed_out");
+    // With --usual a harness nobody is signed in to gets no name. Said, so it is not taken for a mistake.
+    if (flags.booleans.has("--usual") && harnesses.length === 0) {
+      for (const harness of ["claude", "codex"].filter((one) => !rows.some((row) => row.harness === one))) {
+        process.stderr.write(`rex-agents: nobody is signed in to ${harness} in its usual folder, so it got no name. To name it anyway: rex-agents account add ${name} --usual --harness ${harness}\n`);
+      }
+    }
     say({ accounts: rows }, accountRows(rows) + (todo.length
       ? "\n\nSign in once in each folder, then record it:\n" + todo.map((row) => `  ${signInHint(row.harness, row.usual ? null : row.home)}`).join("\n") + `\n  rex-agents account adopt ${name}`
       : ""));

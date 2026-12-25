@@ -347,8 +347,12 @@ export interface PaneLease {
   sessionUuid?: string;
   ownerBlockId?: string | null;
   writeDir?: string;
-  /** The named account the peer was started on, when one was asked for. */
+  /** The named account the peer was started on, when one was asked for or the caller's shell was on one. */
   account?: string;
+  /** The folder that account had when the peer started. `null` is the harness's usual folder. */
+  accountHome?: string | null;
+  /** The provider's number that was signed in there when the peer started. Never an address or a key. */
+  accountIdentity?: string | null;
   ephemeral: boolean;
   permissionProfile?: "read-only" | "default" | "dangerous";
   readOnlyEnforced?: boolean;
@@ -371,6 +375,8 @@ export async function createPreSpawnLease(
     ownerBlockId?: string | null;
     writeDir?: string;
     account?: string;
+    accountHome?: string | null;
+    accountIdentity?: string | null;
     ephemeral: boolean;
     ownsWindow?: boolean;
     permissionProfile?: "read-only" | "default" | "dangerous";
@@ -396,7 +402,7 @@ export async function createPreSpawnLease(
     cwd: init.cwd,
     sessionUuid: init.sessionUuid,
     writeDir: init.writeDir,
-    ...(init.account ? { account: init.account } : {}),
+    ...(init.account ? { account: init.account, accountHome: init.accountHome ?? null, accountIdentity: init.accountIdentity ?? null } : {}),
     ownerBlockId: init.ownerBlockId ?? null,
     ephemeral: init.ephemeral,
     permissionProfile: init.permissionProfile,
