@@ -222,6 +222,34 @@ Two reviewers from different model families and a tester on `be53966`, and three
 - `cb95870` was read by nobody but its author.
 - Nothing was tried against a real sign-in.
 
+## Accounts, run 2, pass 2 (2026-12-25)
+
+Two reviewers from different model families and a tester on `cb95870`, three first-time users on its build (all three finished, none with a wrong turn). Both reviewers: narrower than before, not finished, and the cause is the same one in new places. Helpers were started without the shell's secret-named variables from this pass on.
+
+| ID | Severity | What was wrong | Who found it | Fixed in | Guarded by |
+| --- | --- | --- | --- | --- | --- |
+| A43 | Breaking | An entry of the note that was not understood (a folder written with a tilde, a record whose account is gone, a list where names belong) read as "this shell is on no named account", so a launch went on unchecked and `acct use` moved half a shell. | Both reviewers, tester (ran it) | 1b1cbcb | "what the note says and isn't understood is never read as nobody or no name" |
+| A44 | Breaking | A key in the caller's shell excused a pane launch that never gets the key, so it ran on the other sign-in in that folder. | Both reviewers | 1b1cbcb | "a key excuses a launch only where the key gets there" |
+| A45 | Breaking | A recorded account whose folder now held a key login, or a credential without its record, counted as "nobody". | Both reviewers | 1b1cbcb | "a link in place of an account's folder or sign-in is refused" |
+| A46 | Breaking | My comparison of start times, added in the last pass, dropped the check when the asking shell had another time zone. | Reviewer | 1b1cbcb | ACCT-1 (process number only); the time zone case is not forced |
+| A47 | Hurts | Comparing real paths could pick the other of two names that lead to one place. A second name could be recorded for a sign-in whose first entry was damaged. | Both reviewers, tester | 1b1cbcb | "two names for one place, a peer's record without its number, and a folder that isn't one" |
+| A48 | Hurts | A damaged record of peers was written over by the next spawn, and stopped people who never named an account. | Both reviewers | 1b1cbcb | The store is put aside; refusal only for named accounts. Not forced by a test |
+| A49 | Hurts | Text where an account belongs was rewritten on an unrelated change. A broken link gave a raw error. Pi's folder could be missing or a file and the switch said nothing. | Tester (ran it), reviewer | 1b1cbcb | "what the note says and isn't understood…", "two names for one place…" |
+| A50 | Minor | Words: with the note damaged the screens said "No accounts are named yet"; a folder without a name did not say which named sign-in was in it; the advice for "can't tell" did not mention adopt; three more variables were not named. | Tester | 1b1cbcb | "what the note says and isn't understood…", "two names for one place…" |
+
+### Left open after run 2, pass 2
+
+- A sign-in file or folder in the usual places may be a link, and so may the folder that holds all account folders. Both are followed.
+- A lease on the usual folder remembers "usual", not a path.
+- A number written by hand in a field this version doesn't know can lose digits when the note is rewritten.
+- A key set in Claude's own settings file is not looked at.
+- The checks before the paste and before Enter are not separately forced by a test, nor are the lock's interleavings.
+
+### Not reviewed
+
+- `1b1cbcb` was read by nobody but its author. The gate passed on it.
+- Nothing was tried against a real sign-in.
+
 ### Verdict
 
-NOT READY. Four rounds each found new ways for work to land on another plan than the one named or shown, the last one mostly where the tool could not tell and went on. The gate passes and every finding above has a test, but the last fixes are unreviewed. Do not merge or release before two families pass the head, and before the account commands were used once with real sign-ins on a machine whose owner agreed.
+NOT READY. Five rounds each found new ways for work to land on another plan than the one named or shown, the last one mostly where the tool could not tell and went on. The gate passes and every finding above has a test, but the last fixes are unreviewed. Do not merge or release before two families pass the head, and before the account commands were used once with real sign-ins on a machine whose owner agreed.
