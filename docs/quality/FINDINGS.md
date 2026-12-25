@@ -172,12 +172,12 @@ Two reviewers from different model families read `d8afd38`. Both said not to mer
 
 | ID | Severity | What was wrong | Who found it | Fixed in | Guarded by |
 | --- | --- | --- | --- | --- | --- |
-| A27 | Breaking | The check before a prompt ended when the peer's lease ran out, four hours after its start. | Both reviewers | this commit | "what a peer was started with outlives its lease, and two waiters can't both take an abandoned lock" |
-| A28 | Breaking | "Can't tell who is signed in" (a link where the sign-in belongs, a file that can't be understood, a number that doesn't look like one) counted as "nobody is signed in", so a launch from a shell on that account went ahead unchecked. | Both reviewers | this commit | "a link in place of an account's folder or sign-in is refused" |
-| A29 | Breaking | A note that exists and can't be reached (a link whose end is missing, a folder that may not be entered) counted as no note. | Both reviewers | this commit | "a note that is there and can't be reached is not the same as no note" |
-| A30 | Hurts | Two commands waiting on the same abandoned lock could both take it. | Both reviewers | this commit | same test as A27 |
-| A31 | Hurts | A folder that was never recorded could still refuse a launch that used a key, when another named sign-in was in it. | Reviewer | this commit | "a folder nobody recorded holds a launch to nothing, whoever is signed in there" |
-| A32 | Minor | An entry spelled `__proto__` in the note was dropped on write. More token shapes passed as a provider's number. A profile naming Claude's usual folder by its path was read as the usual account. | Both reviewers | this commit | "a name spelled like something every object has survives in the note"; the other two only by the tests above |
+| A27 | Breaking | The check before a prompt ended when the peer's lease ran out, four hours after its start. | Both reviewers | be53966 | "what a peer was started with outlives its lease, and two waiters can't both take an abandoned lock" |
+| A28 | Breaking | "Can't tell who is signed in" (a link where the sign-in belongs, a file that can't be understood, a number that doesn't look like one) counted as "nobody is signed in", so a launch from a shell on that account went ahead unchecked. | Both reviewers | be53966 | "a link in place of an account's folder or sign-in is refused" |
+| A29 | Breaking | A note that exists and can't be reached (a link whose end is missing, a folder that may not be entered) counted as no note. | Both reviewers | be53966 | "a note that is there and can't be reached is not the same as no note" |
+| A30 | Hurts | Two commands waiting on the same abandoned lock could both take it. | Both reviewers | be53966 | same test as A27 |
+| A31 | Hurts | A folder that was never recorded could still refuse a launch that used a key, when another named sign-in was in it. | Reviewer | be53966 | "a folder nobody recorded holds a launch to nothing, whoever is signed in there" |
+| A32 | Minor | An entry spelled `__proto__` in the note was dropped on write. More token shapes passed as a provider's number. A profile naming Claude's usual folder by its path was read as the usual account. | Both reviewers | be53966 | "a name spelled like something every object has survives in the note"; the other two only by the tests above |
 
 ### Left open after pass 3
 
@@ -189,7 +189,7 @@ Two reviewers from different model families read `d8afd38`. Both said not to mer
 
 ### Not reviewed
 
-- This commit, the answer to pass 3, was read by nobody but its author. Three passes were the limit of this run.
+- `be53966`, the answer to pass 3, was read by nobody but its author. Three passes were the limit of this run.
 - Nothing was tried against a real sign-in: every check used invented files, and no pane was opened in a real Rex with a named account.
 - The first-time users and the tester saw `740102d` only. The words on screen changed since.
 
