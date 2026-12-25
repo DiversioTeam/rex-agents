@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+// Offline toy harness. Count turns and reverse the last line of each question.
+// No tools, file access, network or model. Never evaluate terminal input.
+process.title = "rex-demo";
+const { stdin, stdout } = process;
+let turn = 0;
+function answer(question) {
+  const line = question.trim().split(/\r?\n/).at(-1);
+  const safe = line.replace(/[\p{Cc}\p{Cf}]/gu, "");
+  return `Turn ${++turn} | ${Array.from(safe).reverse().join("")}`;
+}
+
+stdin.setEncoding("utf8");
+let buffer = "";
+if (process.argv[2] === "--stdio") {
+  stdin.on("data", chunk => { buffer += chunk; });
+  stdin.on("end", () => console.log(JSON.stringify({ answer: answer(buffer) })));
+} else {
+  if (!stdin.isTTY || !stdout.isTTY) throw new Error("Use --stdio outside a terminal");
+  stdin.setRawMode(true);
+  stdout.write("\x1b[?2004hdemo> ");
+  let draft = "";
+  stdin.on("data", chunk => {
+    if (chunk.includes("\x03")) {
+      stdout.write("\x1b[?2004l\r\n");
+      process.exit();
+    }
+    buffer += chunk;
+    const paste = /^\x1b\[200~([\s\S]*?)\x1b\[201~/.exec(buffer);
+    if (paste) {
+      buffer = buffer.slice(paste[0].length);
+      draft = paste[1].replace(/\r\n?/g, "\n").replace(/[^\S\n ]|[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ");
+      stdout.write(draft.replaceAll("\n", "\r\n"));
+    }
+    if (buffer !== "\r" || !draft) return;
+    const id = /^\[REX-AGENTS PEER REQUEST \| request_id=([a-f0-9]{32})\]/.exec(draft)?.[1];
+    const end = `\n--- END PEER QUESTION | request_id=${id} ---`;
+    if (!id || !draft.endsWith(end)) return;
+    stdout.write(`\r\nBEGIN-${id}\r\n${answer(draft.slice(0, -end.length))}\r\nEND-${id}\r\ndemo> `);
+    buffer = draft = "";
+  });
+}

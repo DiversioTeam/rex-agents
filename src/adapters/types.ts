@@ -18,6 +18,7 @@ export interface HarnessCapabilities {
   interactiveTui: boolean;
   headlessExec: boolean;
   structuredTranscript: "jsonl" | "tree_jsonl" | "dual_jsonl" | "shared_markdown" | "none";
+  screenWhenNoStatus?: boolean;
   osc7501Support: "native" | "extension" | "none";
   sameCwdDisambiguation: "exact" | "heuristic" | "none";
   enforcesReadOnlyFlags: boolean;
@@ -145,7 +146,15 @@ export interface HeadlessExecPlan {
   };
 }
 
+export interface ComposerSnapshot {
+  text: string;
+  outside: string;
+  piScroll?: string;
+}
+
 export interface HarnessAdapter {
+  /** Parse the current editor only. Core still verifies the complete paste twice. */
+  readComposer?(screen: string): ComposerSnapshot;
   readonly id: string;
   readonly displayName: string;
   readonly aliases: readonly string[];
@@ -192,7 +201,14 @@ export interface DeclarativeAdapterManifest {
    * rex-agents infers the script path from `interactiveArgs`.
    */
   scriptPath?: string;
+  /** Disable pane detection and launches for a command that can only run headless. */
+  interactiveTui?: boolean;
   interactiveArgs?: string[];
+  /** Literal single-line prompt, e.g. "acme>". Editor runs to the bottom of the screen. */
+  promptPrefix?: string;
+  modelFlag?: string;
+  effortFlag?: string;
+  effortLevels?: string[];
   readOnlyArgs?: string[];
   dangerousArgs?: string[];
   dangerousHeadlessArgs?: string[];

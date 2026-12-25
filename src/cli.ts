@@ -3,7 +3,7 @@ import { help, validateFlags } from "./help.js";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/helpers.js";
-import { AdapterRegistry } from "./adapters/registry.js";
+import { AdapterRegistry, checkAdapterFile } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
 import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
@@ -29,6 +29,7 @@ interface ParsedFlags {
 }
 
 const VALUE_FLAGS = new Set([
+  "--check",
   "--session",
   "-s",
   "--harness",
@@ -208,6 +209,19 @@ async function main(): Promise<void> {
       throw new Error("--split targets the caller and conflicts with --session and --window.");
     }
     if (has("--ratio") && !has("--split")) throw new Error("--ratio requires --split.");
+    if (cmd === "adapters") {
+      if (flags.positionals.length && !subArgv.includes("--")) throw new Error("Use adapters --check FILE to validate a manifest.");
+      const path = flags.values.get("--check");
+      if (path) {
+        const result = checkAdapterFile(path);
+        if (jsonOut) console.log(JSON.stringify(result, null, 2));
+        else {
+          console.log(`${result.id} manifest valid | executable=${result.installed ? "found" : "missing"} | interactive=${result.interactive} | headless=${result.headless} | composer=${result.composer}`);
+          for (const warning of result.warnings) console.error("Warning: " + warning);
+        }
+        return;
+      }
+    }
     const registry = new AdapterRegistry();
     if (cmd === "adapters") {
       const items = registry.list().map((a) => {
@@ -255,11 +269,12 @@ async function main(): Promise<void> {
       if (jsonOut) {
         console.log(JSON.stringify({ adapters: items, warnings: registry.warnings }, null, 2));
       } else {
+        for (const warning of registry.warnings) console.error("Warning: " + warning);
         for (const it of items) {
           const dm = it.capabilities.dangerousMode;
           const dmLabel = dm.interactiveFlags.length > 0 ? dm.interactiveFlags.join(" ") : "(none/override)";
           console.log(
-            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported} | effort=${it.capabilities.effortLevels?.join(",") ?? "-"} | write-dir=${it.capabilities.writeDirectory ? "local" : "-"} | dangerous=${dmLabel}`,
+            `${it.id.padEnd(10)} | ${it.displayName.padEnd(16)} | ${it.installed ? "installed" : "missing  "} | interactive=${it.capabilities.interactiveTui} | headless=${it.capabilities.headlessExec} | osc7501=${it.capabilities.osc7501Support} | tx=${it.capabilities.structuredTranscript} | subagents=${it.capabilities.subagents.supported} | effort=${it.capabilities.effortLevels?.join(",") ?? "-"} | write-dir=${it.capabilities.writeDirectory ? "local" : "-"} | dangerous=${dmLabel}`,
           );
         }
       }

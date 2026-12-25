@@ -19,7 +19,7 @@ interface Topic {
 const topics: Record<string, Topic> = {
   doctor: { usage: "doctor", flags: host, summary: "Check Rex, pane delivery, local harnesses and skills without typing.",
     example: "doctor --json", details: "Exit 1 if Rex or pane delivery is unavailable. Missing optional harnesses are listed separately." },
-  adapters: { usage: "adapters", flags: "", summary: "Inspect installed harnesses and permission capabilities.",
+  adapters: { usage: "adapters [--check FILE]", flags: "--check", summary: "Inspect installed harnesses and permission capabilities.",
     example: "adapters --json" },
   hosts: { usage: "hosts", flags: "", summary: "List configured Rex endpoints and the local server.", example: "hosts --json" },
   list: { usage: "list", flags: scope + " " + sessions + " --harness --idle-only",
@@ -114,6 +114,7 @@ export function validateFlags(name: string, values: Map<string,string>, booleans
 
 // The same list that validates input selects the option rows for each topic.
 const options: Record<string, [string, string]> = {
+  "--check": ["--check FILE", "Validate one JSON adapter without launching it. A missing binary is a warning."],
   "--json": ["--json", "Write a structured result to stdout."],
   "--host": ["--host, -H, --server LABEL", "Choose a Rex server. Defaults to local."],
   "--cwd": ["--cwd, -c DIR", "Launch here or narrow discovery. Defaults to the current directory."],

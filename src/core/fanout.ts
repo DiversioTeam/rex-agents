@@ -126,6 +126,9 @@ export async function fanoutPeers(
     if (!ad) {
       throw new Error(`Unknown harness "${h}" in fanout`);
     }
+    if (mode === "pane" && !ad.capabilities.interactiveTui) {
+      throw new Error(`${ad.id} only supports --headless execution`);
+    }
     writeDir = checkedWriteDir(ad, { ...opts, permissionProfile, subagentPolicy: subagents }, isRemoteServer);
     checkEffort(ad, opts.effort);
     if (!isEffectivelyRemote) {
