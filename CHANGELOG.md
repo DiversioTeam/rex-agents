@@ -10,6 +10,8 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Leave a key or token in the shell (`ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like) out of a peer on a named account, say in `rex-agents account` when one is set, and take it out of the shell on `acct use`.
 - Record a sign-in only with `account adopt`. Running `account add` again keeps what was recorded and the label it has. `account add NAME --usual` names only the harnesses somebody is signed in to.
 - Hold a running peer to the folder and sign-in it was started with, checked again right before a prompt is pasted and before it is sent.
+- Treat a sign-in or record that can't be read as "can't tell who", which refuses, never as "nobody is signed in". Keep a hand-written record that is not a provider's number untouched until `account adopt` replaces it, and refuse to change a note whose shape this version doesn't understand.
+- Recognize an account's folder when it is reached through a link, name Claude's federation variables among what outranks a sign-in, refuse a second word after `account rm NAME`, and let `acct use` take its options in any order.
 - Stop a launch when `accounts.json` is there and can't be understood. Keep what is not understood in it untouched when it is written, and never read a damaged folder entry as the usual folder.
 - Check every harness's sign-in before a fanout starts anyone, and again before a prompt goes to a running peer on a named account.
 - Keep help text and JSON from being run by `acct use`, refuse account options a command doesn't take, keep both changes when two account commands run at once, and write a linked `accounts.json` where it points.

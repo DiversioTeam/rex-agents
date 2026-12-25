@@ -132,10 +132,10 @@ if (scene === "--scene") {
     run("rex-agents", ["account", "add", "personal"], mine);
     signIn(kept("personal"), "3", "4");
     run("rex-agents", ["account", "adopt", "personal"], mine);
+    capture("accounts", mine);
     // A folder set up for a client, where the personal account signed in by mistake.
     run("rex-agents", ["account", "add", "client", "--harness", "claude"], mine);
     signIn(kept("client"), "3", "");
-    capture("accounts", mine);
     capture("wrong-sign-in", mine);
   }
   function capture(name, env = shared()) {

@@ -449,7 +449,17 @@ export function accountSnapshotForBlock(
   env?: NodeJS.ProcessEnv,
 ): Pick<PaneLease, "account" | "accountHome" | "accountIdentity" | "spawnedPid" | "spawnedStartSig" | "harness"> | null {
   const storePath = join(getStateRoot(env), "leases.json");
-  const raw = readJsonIfExists<LeaseStoreFile>(storePath) ?? { leases: [] };
+  // No record is no peer of ours. A record that is there and can't be read is not that: then nobody can say
+  // what the peer in that pane was started with, and that is an error, not a pass.
+  let raw: LeaseStoreFile = { leases: [] };
+  if (existsSync(storePath)) {
+    try {
+      raw = JSON.parse(readFileSync(storePath, "utf8")) as LeaseStoreFile;
+    } catch {
+      throw new Error(`${storePath} can't be read, so what the peer in ${filter.blockId} was started with is not known. Nothing was sent.`);
+    }
+    if (!raw || !Array.isArray(raw.leases)) throw new Error(`${storePath} is damaged, so what the peer in ${filter.blockId} was started with is not known. Nothing was sent.`);
+  }
   const found = raw.leases
     .filter((l) => l.status !== "released" && l.blockId === filter.blockId && l.account)
     .filter((l) => !filter.serverInstanceId || l.serverInstanceId === filter.serverInstanceId)

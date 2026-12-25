@@ -525,8 +525,15 @@ export async function askPeer(
   const callerEnv = env;
   // A lease gives its holder rights for some hours. What the peer was started with holds for as long as the same
   // program runs in that pane, so it is looked up whatever the lease's age.
-  const snapshot = peer.lease ?? accountSnapshotForBlock({ serverInstanceId: discovery.serverInstanceId, blockId: peer.blockId }, callerEnv);
-  const startedWith = snapshot && (!snapshot.spawnedPid || snapshot.spawnedPid === peer.harnessPid) && snapshot.harness === peer.harness ? snapshot : null;
+  // A live lease is the peer's own. A record whose lease ran out counts only for the very program it was written
+  // for: the same process number, started at the same moment.
+  const old = peer.lease ? null : accountSnapshotForBlock({ serverInstanceId: discovery.serverInstanceId, blockId: peer.blockId }, callerEnv);
+  const sameProgram =
+    old !== null &&
+    old.harness === peer.harness &&
+    (!old.spawnedPid || old.spawnedPid === peer.harnessPid) &&
+    (!old.spawnedStartSig || !peer.harnessPid || old.spawnedStartSig === getProcessStartSignature(peer.harnessPid));
+  const startedWith = peer.lease ?? (sameProgram ? old : null);
   recheckAccount(peer.harness, startedWith, callerEnv);
   // A peer that was started on a named account keeps its conversation in that account's folder.
   env = accountFolderEnv(peer.harness, peer.lease?.account, env);

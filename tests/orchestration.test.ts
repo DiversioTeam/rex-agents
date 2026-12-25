@@ -1257,6 +1257,43 @@ test("Hidden cwd requires an explicit local pin matching the exact lease and liv
   await assert.rejects(askPeer(fake, registry, pinned), /No peer/);
 });
 
+test("ACCT-1 no prompt reaches a peer whose sign-in changed since it started, also after its lease ran out", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const home = mkdtempSync(join(tmpdir(), "rex-acct-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const folder = join(home, "personal");
+  mkdirSync(folder);
+  const signIn = (who: string) => writeFileSync(join(folder, "auth.json"), JSON.stringify({ tokens: { account_id: who } }));
+  signIn("acct-personal");
+  const target = "block:acct";
+  add("codex", target, process.cwd());
+  let pastes = 0;
+  fake.onSubmit = () => { pastes += 1; };
+  const callerEnv = { ...env("block:caller"), HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".data") };
+  const opts = { env: callerEnv, target, prompt: "hello", noWait: true };
+  // The peer was started on "personal": its lease keeps the folder and the number that were checked then.
+  const { leaseId } = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false,
+    account: "personal", accountHome: folder, accountIdentity: "acct-personal" }, callerEnv);
+  await updateLease(leaseId, { status: "active", blockId: target, spawnedPid: process.pid,
+    spawnedStartSig: getProcessStartSignature(process.pid) }, callerEnv);
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  assert.equal(pastes, 1);
+
+  // Somebody else signs in to that folder. Nothing is pasted.
+  signIn("acct-somebody");
+  await assert.rejects(askPeer(fake, registry, opts), /signed in as somebody else than when this peer started\. Nothing was sent/);
+  assert.equal(pastes, 1);
+  // Hours later the lease has run out and the same program still runs there. The check has not.
+  await updateLease(leaseId, { expiresAt: new Date(Date.now() - 1000).toISOString() }, callerEnv);
+  await assert.rejects(askPeer(fake, registry, opts), /Nothing was sent/);
+  assert.equal(pastes, 1);
+  // With the right sign-in back, the prompt goes out again.
+  signIn("acct-personal");
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  assert.equal(pastes, 2);
+});
+
 test("A queued timeout is retrievable and removes only its own edge", async t => {
   const { fake, registry, add, env } = mockConversation(t);
   const { reserveWaitEdge, readRequestRecord, releaseWaitEdge, readJsonIfExists } = await import("../src/rex/state.js");

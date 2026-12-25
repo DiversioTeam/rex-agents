@@ -391,13 +391,16 @@ What it can and can't know:
   the sign-in in their folder. `rex-agents account` says when one is set. A peer on a named account is started without it,
   and `acct use` takes it out of the shell it is typed in.
 - **A shell on a named account starts its peers there**, in a pane or headless, with or without `--account`. Without
-  `--account` a launch is refused only when somebody else is signed in to that folder. With it, the sign-in must be the
-  recorded one.
+  `--account` a launch is refused when somebody else is signed in to that folder or it can't be told who is. With it, the
+  sign-in must be the recorded one. Somebody who never named an account gets the launch they always got.
 - **A running peer is held to the folder and sign-in it started with.** A prompt is held back when that changed, whatever
   its account's name means by then.
 - **The number recorded is the organization's on Claude and the workspace's on Codex.** Two people in one of those look the
   same, so an account here tells a company plan from a personal one, not two seats of one team.
 - **Pi doesn't say who is signed in.** Its folder is used as it is, and the launch says that it was not checked.
+- **"Can't tell who" refuses.** A link where a sign-in belongs, a file or folder that can't be read, or a record in the note
+  that is not a provider's number: none of these counts as "nobody is signed in". Nothing starts there until somebody signs
+  in again or adopts.
 - **`add` never changes what was recorded.** Only `adopt` records a sign-in, and it refuses one that already has another name.
   `add NAME --usual` names the harnesses somebody is signed in to, and leaves the others alone.
 - **The note is yours.** `accounts.json` can be edited by hand. What `rex-agents` doesn't understand in it is not used and is

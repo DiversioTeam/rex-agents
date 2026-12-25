@@ -207,7 +207,7 @@ function accountRows(
 
 /** What to do about the rows that are not as recorded, in words under the table. The exit status is 1 then. */
 function accountAdvice(
-  rows: readonly { account: string | null; harness: string; home: string; state: string; usual?: boolean; overriddenBy?: readonly string[] }[],
+  rows: readonly { account: string | null; harness: string; home: string; state: string; signedInAs?: string | null; usual?: boolean; overriddenBy?: readonly string[] }[],
   /** The short answer to "which account am I on" leaves out what the longer list and the help explain. */
   brief = false,
 ): string {
@@ -216,8 +216,9 @@ function accountAdvice(
     lines.push(
       `Somebody other than the recorded sign-in is signed in to ${row.harness} for "${row.account}". Nothing starts there until that is settled:`,
       `  sign in again with the account that belongs there: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
-      `  or, if the new sign-in is the one you want under this name: rex-agents account adopt ${row.account} ${row.harness}`,
     );
+    // A sign-in that already has a name can't get a second one, so adopting is no way out there.
+    if (!row.signedInAs) lines.push(`  or, if the new sign-in is the one you want under this name: rex-agents account adopt ${row.account} ${row.harness}`);
   }
   for (const row of rows.filter((one) => one.state === "unknown" && one.account)) {
     lines.push(
@@ -259,19 +260,26 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
     // Which sign-in a named usual folder holds is known from the note, so the hint can name the folder.
     const usual = new Set(listProfiles().filter((row) => row.usual).map((row) => `${row.harness}:${row.account}`));
     const advice = accountAdvice(rows.map((row) => ({ ...row, usual: usual.has(`${row.harness}:${row.account}`) })), true);
+    // This answers for the shell it is asked in. Another of the names may not be as recorded: one line says so.
+    const shown = new Set(rows.map((row) => `${row.harness}:${row.account}`));
+    const elsewhere = [...new Set(listProfiles().filter((row) => ["other", "unknown"].includes(row.state) && !shown.has(`${row.harness}:${row.account}`)).map((row) => row.account))];
+    const others = elsewhere.length ? `\n\nNot as recorded: ${elsewhere.map((one) => `"${one}"`).join(", ")}. See: rex-agents account list` : "";
     say(
       { harnesses: rows },
       accountRows(rows, false) +
         (nothing && names.length === 0 ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : "") +
         (nothing && names.length > 0 ? `\n\nThis shell is on folders without a name. Named: ${names.join(", ")}. See them with: rex-agents account list` : "") +
-        advice,
+        advice +
+        others,
     );
     if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
     return;
   }
   if (sub === "list" || sub === "ls") {
     const rows = only(listProfiles());
-    say({ accounts: rows }, rows.length ? accountRows(rows) + accountAdvice(rows) : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    const keyed = whichAccounts().filter((row) => row.overriddenBy.length > 0 && rows.some((one) => one.harness === row.harness));
+    const keys = keyed.map((row) => `${row.overriddenBy.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of a sign-in. A peer started by rex-agents on a named account leaves it out.`);
+    say({ accounts: rows }, rows.length ? accountRows(rows) + accountAdvice(rows) + (keys.length ? `\n${keys.join("\n")}` : "") : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
     if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
     return;
   }
@@ -317,6 +325,8 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
     return;
   }
   if (sub === "rm" || sub === "remove") {
+    // One name at a time, and all of it: a second word is not a harness to forget alone.
+    if (flags.positionals.length > 2) throw new Error(`account rm takes one name and forgets it on every harness. "${flags.positionals.slice(2).join(" ")}" was not expected. Nothing was changed.`);
     const kept = removeAccount(name);
     say({ removed: name, kept }, `Forgot "${name}".` + (kept.length ? ` Its folders and sign-ins are still there:\n${kept.map((home) => `  ${home}`).join("\n")}` : ""));
     return;
