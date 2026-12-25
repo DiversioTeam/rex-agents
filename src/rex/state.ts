@@ -343,6 +343,8 @@ export interface PaneLease {
   sessionUuid?: string;
   ownerBlockId?: string | null;
   writeDir?: string;
+  /** The named account the peer was started on, when one was asked for. */
+  account?: string;
   ephemeral: boolean;
   permissionProfile?: "read-only" | "default" | "dangerous";
   readOnlyEnforced?: boolean;
@@ -364,6 +366,7 @@ export async function createPreSpawnLease(
     sessionUuid?: string;
     ownerBlockId?: string | null;
     writeDir?: string;
+    account?: string;
     ephemeral: boolean;
     ownsWindow?: boolean;
     permissionProfile?: "read-only" | "default" | "dangerous";
@@ -389,6 +392,7 @@ export async function createPreSpawnLease(
     cwd: init.cwd,
     sessionUuid: init.sessionUuid,
     writeDir: init.writeDir,
+    ...(init.account ? { account: init.account } : {}),
     ownerBlockId: init.ownerBlockId ?? null,
     ephemeral: init.ephemeral,
     permissionProfile: init.permissionProfile,

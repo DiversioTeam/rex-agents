@@ -3,8 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { AdapterRegistry } from "../src/adapters/registry.js";
+import type { HarnessAdapter } from "../src/adapters/types.js";
+import { runHeadlessPeer } from "../src/core/spawn.js";
 import {
+  accountCommandPrefix,
+  accountFolderEnv,
   accountShellLines,
+  processFolderEnv,
   addAccount,
   adoptAccount,
   applyAccountLaunch,
@@ -133,4 +139,91 @@ test("a note this version doesn't understand is left alone", () => {
   writeFileSync(getAccountsPath(env), JSON.stringify({ version: 2, accounts: {} }));
   assert.throws(() => addAccount("company", { usual: true }, env), /not a version 1 accounts note/);
   assert.equal(readFileSync(getAccountsPath(env), "utf8"), JSON.stringify({ version: 2, accounts: {} }));
+});
+
+/** A stand-in for Codex that answers with the folder it was told to use. */
+function echoingCodex(): AdapterRegistry {
+  const adapter: HarnessAdapter = {
+    id: "codex",
+    displayName: "Codex stand-in",
+    aliases: [],
+    testedVersions: "0.0.0",
+    capabilities: {
+      interactiveTui: true,
+      headlessExec: true,
+      structuredTranscript: "none",
+      osc7501Support: "none",
+      sameCwdDisambiguation: "none",
+      enforcesReadOnlyFlags: false,
+      enforcesSubagentFlags: false,
+      subagents: { supported: false, callerDelegationHint: "", calleeEncourageHint: "", calleeForbidHint: "" },
+    },
+    detectProcess: () => null,
+    resolveBinary: () => ({ executable: process.execPath, prefixArgs: [], source: "path" }),
+    resolveTranscript: () => ({ adapterId: "codex", status: "unavailable", confidence: "none", evidence: "none" }),
+    readTranscript: () => ({ cursor: {}, turns: [], isIdle: true, hasPendingSubagents: false }),
+    classifyScreen: () => ({ state: "ready", hasUnsentDraft: false }),
+    buildInteractiveLaunch: () => ({ command: [process.execPath, "-e", "process.exit(0)"], readOnlyEnforced: false, subagentPolicyEnforced: false }),
+    buildHeadlessExec: (opts) => ({
+      executable: process.execPath,
+      args: ["-e", "console.log('home=' + (process.env.CODEX_HOME ?? 'usual'))"],
+      cwd: opts.cwd,
+      readOnlyEnforced: false,
+      subagentPolicyEnforced: false,
+      parseOutput: (stdout, _stderr, exitCode) => ({ ok: exitCode === 0, replyMarkdown: stdout.trim() }),
+    }),
+  };
+  return new AdapterRegistry([adapter]);
+}
+
+test("a peer asked to start on an account runs with that account's folder, and only after the sign-in is checked", async () => {
+  const env = { ...process.env, ...home(), CODEX_HOME: "/the/callers/own" };
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  const run = (account?: string) => runHeadlessPeer(echoingCodex(), { harness: "codex", cwd: process.cwd(), prompt: "ping", account, env });
+
+  assert.equal((await run()).replyMarkdown, "home=/the/callers/own", "without --account nothing changes");
+  assert.equal((await run("company")).replyMarkdown, "home=usual", "the usual account clears what the caller had set");
+  await assert.rejects(run("personal"), /Nobody is signed in to codex for "personal"/);
+
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  assert.equal((await run("personal")).replyMarkdown, `home=${getAccountHome("codex", "personal", env)}`);
+
+  // Somebody signs the company account in there afterwards: nothing starts on the wrong plan.
+  signIn(env, "codex", "personal", "acct-company");
+  await assert.rejects(run("personal"), /signed in as "company".*Nothing was started/);
+  await assert.rejects(run("nobody"), /No codex account named "nobody"/);
+});
+
+test("a pane gets the account's folder in its command, and its conversations are read from there", () => {
+  const env = home();
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["claude"] }, env);
+  signIn(env, "claude", "personal", "org-personal");
+  adoptAccount("personal", ["claude"], env);
+  const folder = getAccountHome("claude", "personal", env);
+  assert.deepEqual(accountCommandPrefix(resolveAccountLaunch("claude", "personal", env)), ["/usr/bin/env", `CLAUDE_CONFIG_DIR=${folder}`]);
+  assert.deepEqual(accountCommandPrefix(resolveAccountLaunch("claude", "company", env)), ["/usr/bin/env", "-u", "CLAUDE_CONFIG_DIR"]);
+  assert.equal(accountFolderEnv("claude", "personal", env).CLAUDE_CONFIG_DIR, folder);
+  assert.equal(accountFolderEnv("claude", "company", { ...env, CLAUDE_CONFIG_DIR: "/else" }).CLAUDE_CONFIG_DIR, undefined);
+  // No account on the lease, an account that was forgotten, or a harness without accounts: nothing changes.
+  assert.equal(accountFolderEnv("claude", undefined, env), env);
+  assert.equal(accountFolderEnv("claude", "forgotten", env), env);
+  assert.equal(accountFolderEnv("agy", "personal", env), env);
+});
+
+test("a running harness says itself which folder it uses, where the system shows that", (t) => {
+  const env = { ...home(), CLAUDE_CONFIG_DIR: "/the/callers/own" };
+  if (!existsSync(`/proc/${process.pid}/environ`)) {
+    assert.equal(processFolderEnv("claude", process.pid, env), env, "nothing is guessed where it can't be read");
+    t.skip("this system doesn't show a process's environment");
+    return;
+  }
+  // This test process was started without the variable, or with one: either way it is the process's own that counts.
+  const own = readFileSync(`/proc/${process.pid}/environ`, "utf8").split("\0").find((entry) => entry.startsWith("CLAUDE_CONFIG_DIR="))?.slice("CLAUDE_CONFIG_DIR=".length);
+  assert.equal(processFolderEnv("claude", process.pid, env).CLAUDE_CONFIG_DIR, own || undefined);
+  assert.equal(processFolderEnv("claude", undefined, env), env);
+  assert.equal(processFolderEnv("claude", 2 ** 30, env), env, "a process that is gone changes nothing");
+  assert.equal(processFolderEnv("agy", process.pid, env), env);
 });

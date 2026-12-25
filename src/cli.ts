@@ -273,13 +273,16 @@ async function main(): Promise<void> {
     }
     const headless = mode === "headless" || has("--headless");
     if (headless && has("--keep")) throw new Error("--keep requires pane mode.");
+    if (has("--account") && ["--host", "--server", "-H"].some(has)) {
+      throw new Error("--account starts local peers only. Accounts are folders on this machine.");
+    }
     if (["--allow-actions", "--dangerous", "--read-only"].filter(has).length > 1) {
       throw new Error("Cannot combine --dangerous with --read-only or --allow-actions. Choose one permission option.");
     }
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
       const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--parent", "--lease-id", "--allow-privileged-target"]
-        : ["--model", "--effort", "--write-dir", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
+        : ["--model", "--effort", "--write-dir", "--account", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
     if (cmd === "spawn" && has("--split") && (has("--session") || has("--window"))) {
@@ -792,6 +795,7 @@ async function main(): Promise<void> {
             model: flags.values.get("--model"),
             effort: flags.values.get("--effort"),
             writeDir,
+            account: flags.values.get("--account"),
             permissionProfile,
             subagentPolicy: subagents,
             allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
@@ -817,6 +821,7 @@ async function main(): Promise<void> {
           model: flags.values.get("--model"),
           effort: flags.values.get("--effort"),
           writeDir,
+          account: flags.values.get("--account"),
           permissionProfile,
           subagentPolicy: subagents,
           ephemeral: !keep,
@@ -963,6 +968,7 @@ async function main(): Promise<void> {
         model: flags.values.get("--model"),
         effort: flags.values.get("--effort"),
         writeDir,
+        account: flags.values.get("--account"),
         permissionProfile,
         subagentPolicy: parseSubagentPolicy(flags.values.get("--subagents")),
         ephemeral: flags.booleans.has("--ephemeral"),
@@ -1024,6 +1030,7 @@ async function main(): Promise<void> {
         harnesses,
         effort: flags.values.get("--effort"),
         writeDir,
+        account: flags.values.get("--account"),
         prompt,
         mode,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),

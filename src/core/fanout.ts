@@ -24,6 +24,8 @@ function formatWorkerError(err: unknown, doRedact: boolean): string {
 export interface FanoutOptions {
   effort?: string;
   writeDir?: string;
+  /** Start every peer on this named account. A harness without it fails alone. */
+  account?: string;
   harnesses: readonly string[];
   prompt: string;
   mode?: "pane" | "headless";
@@ -168,6 +170,7 @@ export async function fanoutPeers(
             cwd: targetCwd,
             effort: opts.effort,
             writeDir,
+            account: opts.account,
             prompt: opts.prompt,
             permissionProfile,
             subagentPolicy: subagents,
@@ -290,6 +293,7 @@ export async function fanoutPeers(
         placement,
         effort: opts.effort,
         writeDir,
+        account: opts.account,
         permissionProfile,
         subagentPolicy: subagents,
         ephemeral: !opts.keepPanes,

@@ -1,3 +1,4 @@
+import { accountFolderEnv } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
@@ -460,7 +461,7 @@ export async function askPeer(
   opts: AskOptions,
 ): Promise<AskOutcome> {
   requirePrompt(opts.prompt);
-  const env = opts.env ?? process.env;
+  let env = opts.env ?? process.env;
   const parent = opts.parentRequestId && /^[a-f0-9]{32}$/.test(opts.parentRequestId)
     ? readRequestRecord(opts.parentRequestId, env) : null;
   if (opts.parentRequestId !== undefined && (!parent?.relay || parent.isRemoteServer || rex.server ||
@@ -516,6 +517,8 @@ export async function askPeer(
     }
   }
   const peer = resolveTargetPeer(discovery, registry, opts.target);
+  // A peer that was started on a named account keeps its conversation in that account's folder.
+  env = accountFolderEnv(peer.harness, peer.lease?.account, env);
   if (opts.leaseId && (peer.blockId !== opts.target || peer.lease?.leaseId !== opts.leaseId)) {
     throw new Error("Target does not match --lease-id.");
   }

@@ -344,6 +344,30 @@ rex-agents ask @gpu-trainer "Summarize the latest eval metrics." --host linux-gp
 
 ---
 
+### Example 8 — Company and personal accounts on one machine
+
+Name the sign-ins once. `account` never signs in, switches or deletes anything on its own.
+
+```bash
+rex-agents account add company --usual      # name what is signed in now
+rex-agents account add personal             # makes empty folders and prints how to sign in there
+rex-agents account adopt personal           # after signing in: record who that is
+rex-agents account                          # which account each harness starts on from this shell
+```
+
+Start a peer on another account, or switch the shell you are in:
+
+```bash
+rex-agents ask new:claude --account personal --headless --read-only "Review the tests"
+rex-agents spawn codex --account personal --as @side
+eval "$(rex-agents account shell)"          # once, in your shell profile: defines `acct`
+acct use personal                           # harnesses started from this shell now use it
+acct use company
+```
+
+A folder where somebody other than the recorded account is signed in is refused before anything starts. Labels are what
+screens show and are never addresses. Antigravity keeps one sign-in per machine user, so it has no accounts here.
+
 ## Supported Harnesses
 
 Run `rex-agents adapters` at any time to see which harnesses are detected on your machine:

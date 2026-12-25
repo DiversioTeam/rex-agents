@@ -358,6 +358,55 @@ export function applyAccountLaunch(launch: AccountLaunch, env: NodeJS.ProcessEnv
   return next;
 }
 
+/**
+ * The environment for reading what a peer on that account wrote. The peer already runs, so nothing is checked:
+ * this only points at the folder it was started with. An account that is no longer named changes nothing.
+ */
+export function accountFolderEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const known = ACCOUNT_HARNESSES[harness];
+  if (!account || !known) return env;
+  let profile: AccountProfile | undefined;
+  try {
+    profile = readAccounts(env).profiles[harness]?.[account];
+  } catch {
+    return env;
+  }
+  if (!profile) return env;
+  return applyAccountLaunch({ account, label: account, harness, variable: known.variable, home: profile.home }, env);
+}
+
+/**
+ * The environment for reading what a running harness wrote, from the folder that process itself was told to use.
+ * A person may have started it on another account than the caller's shell is on. Where the system doesn't show a
+ * process's environment (macOS), or the process isn't ours, this changes nothing.
+ */
+export function processFolderEnv(harness: string, pid: number | undefined, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const known = ACCOUNT_HARNESSES[harness];
+  if (!known || !pid || !Number.isInteger(pid) || pid <= 0) return env;
+  let raw: string;
+  try {
+    raw = readFileSync(`/proc/${pid}/environ`, "utf8");
+  } catch {
+    return env;
+  }
+  if (!raw) return env;
+  const told = raw.split("\0").find((entry) => entry.startsWith(`${known.variable}=`))?.slice(known.variable.length + 1).trim();
+  const next = { ...env };
+  if (told) next[known.variable] = told;
+  else delete next[known.variable];
+  return next;
+}
+
+/** The environment for a new peer on that account, after checking the sign-in. Without an account, unchanged. */
+export function accountLaunchEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return account ? applyAccountLaunch(resolveAccountLaunch(harness, account, env), env) : env;
+}
+
+/** The words that start a program with that account's folder, for a pane that inherits nothing from the caller. */
+export function accountCommandPrefix(launch: AccountLaunch): string[] {
+  return ["/usr/bin/env", ...(launch.home === null ? ["-u", launch.variable] : [`${launch.variable}=${launch.home}`])];
+}
+
 function quote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }

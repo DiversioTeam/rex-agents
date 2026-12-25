@@ -1,3 +1,4 @@
+import { accountFolderEnv, processFolderEnv } from "./accounts.js";
 import { posix as posixPath } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
@@ -231,6 +232,9 @@ export function discoverAgents(
       }
 
       const registration = isForeignHost ? null : readPaneRegistration(blk.block_id, undefined, env);
+      // A peer started on a named account keeps its conversations in that account's folder, not the caller's.
+      const started = isForeignHost ? undefined : leaseByBlock.get(blk.block_id);
+      const paneEnv = accountFolderEnv(started?.harness ?? "", started?.account, env);
 
       // Skip plain idle login shells. Shells executing a script (foreground or ancestor),
       // reporting OSC 7501 app status, or matching a live local pane registration must still
@@ -263,7 +267,7 @@ export function discoverAgents(
         statusRecords,
         resumeRecords,
         registration,
-        env,
+        env: paneEnv,
         isRemoteHost: isForeignHost,
       };
 
@@ -359,7 +363,8 @@ export function discoverAgents(
             evidence: "foreign_rex_host",
           }
         : matchedAdapter.resolveTranscript(snapshot, detected, {
-            env,
+            // Without a lease, the running program itself says which folder it uses, where the system shows that.
+            env: started?.account ? paneEnv : processFolderEnv(matchedAdapter.id, detected.harnessPid, paneEnv),
             captureScreen:
               opts.resolveScreenUuid !== false
                 ? () => rex.captureBlock(blk.block_id, { trim: true, maxChars: 4096 })
