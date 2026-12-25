@@ -16,11 +16,11 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
-import { type Seeded, type ShareReport, mendShare, seedClaudeNote, shareFolder, signInSettings } from "./sharing.js";
+import { type Seeded, type ShareReport, mendShare, seedClaudeNote, shareFolder, sharesConversations, signInSettings } from "./sharing.js";
 
 export interface AccountProfile {
   /** The folder with the sign-in. `null` is the harness's usual folder. */
@@ -31,7 +31,11 @@ export interface AccountProfile {
 
 export interface AccountsNote {
   version: 1;
-  accounts: Record<string, { label: string }>;
+  /**
+   * `takesOver`: the person said that an agent may move its own work to this account without asking, when the
+   * account it runs on is about to run out. Never set by anything but `account takeover NAME on`.
+   */
+  accounts: Record<string, { label: string; takesOver?: true }>;
   profiles: Record<string, Record<string, AccountProfile>>;
 }
 
@@ -260,7 +264,7 @@ export function readAccounts(env: NodeJS.ProcessEnv = process.env): AccountsNote
     if (!goodName(name) || plain(value) !== value) continue;
     const label = (value as { label?: unknown } | null)?.label;
     // A label that may not be shown is not shown. The account still works under its name.
-    accounts[name] = { label: goodLabel(label) ? label : name[0]!.toUpperCase() + name.slice(1) };
+    accounts[name] = { label: goodLabel(label) ? label : name[0]!.toUpperCase() + name.slice(1), ...((value as { takesOver?: unknown }).takesOver === true ? { takesOver: true as const } : {}) };
   }
   const profiles: AccountsNote["profiles"] = bare();
   for (const [harness, byName] of Object.entries(plain(note.profiles))) {
@@ -363,7 +367,11 @@ function forWriting(note: AccountsNote): Record<string, unknown> {
     const was = plain(plain(raw.accounts)[name]);
     // A label that nobody changed stays as it was written, also one that is not shown.
     const untouched = before?.labels.get(name) === value.label && "label" in was;
-    accounts[name] = untouched ? was : { ...was, label: value.label };
+    const out: Record<string, unknown> = untouched ? { ...was } : { ...was, label: value.label };
+    // Only the plain word true is a yes. Anything else that was written there is not carried along as one.
+    if (value.takesOver) out.takesOver = true;
+    else delete out.takesOver;
+    accounts[name] = out;
   }
   const profiles = bare<unknown>();
   for (const [harness, byName] of Object.entries(plain(raw.profiles))) {
@@ -818,6 +826,92 @@ function begin(harness: string, home: string, env: NodeJS.ProcessEnv): void {
 /** What the last `addAccount` with this environment brought along from the usual folders. */
 export function broughtAlong(env: NodeJS.ProcessEnv = process.env): { harness: string; seeded: Seeded | null }[] {
   return begun.get(env) ?? [];
+}
+
+/** Says whether an agent may move its own work to this account without asking. Only a person's command sets it. */
+export function setTakesOver(nameIn: string | undefined, on: boolean, env: NodeJS.ProcessEnv = process.env): void {
+  changing(env, () => {
+    const name = checkName(nameIn);
+    const note = readAccounts(env);
+    if (!note.accounts[name]) throw new Error(`No account named "${name}". Nothing was changed.`);
+    if (on) note.accounts[name]!.takesOver = true;
+    else delete note.accounts[name]!.takesOver;
+    writeAccounts(note, env);
+  });
+}
+
+export interface AccountOption {
+  harness: string;
+  account: string;
+  label: string;
+  /** The account this shell, and what it starts, is on now. */
+  here: boolean;
+  /** Its recorded sign-in is the one in its folder: a peer or a move may start there. */
+  ready: boolean;
+  /** Why not, in words. */
+  why: string | null;
+  /** It reaches the usual folder's conversations, so a conversation can move there. */
+  sharesConversations: boolean;
+  /** The person allowed agents to move their own work there without asking. */
+  takesOver: boolean;
+}
+
+export interface UnnamedSignIn {
+  harness: string;
+  folder: string;
+  /** The usual folder of the harness, or a folder of its own that has no name in the note. */
+  usual: boolean;
+}
+
+/**
+ * What can be used on this machine right now, read fresh each time: every named account per harness with whether
+ * a start there would be allowed, and sign-ins that are there and have no name yet. Nothing is kept from an
+ * earlier call, so an account that was added, signed out or removed a moment ago is as it is now.
+ */
+export function accountOptions(env: NodeJS.ProcessEnv = process.env): { accounts: AccountOption[]; unnamed: UnnamedSignIn[] } {
+  const note = readAccounts(env);
+  const accounts: AccountOption[] = [];
+  const unnamed: UnnamedSignIn[] = [];
+  for (const [harness, known] of Object.entries(ACCOUNT_HARNESSES)) {
+    const here = findProfile(harness, note, env).name;
+    const hub = usualHome(harness, env);
+    for (const [account, profile] of Object.entries(note.profiles[harness] ?? {})) {
+      if (!note.accounts[account]) continue;
+      const decision = decideLaunch(harness, { account, how: "pane" }, env);
+      const { home } = profileHome(harness, profile, env);
+      accounts.push({
+        harness,
+        account,
+        label: note.accounts[account]!.label,
+        here: here === account,
+        ready: decision.kind === "proven" && decision.launch.checked,
+        why: decision.kind === "refused" ? decision.reason.split("\n")[0]!.replace(/ Nothing was started\./, "") : decision.kind === "proven" && !decision.launch.checked ? "who is signed in there can't be checked" : null,
+        sharesConversations: sharesConversations(harness, hub, home),
+        takesOver: note.accounts[account]!.takesOver === true,
+      });
+    }
+    if (!known.checks) continue;
+    // A sign-in that is there and has no name: the usual folder, and folders where accounts are kept.
+    const named = new Set(Object.values(note.profiles[harness] ?? {}).map((profile) => real(profileHome(harness, profile, env).home)));
+    const candidates: { folder: string; usual: boolean }[] = [{ folder: hub, usual: true }];
+    try {
+      const kept = dirname(getAccountHome(harness, "x", env));
+      for (const name of readdirSync(kept)) candidates.push({ folder: join(kept, name), usual: false });
+    } catch {
+      // No folder of accounts yet.
+    }
+    for (const one of candidates) {
+      if (named.has(real(one.folder)) || isLink(one.folder)) continue;
+      let identity: string | null = null;
+      try {
+        identity = readSignIn(harness, one.folder, one.usual).identity;
+      } catch {
+        identity = null;
+      }
+      if (identity) unnamed.push({ harness, ...one });
+    }
+  }
+  return { accounts, unnamed };
 }
 
 /** What each folder of an account shares with the usual one. With `mend`, links are made (again) where that loses nothing. */

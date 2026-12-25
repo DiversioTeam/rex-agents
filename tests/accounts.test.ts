@@ -40,7 +40,7 @@ import {
 } from "../src/core/accounts.js";
 import { createPreSpawnLease, getStateRoot, listActiveLeases, readAccountBinding, updateLease, writeAccountBinding } from "../src/rex/state.js";
 import { SHARED, seedClaudeNote, shareFolder, signInSettings } from "../src/core/sharing.js";
-import { shareAccount } from "../src/core/accounts.js";
+import { accountOptions, setTakesOver, shareAccount } from "../src/core/accounts.js";
 import { readdirSync, readlinkSync } from "node:fs";
 import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server.js";
 
@@ -1788,4 +1788,83 @@ test("the MCP tools take an account the way the command line does", async () => 
   assert.match(await call("spawn_agent", { harness: "codex", account: 7 }), /account/);
   assert.match(await call("spawn_agent", { harness: "codex", as_is: "yes" }), /as_is/);
   assert.equal(reached, 0);
+});
+
+test("what can be used is read fresh each time, and a sign-in without a name is found", () => {
+  const env = { ...process.env, ...home() };
+  delete env.CLAUDE_CONFIG_DIR;
+  delete env.CODEX_HOME;
+  lived(env);
+  rmSync(join(env.HOME!, ".claude", ".credentials.json"));
+  const row = (harness: string, account: string) => accountOptions(env).accounts.find((one) => one.harness === harness && one.account === account);
+
+  // Nothing is named, and somebody is signed in to both in the usual folders: said, with nothing claimed.
+  assert.deepEqual(accountOptions(env).accounts, []);
+  assert.deepEqual(accountOptions(env).unnamed.map((one) => [one.harness, one.usual]), [["claude", true], ["codex", true]]);
+  addAccount("company", { usual: true }, env);
+  assert.deepEqual(accountOptions(env).unnamed, []);
+  assert.deepEqual([row("claude", "company")!.here, row("claude", "company")!.ready, row("claude", "company")!.sharesConversations], [true, true, true]);
+
+  // A new account is there at the next look: not ready, and why.
+  addAccount("personal", {}, env);
+  assert.equal(row("codex", "personal")!.ready, false);
+  assert.match(row("codex", "personal")!.why!, /Nobody is signed in to codex for "personal"/);
+  assert.equal(row("codex", "personal")!.sharesConversations, true);
+  // Signed in and never recorded: still not ready. Recorded: ready, at the next look.
+  signIn(env, "codex", "personal", "acct-personal");
+  assert.equal(row("codex", "personal")!.ready, false);
+  adoptAccount("personal", ["codex"], env);
+  assert.equal(row("codex", "personal")!.ready, true);
+  // Somebody else signs in there, a moment later: not ready, at the next look.
+  signIn(env, "codex", "personal", "acct-somebody");
+  assert.equal(row("codex", "personal")!.ready, false);
+  signIn(env, "codex", "personal", "acct-personal");
+  // Pi can't be checked, so it is never called ready.
+  assert.equal(row("pi", "personal")!.ready, false);
+  assert.match(row("pi", "personal")!.why!, /can't be checked/);
+  // A folder that keeps its conversations to itself says so.
+  rmSync(join(getAccountHome("codex", "personal", env), "sessions"));
+  mkdirSync(join(getAccountHome("codex", "personal", env), "sessions"));
+  assert.equal(row("codex", "personal")!.sharesConversations, false);
+
+  // A folder where accounts are kept, with a sign-in and no name, is found. An empty one is not.
+  const side = join(getAccountHome("codex", "side", env));
+  mkdirSync(side, { recursive: true });
+  assert.deepEqual(accountOptions(env).unnamed, []);
+  writeFileSync(join(side, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-side" } }));
+  assert.deepEqual(accountOptions(env).unnamed, [{ harness: "codex", folder: side, usual: false }]);
+  // Forgotten, an account is gone at the next look, and its sign-in is one without a name again.
+  removeAccount("personal", env);
+  assert.equal(row("codex", "personal"), undefined);
+  assert.ok(accountOptions(env).unnamed.some((one) => one.folder === getAccountHome("codex", "personal", env)));
+
+  // Taking over is the person's word and nothing else.
+  assert.equal(row("claude", "company")!.takesOver, false);
+  setTakesOver("company", true, env);
+  assert.equal(row("claude", "company")!.takesOver, true);
+  addAccount("holiday", { harnesses: ["codex"] }, env);
+  assert.equal(row("claude", "company")!.takesOver, true, "another change to the note must keep it");
+  assert.equal(row("codex", "holiday")!.takesOver, false);
+  setTakesOver("company", false, env);
+  assert.equal(row("claude", "company")!.takesOver, false);
+  assert.doesNotMatch(readFileSync(getAccountsPath(env), "utf8"), /takesOver/);
+  assert.throws(() => setTakesOver("nobody", true, env), /No account named "nobody"\. Nothing was changed/);
+  // Written by hand as anything but the plain word true, it is not a yes.
+  const note = JSON.parse(readFileSync(getAccountsPath(env), "utf8"));
+  note.accounts.company.takesOver = "yes";
+  writeFileSync(getAccountsPath(env), JSON.stringify(note));
+  assert.equal(row("claude", "company")!.takesOver, false);
+
+  const cli = join(process.cwd(), "dist", "src", "cli.js");
+  const run = (args: string[]) => spawnSync(process.execPath, [cli, "account", ...args], { encoding: "utf8", env: { PATH: process.env.PATH, ...home0(env) } });
+  const screen = run(["options"]);
+  assert.match(screen.stdout, /harness\s+account\s+label\s+here\s+ready\s+conversations\s+takes over/);
+  assert.match(screen.stdout, /claude\s+company\s+Company\s+yes\s+yes\s+shared\s+ask first/);
+  assert.match(screen.stdout, /Somebody is signed in to codex in .*side, and that sign-in has no name\. Name it: rex-agents account add side --harness codex, then: rex-agents account adopt side codex/);
+  assert.match(run(["takeover", "company", "on"]).stdout, /Agents may now move their own work to "company" without asking/);
+  assert.match(run(["options"]).stdout, /claude\s+company\s+Company\s+yes\s+yes\s+shared\s+yes/);
+  assert.equal(JSON.parse(run(["options", "--json"]).stdout).accounts.find((one: { harness: string; account: string }) => one.harness === "claude" && one.account === "company").takesOver, true);
+  assert.equal(run(["takeover", "company", "maybe"]).status, 1);
+  assert.equal(run(["takeover", "company"]).status, 1);
+  assert.match(run(["takeover", "company", "off"]).stdout, /Agents ask before moving anything to "company" again/);
 });

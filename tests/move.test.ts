@@ -7,7 +7,8 @@ import test, { after } from "node:test";
 import { extractResumeUuidFromCommand } from "../src/adapters/claude.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import { addAccount, adoptAccount, getAccountHome } from "../src/core/accounts.js";
-import { conversationCwd, moveToAccount } from "../src/core/move.js";
+import { conversationCwd, moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "../src/core/move.js";
+import { setTakesOver } from "../src/core/accounts.js";
 import type { NewPaneResult, RexBlockModes, RexBlockProcess, RexBlockSummary, RexClient, RexResumeRecord, RexSessionInspect, RexSessionSummary, RexWhoami, RexWindowSummary } from "../src/rex/client.js";
 import type { Osc7501Record } from "../src/rex/osc.js";
 import { createPreSpawnLease, getProcessStartSignature, listPaneAliases, readAccountBinding, registerPaneSession, setPaneAlias, updateLease, writeAccountBinding } from "../src/rex/state.js";
@@ -44,7 +45,15 @@ class FakeRex {
   getBlockTitle(): string { return ""; }
   getBlockModes(): RexBlockModes { return { screen: "primary" } as RexBlockModes; }
   captureBlock(blockId: string): string { return this.screens.get(blockId) ?? ""; }
-  submitText(): void {}
+  typed: { block: string; text: string }[] = [];
+  /** What a pane does with a paste: it shows it in its input, and takes it when Enter is allowed. */
+  async submitText(block: string, text: string, delivery: { confirmPaste: () => Promise<void> }): Promise<void> {
+    const before = this.screens.get(block) ?? "";
+    this.screens.set(block, before.replace(/❯ \n$/, `❯ ${text}\n`));
+    await delivery.confirmPaste();
+    this.screens.set(block, before);
+    this.typed.push({ block, text });
+  }
   openWindow(opts: { command: string[]; name?: string; cwd?: string }): NewPaneResult {
     const block = `block:new${this.opened.length + 1}`;
     this.opened.push({ command: opts.command, name: opts.name, cwd: opts.cwd });
@@ -351,4 +360,114 @@ test("the command takes a pane and an account, and nothing it doesn't know", () 
   const help = spawnSync(process.execPath, [cli, "help", "account"], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir } });
   assert.match(help.stdout, /move TARGET NAME: continue a Claude or Codex conversation on another account/);
   assert.match(help.stdout, /share NAME: says what each folder shares/);
+});
+
+test("an agent moves its own conversation only where the person allowed it, and only once it rests", async (t) => {
+  const own = async () => {
+    const w = await world();
+    // The pane that asks is the pane that moves.
+    w.env.REX_BLOCK = "block:work";
+    return w;
+  };
+  // A stand-in for the command the waiter is started with: it writes down what it was given.
+  const recorder = (dir: string) => {
+    const file = join(dir, "waiter.mjs");
+    writeFileSync(file, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(join(dir, "waiter.json"))}, JSON.stringify({ argv: process.argv.slice(2), block: process.env.REX_BLOCK ?? null, home: process.env.HOME }));`);
+    return file;
+  };
+
+  await t.test("not without the person's word", async () => {
+    const w = await own();
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }),
+      /"personal" is not marked as an account that takes over, so an agent may not move itself there on its own\. Ask the user\. They allow it once with: rex-agents account takeover personal on\. Nothing was changed/);
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "holiday", cli: recorder(w.env.HOME!), env: w.env }), /No account named "holiday"/);
+    assert.equal(existsSync(join(w.env.HOME!, "waiter.json")), false);
+    assert.equal(readMoveStatus("block:work", w.env), null);
+  });
+
+  await t.test("what can never work is said at once, not by the waiter", async () => {
+    const w = await own();
+    setTakesOver("personal", true, w.env);
+    setTakesOver("company", true, w.env);
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "company", cli: recorder(w.env.HOME!), env: w.env }), /already on "company"/);
+    writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }), /not as the one recorded\. Nothing was changed/);
+    assert.equal(existsSync(join(w.env.HOME!, "waiter.json")), false);
+  });
+
+  await t.test("allowed, it leaves a waiter behind that is nobody's pane", async () => {
+    const w = await own();
+    setTakesOver("personal", true, w.env);
+    // The agent asks while it works: that is no reason to refuse, the waiter waits.
+    w.fake.statuses.set("block:work", [{ state: "working", app: "claude-code", owner: { pid: process.pid } }] as Osc7501Record[]);
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", then: "Go on with the webhook tests.", waitSeconds: 600, cli: recorder(w.env.HOME!), env: w.env });
+    assert.equal(queued.blockId, "block:work");
+    assert.equal(queued.waitSeconds, 600);
+    assert.equal(readMoveStatus("block:work", w.env)!.state, "waiting");
+    const record = join(w.env.HOME!, "waiter.json");
+    for (let i = 0; i < 100 && !existsSync(record); i++) await new Promise((done) => setTimeout(done, 50));
+    const seen = JSON.parse(readFileSync(record, "utf8")) as { argv: string[]; block: string | null; home: string };
+    assert.deepEqual(seen.argv.slice(0, 7), ["account", "move", "block:work", "personal", "--waiter", "--wait", "600"]);
+    assert.equal(seen.argv[7], "--then-file");
+    assert.equal(readFileSync(seen.argv[8]!, "utf8"), "Go on with the webhook tests.");
+    assert.equal(seen.block, null, "the waiter must not take the pane for its caller");
+    assert.equal(seen.home, w.env.HOME);
+    assert.equal(w.fake.opened.length, 0, "asking opens nothing");
+  });
+
+  await t.test("the waiter moves it when the pane has rested, and tells the new tab what to go on with", async () => {
+    const w = await own();
+    w.fake.statuses.set("block:work", [{ state: "working", app: "claude-code", owner: { pid: process.pid } }] as Osc7501Record[]);
+    setTimeout(() => w.fake.statuses.set("block:work", [{ state: "idle", app: "claude-code", owner: { pid: process.pid } }] as Osc7501Record[]), 400);
+    delete w.env.REX_BLOCK;
+    const moved = await waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 30, pollMs: 60, settleMs: 20, then: "Go on with the webhook tests.", env: w.env });
+    assert.equal(moved.to.blockId, "block:new1");
+    assert.equal(moved.oldPane, "left_open");
+    assert.equal(moved.told, true);
+    assert.deepEqual(w.fake.typed, [{ block: "block:new1", text: "Go on with the webhook tests." }]);
+    assert.equal(w.fake.opened.length, 1);
+    const status = readMoveStatus("block:work", w.env)!;
+    assert.equal(status.state, "moved");
+    assert.equal(status.to, "block:new1");
+  });
+
+  await t.test("a pane that never rests is not moved, and that is written down", async () => {
+    const w = await own();
+    w.fake.statuses.set("block:work", [{ state: "working", app: "claude-code", owner: { pid: process.pid } }] as Osc7501Record[]);
+    delete w.env.REX_BLOCK;
+    await assert.rejects(waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 0.4, pollMs: 60, env: w.env }), /did not come to rest/);
+    assert.equal(w.fake.opened.length, 0);
+    assert.equal(readMoveStatus("block:work", w.env)!.state, "gave_up");
+  });
+
+  await t.test("quiet for one look is not rest: something said in between starts the wait again", async () => {
+    const w = await own();
+    delete w.env.REX_BLOCK;
+    let said = 0;
+    const talking = setInterval(() => {
+      if (said++ < 4) appendFileSync(w.talk, JSON.stringify({ type: "user", message: { role: "user", content: `more ${said}` } }) + "\n");
+    }, 50);
+    t.after(() => clearInterval(talking));
+    const started = Date.now();
+    await waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 30, pollMs: 80, settleMs: 20, env: w.env });
+    assert.ok(Date.now() - started >= 200, "it moved while the conversation was still being written");
+    assert.match(readFileSync(w.talk, "utf8"), /more 4/);
+  });
+
+  await t.test("what goes wrong for good while it waits stops the waiter, in words", async () => {
+    const w = await own();
+    delete w.env.REX_BLOCK;
+    writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
+    await assert.rejects(waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 30, pollMs: 40, settleMs: 20, env: w.env }), /not as the one recorded/);
+    assert.equal(w.fake.opened.length, 0);
+    const status = readMoveStatus("block:work", w.env)!;
+    assert.equal(status.state, "failed");
+    assert.match(String(status.why), /not as the one recorded/);
+  });
+
+  await t.test("by name, one's own pane is still refused", async () => {
+    const w = await own();
+    await assert.rejects(moveToAccount(w.rex, w.registry, { target: "block:work", account: "personal", env: w.env }), /own pane/);
+    assert.equal(w.fake.opened.length, 0);
+  });
 });

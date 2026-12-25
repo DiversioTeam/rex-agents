@@ -6,13 +6,15 @@
  * it was copied from is never written by two programs, and stays as the way back.
  */
 
-import { closeSync, openSync, readSync, statSync } from "node:fs";
-import { basename, dirname, sep } from "node:path";
+import { spawn } from "node:child_process";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, sep } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
-import { listPaneAliases, readAccountBinding, setPaneAlias } from "../rex/state.js";
-import { ACCOUNT_HARNESSES, decideLaunch, processFolderEnv, shellAccount, usualFolder } from "./accounts.js";
+import { getStateRoot, listPaneAliases, readAccountBinding, setPaneAlias } from "../rex/state.js";
+import { ACCOUNT_HARNESSES, decideLaunch, processFolderEnv, readAccounts, shellAccount, usualFolder } from "./accounts.js";
+import { confirmPaste } from "./paste.js";
 import { discoverAgents, resolveTargetPeer, type DiscoveredAgentPane } from "./discovery.js";
 import { CONVERSATIONS, sharesConversations } from "./sharing.js";
 import { closeLeasedPanes, openPeerPaneInRex, waitForOpenedPeerPane } from "./spawn.js";
@@ -31,8 +33,16 @@ export interface MoveOptions {
   bootTimeoutMs?: number;
   /** How long the new pane has to stay up before anything else is touched. */
   settleMs?: number;
+  /**
+   * The target is a block that may be the caller's own pane: an agent moving its own conversation. It is named by
+   * its block, never by a label.
+   */
+  self?: boolean;
   env?: NodeJS.ProcessEnv;
 }
+
+/** A move that can't happen at this moment and may a moment later: the pane works, or changed while the copy opened. */
+export class NotNow extends Error {}
 
 export interface MoveResult {
   harness: string;
@@ -115,6 +125,13 @@ function accountOf(peer: DiscoveredAgentPane, env: NodeJS.ProcessEnv): string | 
 }
 
 function find(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions, env: NodeJS.ProcessEnv): DiscoveredAgentPane {
+  if (opts.self) {
+    // One's own pane is never found by a name, and never out of reach of its own folder.
+    const own = discoverAgents(rex, registry, { sessionId: "all", allowCrossRepo: true, includeSelf: true, resolveScreenUuid: true, env })
+      .agents.find((one) => one.blockId === opts.target);
+    if (!own) throw new Error(`No agent runs in ${opts.target}. Nothing was changed.`);
+    return own;
+  }
   const discovery = discoverAgents(rex, registry, {
     sessionId: "all",
     allowCrossRepo: opts.allowCrossRepo ?? false,
@@ -127,15 +144,12 @@ function find(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions, env:
   return resolveTargetPeer(discovery, registry, opts.target);
 }
 
-export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions): Promise<MoveResult> {
-  const env = opts.env ?? process.env;
-  if (rex.server) throw new Error("account move works on this machine only. Accounts are folders on this machine. Nothing was changed.");
+/** What a move needs to know, and every reason it can never happen. Whether the pane is quiet is not asked here. */
+function check(peer: DiscoveredAgentPane, account: string, env: NodeJS.ProcessEnv) {
+  const opts = { account };
   const stop = (why: string): never => {
     throw new Error(`${why} Nothing was changed.`);
   };
-
-  // 1. Everything is checked before anything opens.
-  const peer = find(rex, registry, opts, env);
   const harness = peer.harness;
   const known = ACCOUNT_HARNESSES[harness];
   if (!known || !CAN_FORK.has(harness)) stop(`A ${peer.displayName} conversation can't be moved to another account: only Claude and Codex can start as a copy of a conversation.`);
@@ -173,8 +187,18 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
   if (harness === "claude" && started && basename(dirname(file)) !== started.replace(/[^a-zA-Z0-9]/g, "-")) {
     stop("That conversation's own record of its folder doesn't match where it is kept, so Claude would not find it.");
   }
+  return { harness, launch, before, conversation, file, cwd: cwd! };
+}
+
+export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions): Promise<MoveResult> {
+  const env = opts.env ?? process.env;
+  if (rex.server) throw new Error("account move works on this machine only. Accounts are folders on this machine. Nothing was changed.");
+
+  // 1. Everything is checked before anything opens.
+  const peer = find(rex, registry, opts, env);
+  const { harness, before, conversation, file, cwd } = check(peer, opts.account, env);
   const busy = quiet(rex, registry, peer);
-  if (busy) stop(`That pane can't be moved now: ${busy}. Move it when it waits for a prompt with nothing typed.`);
+  if (busy) throw new NotNow(`That pane can't be moved now: ${busy}. Move it when it waits for a prompt with nothing typed. Nothing was changed.`);
   const seenAt = stamp(file);
 
   // 2. The new pane, on the other account, as a copy of the conversation. A pane a person started in a mode of
@@ -182,7 +206,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
   const profile: PermissionProfile = peer.lease?.permissionProfile ?? "default";
   const opened = await openPeerPaneInRex(rex, registry, {
     harness,
-    cwd: cwd!,
+    cwd,
     account: opts.account,
     forkOf: conversation,
     placement: { kind: "window", name: peer.windowLabel || undefined, sessionId: peer.sessionId },
@@ -194,7 +218,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     bootTimeoutMs: opts.bootTimeoutMs,
     env,
   });
-  const undo = async (why: string): Promise<never> => {
+  const undo = async (why: string, later = false): Promise<never> => {
     let left = "";
     try {
       const closed = await closeLeasedPanes(rex, { blockIds: [opened.blockId], includeNeedsHuman: true, registry, env });
@@ -202,7 +226,8 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     } catch {
       left = ` The new pane ${opened.blockId} could not be closed: close it yourself.`;
     }
-    throw new Error(`${why} The pane it was moving from was not touched, and its conversation is as it was.${left}`);
+    const said = `${why} The pane it was moving from was not touched, and its conversation is as it was.${left}`;
+    throw later ? new NotNow(said) : new Error(said);
   };
   let spawned;
   try {
@@ -230,7 +255,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
       : stamp(file) !== seenAt
         ? "something was said there while the copy was opening"
         : quiet(rex, registry, again);
-  if (changed) return undo(`The pane it was moving from changed meanwhile: ${changed}. The copy would not have all of it.`);
+  if (changed) return undo(`The pane it was moving from changed meanwhile: ${changed}. The copy would not have all of it.`, true);
 
   // 4. Only now: its names go to the new pane, and a pane rex-agents started is closed.
   const aliases: string[] = [];
@@ -257,4 +282,141 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     result.oldPaneNote = err instanceof Error ? err.message : String(err);
   }
   return result;
+}
+
+/** Types a prompt into a pane as a person would, and presses Enter only when all of it is seen there. */
+export async function tellPane(rex: RexClient, registry: AdapterRegistry, pane: { blockId: string; sessionId: string; harness: string }, text: string): Promise<void> {
+  const adapter = registry.get(pane.harness)!;
+  const limit = Math.min(262_144, Math.max(6000, text.length * 2 + 4096));
+  const capture = () => rex.captureBlock(pane.blockId, { trim: true, maxChars: limit });
+  const before = capture();
+  await rex.submitText(pane.blockId, text, {
+    sessionId: pane.sessionId,
+    confirmPaste: () => confirmPaste({ harness: pane.harness, parseComposer: adapter.readComposer?.bind(adapter), text, before, capture, recheck: capture }),
+  });
+}
+
+export interface QueuedMove {
+  blockId: string;
+  account: string;
+  /** Where the waiter says what became of it. */
+  status: string;
+  waitSeconds: number;
+}
+
+function movesDir(env: NodeJS.ProcessEnv): string {
+  const dir = join(getStateRoot(env), "moves");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function statusPath(blockId: string, env: NodeJS.ProcessEnv): string {
+  return join(movesDir(env), `${blockId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+}
+
+export function writeMoveStatus(blockId: string, status: Record<string, unknown>, env: NodeJS.ProcessEnv): void {
+  writeFileSync(statusPath(blockId, env), JSON.stringify({ blockId, ...status, at: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
+}
+
+export function readMoveStatus(blockId: string, env: NodeJS.ProcessEnv = process.env): Record<string, unknown> | null {
+  try {
+    return JSON.parse(readFileSync(statusPath(blockId, env), "utf8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * An agent moving its own conversation. It can't move while it works, and it works while it asks. So this checks
+ * what can be checked now, then leaves a waiter behind that moves the conversation once the pane waits for a
+ * prompt with nothing typed. Only to an account the person marked as one that takes over.
+ */
+export function queueSelfMove(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opts: { account: string; then?: string; waitSeconds?: number; cli: string; env?: NodeJS.ProcessEnv },
+): QueuedMove {
+  const env = opts.env ?? process.env;
+  if (rex.server) throw new Error("account move works on this machine only. Accounts are folders on this machine. Nothing was changed.");
+  const blockId = env.REX_BLOCK?.trim() || rex.whoami().block_id;
+  if (!blockId) throw new Error("This is not a Rex pane, so there is no conversation of its own to move. Nothing was changed.");
+  if (readAccounts(env).accounts[opts.account]?.takesOver !== true) {
+    const known = Boolean(readAccounts(env).accounts[opts.account]);
+    throw new Error(
+      known
+        ? `"${opts.account}" is not marked as an account that takes over, so an agent may not move itself there on its own. Ask the user. They allow it once with: rex-agents account takeover ${opts.account} on. Nothing was changed.`
+        : `No account named "${opts.account}". Nothing was changed.`,
+    );
+  }
+  // Everything that does not depend on the pane being quiet is checked now, so a move that can never happen is
+  // refused in words here and not an hour later in a file.
+  const peer = find(rex, registry, { target: blockId, account: opts.account, self: true }, env);
+  check(peer, opts.account, env);
+  const waitSeconds = Math.max(30, Math.min(opts.waitSeconds ?? 1800, 6 * 3600));
+  const dir = movesDir(env);
+  const safe = blockId.replace(/[^A-Za-z0-9._-]/g, "_");
+  const args = [opts.cli, "account", "move", blockId, opts.account, "--waiter", "--wait", String(waitSeconds)];
+  if (opts.then?.trim()) {
+    const file = join(dir, `${safe}.then.txt`);
+    writeFileSync(file, opts.then, { mode: 0o600 });
+    args.push("--then-file", file);
+  }
+  writeMoveStatus(blockId, { state: "waiting", account: opts.account }, env);
+  // The waiter is nobody's pane: it must not take this pane for its caller, and it outlives this command.
+  const waiterEnv = { ...env };
+  for (const name of ["REX_BLOCK", "REX_WINDOW", "REX_AGENTS_DEPTH", "REX_AGENTS_CHAIN"]) delete waiterEnv[name];
+  const log = openSync(join(dir, `${safe}.log`), "a", 0o600);
+  const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", log, log], env: waiterEnv, cwd: "/" });
+  child.unref();
+  closeSync(log);
+  return { blockId, account: opts.account, status: statusPath(blockId, env), waitSeconds };
+}
+
+/**
+ * The waiter's work: try the move until the pane is quiet, twice in a row with nothing said in between, or until
+ * the time is up. Then, if asked, tell the new pane what to go on with.
+ */
+export async function waitAndMove(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  opts: MoveOptions & { waitSeconds: number; then?: string; pollMs?: number },
+): Promise<MoveResult & { told?: boolean; toldNote?: string }> {
+  const env = opts.env ?? process.env;
+  const deadline = Date.now() + opts.waitSeconds * 1000;
+  const poll = opts.pollMs ?? 2000;
+  let last = "";
+  for (;;) {
+    try {
+      // Quiet once is the end of a step, not of a turn: it has to be quiet twice with nothing said in between.
+      const peer = find(rex, registry, { ...opts, self: true }, env);
+      const calm = quiet(rex, registry, peer) === null ? `${peer.harnessPid}:${stamp(peer.transcript.path ?? "")}` : "";
+      if (calm && calm === last) {
+        const moved: MoveResult & { told?: boolean; toldNote?: string } = await moveToAccount(rex, registry, { ...opts, self: true });
+        if (opts.then?.trim()) {
+          try {
+            await tellPane(rex, registry, { blockId: moved.to.blockId, sessionId: peer.sessionId, harness: moved.harness }, opts.then);
+            moved.told = true;
+          } catch (err) {
+            moved.told = false;
+            moved.toldNote = err instanceof Error ? err.message : String(err);
+          }
+        }
+        writeMoveStatus(opts.target, { state: "moved", account: opts.account, to: moved.to.blockId, told: moved.told ?? null, note: moved.toldNote ?? null }, env);
+        return moved;
+      }
+      last = calm;
+    } catch (err) {
+      if (!(err instanceof NotNow)) {
+        writeMoveStatus(opts.target, { state: "failed", account: opts.account, why: err instanceof Error ? err.message : String(err) }, env);
+        throw err;
+      }
+      last = "";
+    }
+    if (Date.now() + poll > deadline) {
+      const why = `The pane did not come to rest within ${Math.round(opts.waitSeconds / 60)} minutes, so nothing was moved.`;
+      writeMoveStatus(opts.target, { state: "gave_up", account: opts.account, why }, env);
+      throw new Error(why);
+    }
+    await new Promise((done) => setTimeout(done, poll));
+  }
 }

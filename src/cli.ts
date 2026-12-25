@@ -4,7 +4,9 @@ import {
   accountShellLines,
   addAccount,
   adoptAccount,
+  accountOptions,
   broughtAlong,
+  setTakesOver,
   shareAccount,
   leftBehind,
   listProfiles,
@@ -18,13 +20,14 @@ import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/helpers.js";
 import { AdapterRegistry, checkAdapterFile } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
 import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
-import { moveToAccount } from "./core/move.js";
+import { moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "./core/move.js";
 import { fanoutPeers } from "./core/fanout.js";
 import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
@@ -78,6 +81,8 @@ const VALUE_FLAGS = new Set([
   "--alias",
   "--account",
   "--label",
+  "--then",
+  "--then-file",
 ]);
 
 const HYPHEN_VALUE_FLAGS = new Set(["--search"]);
@@ -294,7 +299,7 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   const harnesses = [...(flags.values.get("--harness")?.split(",") ?? []), ...flags.positionals.slice(2)].map((h) => h.trim()).filter(Boolean);
   const say = (value: unknown, plain: string) => console.log(jsonOut ? JSON.stringify(value, null, 2) : plain);
   // An option that a command doesn't take is refused. Ignoring one makes a command do more than was asked.
-  const takes: Record<string, readonly string[]> = { which: ["--harness"], list: ["--harness"], ls: ["--harness"], add: ["--harness", "--label", "--usual"], adopt: ["--harness"], env: ["--harness"], share: ["--harness"] };
+  const takes: Record<string, readonly string[]> = { which: ["--harness"], list: ["--harness"], ls: ["--harness"], add: ["--harness", "--label", "--usual"], adopt: ["--harness"], env: ["--harness"], share: ["--harness"], options: ["--harness"] };
   const given = [...["--harness", "--label"].filter((flag) => flags.values.has(flag)), ...(flags.booleans.has("--usual") ? ["--usual"] : [])];
   const refused = given.find((flag) => !(takes[sub] ?? []).includes(flag));
   if (refused) throw new Error(`account ${sub} doesn't take ${refused}. Nothing was changed.`);
@@ -403,6 +408,33 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   }
   if (sub === "shell") {
     say({ function: ACCOUNT_SHELL_FUNCTION }, ACCOUNT_SHELL_FUNCTION);
+    return;
+  }
+  if (sub === "options") {
+    const { accounts, unnamed } = accountOptions();
+    const shown = harnesses.length ? accounts.filter((row) => harnesses.includes(row.harness)) : accounts;
+    const rows = [["harness", "account", "label", "here", "ready", "conversations", "takes over"],
+      ...shown.map((row) => [row.harness, row.account, row.label, row.here ? "yes" : "", row.ready ? "yes" : "NO", row.sharesConversations ? "shared" : "its own", row.takesOver ? "yes" : "ask first"])];
+    const width = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
+    const table = rows.map((row) => row.map((cell, column) => cell.padEnd(width[column]!)).join("  ").trimEnd()).join("\n");
+    const why = shown.filter((row) => !row.ready && row.why).map((row) => `${row.harness} ${row.account}: ${row.why}`);
+    const loose = (harnesses.length ? unnamed.filter((row) => harnesses.includes(row.harness)) : unnamed).map((row) =>
+      row.usual
+        ? `Somebody is signed in to ${row.harness} in its usual folder, and that sign-in has no name. Name it: rex-agents account add NAME --usual --harness ${row.harness}`
+        : `Somebody is signed in to ${row.harness} in ${row.folder}, and that sign-in has no name. Name it: rex-agents account add ${basename(row.folder)} --harness ${row.harness}, then: rex-agents account adopt ${basename(row.folder)} ${row.harness}`);
+    say({ accounts: shown, unnamed }, shown.length || loose.length
+      ? [shown.length ? table : "No accounts are named yet.", ...(why.length ? ["", ...why] : []), ...(loose.length ? ["", ...loose] : []),
+        "", "ready: its recorded sign-in is the one in its folder. takes over: you allowed agents to move their own work there without asking."].join("\n")
+      : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    return;
+  }
+  if (sub === "takeover") {
+    const word = flags.positionals[2];
+    if (!name || (word !== "on" && word !== "off") || flags.positionals.length > 3) throw new Error("account takeover takes a name and on or off: rex-agents account takeover NAME on. Nothing was changed.");
+    setTakesOver(name, word === "on");
+    say({ account: name, takesOver: word === "on" }, word === "on"
+      ? `Agents may now move their own work to "${name}" without asking, when the account they run on is running out. Take it back with: rex-agents account takeover ${name} off`
+      : `Agents ask before moving anything to "${name}" again.`);
     return;
   }
   if (sub === "share") {
@@ -754,9 +786,39 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "account" && flags.positionals[0] === "move") {
-      const [, target, name, ...more] = flags.positionals;
       const stray = ["--harness", "--label"].find((flag) => flags.values.has(flag)) ?? (flags.booleans.has("--usual") ? "--usual" : undefined);
       if (stray) throw new Error(`account move doesn't take ${stray}. Nothing was changed.`);
+      const thenFile = flags.values.get("--then-file");
+      const then = flags.values.get("--then") ?? (thenFile ? readFileSync(thenFile, "utf8") : undefined);
+      if (flags.booleans.has("--status")) {
+        const block = flags.positionals[1] ?? process.env.REX_BLOCK?.trim() ?? getRex().whoami().block_id;
+        const status = block ? readMoveStatus(block) : null;
+        console.log(jsonOut ? JSON.stringify(status, null, 2) : !status ? "No move of its own was asked for in this pane."
+          : status.state === "waiting" ? `Waiting for this pane to come to rest, then its conversation moves to "${String(status.account)}".`
+          : status.state === "moved" ? `Moved to "${String(status.account)}" in ${String(status.to)}.${status.told === false ? ` What to go on with could not be typed there: ${String(status.note)}` : ""}`
+          : `Not moved: ${String(status.why)}`);
+        return;
+      }
+      if (flags.booleans.has("--self")) {
+        const [, account, ...extra] = flags.positionals;
+        if (!account || extra.length > 0) throw new Error("account move --self takes the account: rex-agents account move --self NAME [--then TEXT]. Nothing was changed.");
+        const queued = queueSelfMove(getRex(), registry, { account, then, waitSeconds: flags.values.has("--wait") ? Number(flags.values.get("--wait")) : undefined, cli: fileURLToPath(import.meta.url) });
+        console.log(jsonOut ? JSON.stringify(queued, null, 2) : [
+          `Checked. This conversation moves to "${queued.account}" as soon as this pane waits for a prompt with nothing typed${then?.trim() ? ", and the new tab is told what to go on with" : ""}.`,
+          "End your turn now: nothing moves while you work. Stop or finish background work first, it does not move along.",
+          `It gives up after ${Math.round(queued.waitSeconds / 60)} minutes. How it went: rex-agents account move --status`,
+        ].join("\n"));
+        return;
+      }
+      if (flags.booleans.has("--waiter")) {
+        const [, block, account] = flags.positionals;
+        if (!block || !account) throw new Error("account move --waiter takes the block and the account.");
+        const done = await waitAndMove(getRex(), registry, { target: block, account, self: true, waitSeconds: Number(flags.values.get("--wait") ?? 1800), then });
+        console.log(JSON.stringify(done));
+        return;
+      }
+      if (then !== undefined) throw new Error("--then goes with --self. Nothing was changed.");
+      const [, target, name, ...more] = flags.positionals;
       if (!target || !name || more.length > 0) {
         throw new Error("account move takes the pane and the account: rex-agents account move TARGET NAME. Nothing was changed.");
       }
