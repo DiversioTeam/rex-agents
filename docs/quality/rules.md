@@ -38,3 +38,4 @@ The [live gate](gates.md) checks the installed harnesses against the real server
 | DOC-2 | The inventory keeps unique stable IDs and covers the public commands. | docs deletes a command name and duplicates an existing feature ID. |
 | SESSION-6 | Read an earlier complete answer even after the peer starts another turn. | orchestration shows a later approval, running turn and draft, then substitutes a PID, mismatched end marker or nested multiplexer. |
 | PASTE-5 | A padded OpenCode viewport retains approval and busy states. | adapters appends 20 blank or 25 whitespace-only rows after each indicator. |
+| SESSION-7 | A parent request fixes the repository for child delivery. | orchestration starts a child from another Git checkout and checks that no message is sent. |

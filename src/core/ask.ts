@@ -485,13 +485,19 @@ export async function askPeer(
     );
   }
 
+  // A recipient can invoke the CLI from another checkout. Its shell cwd
+  // must not move the boundary inherited from the delivered parent.
+  const parentRepo = parent?.targetCwd ? resolveRepoScope(parent.targetCwd) : undefined;
+  if (parent && (!parentRepo || !isWithinRepoScope(parentRepo, resolveRepoScope(process.cwd())))) {
+    throw new Error("Parent consultation must stay in the recipient's repository.");
+  }
   const alias = opts.target.trim().replace(/^@/, "").toLowerCase();
   const discovery = discoverAgents(rex, registry, {
     sessionId: opts.sessionId ?? "all",
     cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,
     allowSiblingWorktrees: false,
-    siblingAlias: alias,
+    siblingAlias: parent ? undefined : alias,
     pinnedLease: opts.leaseId ? { blockId: opts.target, leaseId: opts.leaseId } : undefined,
     includeSelf: true,
     resolveScreenUuid: true,
@@ -610,9 +616,9 @@ export async function askPeer(
         cwdFilter: opts.cwdFilter,
         allowCrossRepo: opts.allowCrossRepo,
         pin: opts.leaseId ? { leaseId: opts.leaseId, instanceId: discovery.serverInstanceId } : undefined,
-        sibling: !opts.allowCrossRepo && !isEffectivelyRemote && !peer.withinCallerRepo && peer.withinCallerWorktrees
+        sibling: !parent && !opts.allowCrossRepo && !isEffectivelyRemote && !peer.withinCallerRepo && peer.withinCallerWorktrees
           ? { alias, instanceId: discovery.serverInstanceId } : undefined,
-        callerRepo: discovery.callerRepo,
+        callerRepo: parentRepo ?? discovery.callerRepo,
         env,
       });
     };

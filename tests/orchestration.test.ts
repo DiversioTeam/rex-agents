@@ -1299,3 +1299,24 @@ test("SESSION-6 resume a framed answer despite a later approval, running turn or
     assert.equal(fake.screens.get(target), screen);
   }
 });
+
+test("SESSION-7 a child cannot change repository by starting in another directory", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const e = env("block:a");
+  // The outer caller deliberately selected a different repository. The recipient
+  // runs its child CLI back in the first checkout, where C would be discoverable.
+  const other = join(e.REX_AGENTS_STATE_DIR, "other");
+  mkdirSync(other);
+  execFileSync("git", ["init", "-q", other]);
+  add("claude", "block:a", process.cwd());
+  add("codex", "block:b", other);
+  add("aider", "block:c", process.cwd());
+  const first = await askPeer(fake, registry, { target: "block:b", prompt: "consult", env: e,
+    noWait: true, allowCrossRepo: true, maxDepth: 2 });
+  assert.equal(first.status, "delivered");
+  let sent = false;
+  fake.onSubmit = () => { sent = true; };
+  await assert.rejects(askPeer(fake, registry, { target: "block:c", prompt: "hello", env: env("block:b"),
+    noWait: true, parentRequestId: first.requestId }), /parent.*repository/i);
+  assert.equal(sent, false);
+});
