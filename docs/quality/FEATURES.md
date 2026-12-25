@@ -53,3 +53,13 @@ The product surfaces are the text stream, JSON stream, stderr and exit code. The
 | Wait and result | Unknown ID, delivered, running, blocked before or after delivery, timed out, completed, failed | Read saved result, resume a delivered ID after reconnect, preserve an uncertain paste |
 | Fanout | No selection, one or many workers, long response, progress, early exit, mixed failure, complete, kept panes | Unsupported flags, blocked worker, ownership checked on cleanup |
 | MCP and Pi | Config, initialization, tool listing, malformed frame, tool error, EOF, reload, silent RPC | Stdio client, scoped output tool, denied path, replaced directory |
+
+## Follow-up checks
+
+| ID | Action and implementation | Observable states | Checks |
+| --- | --- | --- | --- |
+| F026 | Verify a release tree and tap update in docs/runbooks/release.md and scripts/update-tap.sh | Uncached head, squash merge, wrong tree, renamed default branch, unchanged or divergent formula | release |
+| F027 | Recover a failed live gate in tests/live-cleanup.ts | Closed, already gone, skipped, disconnected, malformed reply, private state retained | live-safety |
+| F006, F007, F011 | Pick an alias or session, recover after startup or headless failure | Repeated prefix, quoted host, local and remote hints, absent or untrusted session ID | orchestration, peer-requests, launch-cli |
+| F016, F017 | Select a launch mode and restricted Pi profile | Empty argument, conflicting permissions, old and compatible controls, disabled subagents | launch-cli |
+| F009, F020 | Verify the editor and recover a delayed reply | Quoted history, multiline draft, wide model footer, later tool foreground, original process restored | adapters, rex-delivery, orchestration |

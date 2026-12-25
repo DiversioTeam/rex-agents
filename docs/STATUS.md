@@ -31,6 +31,8 @@
 
 ## Built but not verified for real
 
+- The additional cases for #22, #25, #26, #27 and #32 are under review. Release rehearsals use isolated Git remotes. No package, tap or tag will be published by these checks.
+
 - All 36 ordered built-in combinations passed simulated routing and out-of-order reply tests. The full matrix has not run against authenticated providers. The latest Pi, OpenCode and Aider terminal exercises used a local stand-in for the provider.
 - Cross-machine delivery and arbitrary third-party adapter editors.
 - Empty Antigravity response handling and Pi reload ordering use controlled fixtures.
