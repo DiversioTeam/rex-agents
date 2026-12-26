@@ -2730,3 +2730,73 @@ test("what the fifth review's second reader found in sharing stays found", async
     assert.deepEqual(codexMachineSettings(dir), [`forced_login_method in ${join(dir, "managed_config.toml")}`, `openai_base_url in ${join(dir, "managed_config.toml")}`]);
   });
 });
+
+test("the answer about Codex's hooks goes along to an account's folder", async (t) => {
+  const { carryCodexHooks } = await import("../src/core/sharing.js");
+  const folders = () => {
+    const dir = tempDir("rex-agents-hooks-");
+    const hub = join(dir, "usual");
+    const account = join(dir, "account");
+    mkdirSync(hub);
+    mkdirSync(account);
+    writeFileSync(join(hub, "hooks.json"), "{}");
+    const settings = (rows: string) => writeFileSync(join(hub, "config.toml"), rows, { mode: 0o600 });
+    settings(`model = "gpt-demo"\n\n[hooks.state]\n\n[hooks.state."${join(hub, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n\n[hooks.state."${join(hub, "hooks.json")}:session_start:0:0"]\nenabled = true\n\n[projects."/work/demo"]\ntrust_level = "trusted"\n`);
+    return { hub, account, settings, said: () => readFileSync(join(hub, "config.toml"), "utf8") };
+  };
+
+  await t.test("only for the same file, only an answer that was given, and with the mark of what the file held then", () => {
+    const { hub, account, settings, said } = folders();
+    // The account has hooks of its own: nothing the person said about the usual ones is about these.
+    writeFileSync(join(account, "hooks.json"), "{}");
+    symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
+    const before = said();
+    assert.equal(carryCodexHooks(account, hub), 0);
+    assert.equal(said(), before);
+    rmSync(join(account, "hooks.json"));
+    symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
+    assert.equal(carryCodexHooks(account, hub), 1);
+    // The allowed hook is allowed under the account's path. The one nobody allowed is not.
+    assert.match(said(), new RegExp(`\\[hooks\\.state\\."${join(account, "hooks.json").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:pre_tool_use:0:0"\\]\\ntrusted_hash = "sha256:aaa"\\n`));
+    assert.doesNotMatch(said(), new RegExp(`${join(account, "hooks.json").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:session_start`));
+    // Everything else stands as it stood, and the file is still only the person's to read.
+    assert.ok(said().startsWith(before.trimEnd()));
+    assert.equal(statSync(join(hub, "config.toml")).mode & 0o777, 0o600);
+    // Said once: asking again writes nothing.
+    const once = said();
+    assert.equal(carryCodexHooks(account, hub), 0);
+    assert.equal(said(), once);
+    // The hook was changed and allowed again in the usual folder: the account's answer follows, in its place.
+    settings(once.replace('trusted_hash = "sha256:aaa"', 'trusted_hash = "sha256:bbb"'));
+    assert.equal(carryCodexHooks(account, hub), 1);
+    assert.equal(said().match(/sha256:bbb/g)?.length, 2);
+    assert.equal(said().match(/sha256:aaa/g), null);
+    assert.equal(said().match(/pre_tool_use:0:0/g)?.length, 2);
+  });
+
+  await t.test("sharing an account's folder does it, and says so", () => {
+    const { hub, account, said } = folders();
+    const report = shareFolder("codex", hub, account);
+    assert.ok(report.made.includes("hooks.json") && report.made.includes("config.toml"), JSON.stringify(report));
+    assert.equal(report.hooks, 1);
+    assert.match(said(), /account\/hooks\.json:pre_tool_use:0:0/);
+    // A look that changes nothing changes nothing here either.
+    const second = folders();
+    assert.equal(shareFolder("codex", second.hub, second.account, { dry: true }).hooks, undefined);
+    assert.doesNotMatch(second.said(), /account\/hooks\.json/);
+  });
+
+  await t.test("a path that can't be written as a plain name is left alone", () => {
+    const dir = tempDir("rex-agents-hooks-");
+    const hub = join(dir, 'us"ual');
+    const account = join(dir, "account");
+    mkdirSync(hub);
+    mkdirSync(account);
+    writeFileSync(join(hub, "hooks.json"), "{}");
+    writeFileSync(join(hub, "config.toml"), 'model = "gpt-demo"\n');
+    symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
+    symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
+    assert.equal(carryCodexHooks(account, hub), 0);
+    assert.equal(readFileSync(join(hub, "config.toml"), "utf8"), 'model = "gpt-demo"\n');
+  });
+});

@@ -171,9 +171,13 @@ export interface RexClient {
   getBlockProcess(blockId: string): RexBlockProcess;
   getBlockProgramStatus(blockId: string): Osc7501Record[];
   getBlockResumeRecords(blockId: string): RexResumeRecord[];
+  /** One key press in a pane. Only for a pane this tool opened itself. */
+  sendKey?(sessionId: string, blockId: string, key: "up" | "down" | "enter"): void;
   getBlockTitle(blockId: string): string;
   getBlockModes(blockId: string): RexBlockModes;
   captureBlock(blockId: string, opts?: { trim?: boolean; maxChars?: number }): string;
+  /** The end of the screen as the terminal drew it, with what makes letters bold, faint or coloured. */
+  captureBlockStyled?(blockId: string): string;
   submitText(blockId: string, text: string, delivery: PaneDelivery): void | Promise<void>;
   openWindow(opts: {
     sessionId?: string;
@@ -531,6 +535,10 @@ export class CliRexClient implements RexClient {
     return res.records ?? [];
   }
 
+  sendKey(sessionId: string, blockId: string, key: "up" | "down" | "enter"): void {
+    this.runRaw(["send-key", "-s", sessionId, "-b", blockId, key]);
+  }
+
   getBlockTitle(blockId: string): string {
     const res = this.runJson<{ title?: string }>(["block", "call", "-b", blockId, "title"]);
     return res.title ?? "";
@@ -546,6 +554,10 @@ export class CliRexClient implements RexClient {
     const out = this.runRaw(args);
     const cap = opts?.maxChars ?? 65_536;
     return out.length > cap ? out.slice(-cap) : out;
+  }
+
+  captureBlockStyled(blockId: string): string {
+    return this.runRaw(["capture", "-b", blockId, "--trim", "--format", "vt"]).slice(-16_000);
   }
 
   /** Probe the selected server and CLI without sending input to any pane. */

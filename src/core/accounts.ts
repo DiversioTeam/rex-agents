@@ -217,6 +217,21 @@ export function usualFolder(harness: string, env: NodeJS.ProcessEnv = process.en
   return usualHome(harness, env);
 }
 
+/** Every folder a harness may run from on this machine: the usual one, each named account's, and the shell's. */
+export function foldersOf(harness: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const known = ACCOUNT_HARNESSES[harness];
+  if (!known) return [];
+  const found = [usualHome(harness, env)];
+  const told = env[known.variable]?.trim();
+  if (told) found.push(resolve(told));
+  try {
+    for (const profile of Object.values(readAccounts(env).profiles[harness] ?? {})) found.push(profileHome(harness, profile, env).home);
+  } catch {
+    // A note that can't be read names no folders.
+  }
+  return [...new Set(found)];
+}
+
 function emptyNote(): AccountsNote {
   return { version: 1, accounts: bare(), profiles: bare() };
 }

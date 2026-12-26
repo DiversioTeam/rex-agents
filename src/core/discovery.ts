@@ -24,6 +24,7 @@ import {
   type RepoScopeIdentity,
 } from "../security/policy.js";
 import { redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
+import { onlySuggested } from "./faint.js";
 
 function sanitizeHostError(err: unknown): string {
   let raw = "Unknown error";
@@ -390,7 +391,7 @@ export function discoverAgents(
           matchedAdapter.capabilities.screenWhenNoStatus)) {
         try {
           const ui = matchedAdapter.classifyScreen(rex.captureBlock(blk.block_id, { trim: true, maxChars: 6000 }));
-          screenReady = ui.state === "ready" && !ui.hasUnsentDraft;
+          screenReady = ui.state === "ready" && (!ui.hasUnsentDraft || onlySuggested(rex, blk.block_id));
         } catch {
           // A missing screen is never evidence of readiness.
         }

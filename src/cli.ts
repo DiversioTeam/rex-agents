@@ -289,6 +289,7 @@ function shareLines(found: ReturnType<typeof shareAccount>, all: boolean): strin
     }
     if (all) lines.push(`${who} shares with ${row.hub}: ${row.shared.join(", ") || "nothing yet"}.`);
     if (row.mended.length) lines.push(`  linked again: ${row.mended.join(", ")}.`);
+    if (row.hooks) lines.push(`${all ? "  " : `${who}: `}Codex asks once for each folder whether its hooks may run. What you answered for ${row.hub} now also stands for this folder; a hook you did not allow is still not allowed.`);
     // What a mend set aside and could not put back is said: somebody's save is in it.
     for (const kept of row.differs.filter((one) => one.includes(" kept as "))) lines.push(`${all ? "  " : `${who}: `}${kept}. Something saved there while it was being linked again: look at both.`);
     if (row.unfit.length) lines.push(`${all ? "  " : `${who}: `}not shared: ${row.unfit.join(", ")}. What stands under that name in ${row.hub} is not a folder or file of the usual kind, or leads back to that folder itself.`);
@@ -882,6 +883,7 @@ async function main(): Promise<void> {
         : `The pane it came from (${moved.from.blockId}) is still open${moved.from.account ? ` on "${moved.from.account}"` : ""}. ${moved.oldPaneNote ?? ""} What is said there from now on is not in the copy.`.replace(/\s+/g, " ");
       console.log(jsonOut ? JSON.stringify(moved, null, 2) : !moved.verified ? moved.oldPaneNote! : [
         `The conversation continues on "${moved.to.account}" in ${moved.to.blockId}${names ? ` (${names})` : ""}.`,
+        ...(moved.answered ? [moved.answered] : []),
         "Its first reply there reads the whole conversation again, at that account's cost.",
         old,
       ].join("\n"));
@@ -911,7 +913,7 @@ async function main(): Promise<void> {
       const ask = createInterface({ input: process.stdin, output: process.stdout });
       let typed: string;
       try {
-        typed = (await ask.question(`Agents on this machine will be able to move their own work to "${name}" without asking, and spend that plan.\nType the account's name to allow it: `)).trim();
+        typed = (await ask.question(`Agents on this machine will be able to move their own work to "${name}" without asking, and spend that plan.\nA conversation they move there is copied to that account with all its history, whichever account started it.\nType the account's name to allow it: `)).trim();
       } finally {
         ask.close();
       }

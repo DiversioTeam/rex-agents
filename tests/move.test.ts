@@ -78,6 +78,16 @@ class FakeRex {
     this.onOpen?.(block, opts.command);
     return { window_id: `window:new${this.opened.length}`, block_ids: [block] };
   }
+  /** Keys pressed in a pane, one at a time: only ever in a tab the move itself opened. */
+  keys: { block: string; key: string }[] = [];
+  onKey?: (block: string, key: string) => void;
+  sendKey(_session: string, block: string, key: string): void {
+    this.keys.push({ block, key });
+    this.onKey?.(block, key);
+  }
+  /** The screen as the terminal drew it, where a test says how: faint letters are not in the plain one. */
+  styled = new Map<string, string>();
+  captureBlockStyled(blockId: string): string { return this.styled.get(blockId) ?? ""; }
   openSplit(): NewPaneResult { throw new Error("a move opens a tab, never a split"); }
   closeBlock(blockId: string): void { this.closedBlocks.push(blockId); }
   closeWindow(): void {}
@@ -1435,5 +1445,214 @@ test("what the fifth review's second reader found stays found", async (t) => {
     // The word is for the account on every harness: an option that reads as if it narrowed that is refused.
     assert.match(run(["takeover", "personal", "on", "--harness", "claude"]).stderr, /account takeover doesn't take --harness: the word is for the account on every harness it has\. Nothing was changed/);
     assert.match(run(["move", "--self", "personal", "--then", "x", "--then-file", "/nonexistent"]).stderr, /Give what to go on with once: --then TEXT or --then-file FILE, not both/);
+  });
+});
+
+/** Claude's own note for one of its running programs, as Claude writes it into the folder with its settings. */
+function claudeNote(folder: string, pid: number, id: string, wrong: Record<string, unknown> = {}): void {
+  mkdirSync(join(folder, "sessions"), { recursive: true });
+  let count: string | undefined;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    count = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  } catch {
+    // A system without that count: the note's own time has to do.
+  }
+  const began = Date.parse(spawnSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }).stdout.trim());
+  writeFileSync(join(folder, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId: id, cwd: process.cwd(), startedAt: began + 400, ...(count ? { procStart: count } : {}), ...wrong }));
+}
+
+/** Claude's question in a tab where a conversation of another account is opened, as it stands on a real screen. */
+function copyScreen(step: "copy" | "sure", at: number, mail = "me@example.com", said = mail): string {
+  const row = (text: string, n: number) => `  ${n === at ? "❯" : " "} ${text}`;
+  return step === "copy"
+    ? ["❯ Fix the billing webhook", "● Done.", "▔".repeat(40), "  This session belongs to another account", "", "  Started as    another account", `  Logged in as  ${said}`, "",
+      row("Exit Claude Code", 0), row("Change login", 1), row(`Copy to ${mail} and continue`, 2), "", "  enter to confirm · esc to exit"].join("\n")
+    : ["● Done.", "▔".repeat(40), `  Copy this session to ${mail}?`, "", "  Continuing this conversation in a new account shares its history, including", "  the files that Claude read, with that account.", "",
+      row("Continue", 0), row("Go Back", 1), "", "  enter to confirm · esc to cancel"].join("\n");
+}
+
+test("what the first real moves between two sign-ins found stays found", async (t) => {
+  await t.test("a Claude that tells the terminal nothing is known by its own note for that very program", async () => {
+    const { claudeConversationOf } = await import("../src/core/claude-note.js");
+    const dir = mkdtempSync(join(tmpdir(), "rex-agents-note-"));
+    made.push(dir);
+    claudeNote(dir, process.pid, OLD);
+    assert.equal(claudeConversationOf(process.pid, [join(dir, "elsewhere"), dir]), OLD);
+    assert.equal(claudeConversationOf(process.pid, [join(dir, "elsewhere")]), null);
+    // The number is used again once its program is gone: a note left by the one before speaks for nobody.
+    claudeNote(dir, process.pid, OLD, { procStart: "1", startedAt: 1000 });
+    assert.equal(claudeConversationOf(process.pid, [dir]), null);
+    claudeNote(dir, process.pid, OLD, { pid: 1 });
+    assert.equal(claudeConversationOf(process.pid, [dir]), null);
+    claudeNote(dir, process.pid, "../../etc/passwd");
+    assert.equal(claudeConversationOf(process.pid, [dir]), null);
+  });
+
+  await t.test("a tab a person started, which no record names, moves by that note; so does the proof of its copy", async () => {
+    const w = await world();
+    // Nothing registered it, and Claude tells the terminal nothing: the state of a tab somebody typed "claude" in.
+    rmSync(join(w.env.REX_AGENTS_STATE_DIR!, "registry"), { recursive: true, force: true });
+    await assert.rejects(w.move(), /can't be told for certain/);
+    claudeNote(join(w.env.HOME!, ".claude"), process.pid, OLD);
+    w.fake.onOpen = (block, command) => {
+      const pid = w.stand();
+      claudeNote(w.personal, pid, command[command.indexOf("--session-id") + 1]!);
+      w.fake.processes.set(block, { foreground: { pid, name: "claude", cwd: w.cwd } });
+      w.fake.statuses.set(block, [{ state: "idle", app: "claude-code", owner: { pid } }] as Osc7501Record[]);
+      w.fake.screens.set(block, `❯ Fix the billing webhook\n● Done.\n${"─".repeat(40)}\n❯ \n${"─".repeat(40)}\n  ? for shortcuts\n`);
+    };
+    const moved = await w.move();
+    assert.equal(moved.verified, true, moved.oldPaneNote);
+    assert.equal(moved.from.conversation, OLD);
+    assert.match(moved.to.conversation!, /^[0-9a-f-]{36}$/);
+  });
+
+  await t.test("the note is believed over what the pane was started with: a conversation changed inside it is the one that counts", async () => {
+    const w = await world({ leased: true });
+    claudeNote(join(w.env.HOME!, ".claude"), process.pid, "99999999-2222-4333-8444-555555555555");
+    await assert.rejects(w.move(), /Nothing has been said in that pane yet/);
+    assert.equal(w.fake.opened.length, 0);
+  });
+
+  await t.test("Claude's question about copying to another account is read only where it stands last, whole, with one mark", async () => {
+    const { copyQuestion } = await import("../src/core/move.js");
+    assert.deepEqual(copyQuestion(copyScreen("copy", 0)), { step: "copy", mail: "me@example.com", at: 0, want: 2 });
+    assert.deepEqual(copyQuestion(copyScreen("copy", 2)), { step: "copy", mail: "me@example.com", at: 2, want: 2 });
+    assert.deepEqual(copyQuestion(copyScreen("sure", 1)), { step: "sure", mail: "me@example.com", at: 1, want: 0 });
+    // The same words higher up are the conversation's own: somebody pasted them, and Claude waits for a prompt.
+    assert.equal(copyQuestion(`${copyScreen("copy", 0)}\n${"─".repeat(40)}\n❯ \n${"─".repeat(40)}`), null);
+    assert.equal(copyQuestion(`${copyScreen("sure", 1)}\n● Done.`), null);
+    // It names one account where it says who is signed in, and another where it offers to copy.
+    assert.equal(copyQuestion(copyScreen("copy", 0, "me@example.com", "other@example.com")), null);
+    assert.equal(copyQuestion(copyScreen("copy", 0).replace("    Change login", "  ❯ Change login")), null);
+    assert.equal(copyQuestion(copyScreen("copy", 0).replace("Exit Claude Code", "Exit")), null);
+    assert.equal(copyQuestion("● Done.\n❯ \n"), null);
+  });
+
+  const asking = async (mail: string, said = mail) => {
+    const w = await world({ leased: true });
+    writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-personal", emailAddress: mail } }));
+    const up = w.fake.onOpen!;
+    let step: "copy" | "sure" | "in" | "left" = "copy";
+    let at = 0;
+    let block = "";
+    let ready: { screen: string; status: Osc7501Record[] } | undefined;
+    const draw = () => {
+      if (step === "in") {
+        w.fake.screens.set(block, ready!.screen);
+        w.fake.statuses.set(block, ready!.status);
+      } else if (step !== "left") {
+        w.fake.screens.set(block, copyScreen(step, at, said));
+        w.fake.statuses.set(block, [{ state: "blocked", kind: "unknown", message: "dialog open", app: "claude-code", owner: ready!.status[0]!.owner }] as unknown as Osc7501Record[]);
+      }
+    };
+    w.fake.onOpen = (opened, command) => {
+      up(opened, command);
+      block = opened;
+      ready = { screen: w.fake.screens.get(opened)!, status: w.fake.statuses.get(opened)! };
+      draw();
+    };
+    w.fake.onKey = (_block, key) => {
+      if (key === "down") at = Math.min(at + 1, step === "copy" ? 2 : 1);
+      else if (key === "up") at = Math.max(at - 1, 0);
+      else if (step === "copy" && at === 2) [step, at] = ["sure", 1];
+      else if (step === "sure" && at === 0) step = "in";
+      else step = "left";
+      draw();
+    };
+    return w;
+  };
+
+  await t.test("the move answers that question in the tab it opened, and says that it did", async () => {
+    const w = await asking("me@example.com");
+    const moved = await w.move();
+    assert.equal(moved.verified, true, moved.oldPaneNote);
+    // Down to the third answer and Enter; then up to "Continue" and Enter. Nothing else is pressed.
+    assert.deepEqual(w.fake.keys, ["down", "down", "enter", "up", "enter"].map((key) => ({ block: "block:new1", key })));
+    assert.match(moved.answered!, /may be copied to me@example\.com: its history goes to that account\. The move answered yes/);
+    assert.deepEqual(w.fake.closedBlocks, []);
+  });
+
+  await t.test("a question that names another account than the one signed in to that folder is not answered, and is shown", async () => {
+    const w = await asking("me@example.com", "other@example.com");
+    await assert.rejects(w.move(), /could not be opened on "personal".*It stopped at this, which the move has no answer to:.*Copy to other@example\.com and continue.*was not touched/s);
+    assert.deepEqual(w.fake.keys, []);
+    assert.deepEqual(w.fake.closedBlocks, ["block:new1"]);
+    // Nor when the folder does not say who is signed in to it.
+    const blank = await asking("me@example.com");
+    writeFileSync(join(blank.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-personal" } }));
+    await assert.rejects(blank.move(), /could not be opened on "personal"/);
+    assert.deepEqual(blank.fake.keys, []);
+  });
+
+  await t.test("what a harness suggests in faint letters in its input box is not something typed", async () => {
+    const { faintComposer } = await import("../src/core/faint.js");
+    const rule = "\x1b[38;2;136;136;136m" + "─".repeat(40) + "\x1b[0m";
+    const box = (inside: string) => `● Done.\r\n${rule}\r\n❯\u00a0${inside}\r\n${rule}\r\n  ? for shortcuts`;
+    assert.equal(faintComposer(box("\x1b[0m\x1b[2mcheck the move status\x1b[0m")), true);
+    assert.equal(faintComposer(box("\x1b[0;2mcheck the move status\x1b[0m")), true);
+    assert.equal(faintComposer(box("check the move status")), false);
+    // Typed letters with the rest of a suggestion after them are somebody's.
+    assert.equal(faintComposer(box("che\x1b[2mck the move status\x1b[0m")), false);
+    // A colour brings a 2 along that is not "faint".
+    assert.equal(faintComposer(box("\x1b[38;2;2;2;2mcheck the move status\x1b[0m")), false);
+    assert.equal(faintComposer(box("\x1b[2mcheck\x1b[22m the move")), false);
+    assert.equal(faintComposer(box("")), false);
+    assert.equal(faintComposer("● Done.\r\nno input box here"), false);
+
+    const w = await world({ leased: true });
+    w.fake.screens.set("block:work", "● Done.\n❯ check the move status\n");
+    await assert.rejects(w.move(), /something is typed there and not sent/);
+    w.fake.styled.set("block:work", box("\x1b[0m\x1b[2mcheck the move status\x1b[0m"));
+    assert.equal((await w.move()).verified, true);
+  });
+
+  await t.test("what a person types to the shell from inside the harness is not said to the agent, so it calls no move off", async () => {
+    const w = await world();
+    w.env.REX_BLOCK = "block:work";
+    setTakesOver("personal", true, w.env);
+    const waiter = join(w.env.HOME!, "waiter.mjs");
+    writeFileSync(waiter, "setTimeout(() => {}, 1200);");
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", cli: waiter, env: w.env });
+    delete w.env.REX_BLOCK;
+    // The command that asked for the move is written down as the person's, and so is what it printed.
+    appendFileSync(w.talk, JSON.stringify({ type: "user", cwd: w.cwd, timestamp: new Date().toISOString(), message: { role: "user", content: "<bash-input>rex-agents account move --self personal</bash-input>" } }) + "\n" +
+      JSON.stringify({ type: "user", cwd: w.cwd, timestamp: new Date().toISOString(), message: { role: "user", content: "<bash-stdout>Asked for, not done yet.</bash-stdout><bash-stderr></bash-stderr>" } }) + "\n" +
+      JSON.stringify({ type: "assistant", cwd: w.cwd, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "The move is asked for." }] } }) + "\n");
+    const moved = await waitAndMove(w.rex, w.registry, { blockId: "block:work", requestId: queued.id, pollMs: 60, settleMs: 20, bootTimeoutMs: 8000, env: w.env });
+    assert.equal(moved.verified, true);
+    assert.equal(readMoveStatus("block:work", w.env)?.state, "moved", String(readMoveStatus("block:work", w.env)?.why));
+  });
+
+  await t.test("a Codex tab started without a conversation is told from inside it: Codex names it to the commands it starts", async () => {
+    const w = await codexWorld();
+    const { readPaneRegistration } = await import("../src/rex/state.js");
+    const real = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+    const registry = new AdapterRegistry(real.list().map((one) => ({ ...one, resolveBinary: () => ({ executable: process.execPath, prefixArgs: [], source: "path" as const }) })));
+    const rex = w.fake as unknown as RexClient;
+    rmSync(join(w.env.REX_AGENTS_STATE_DIR!, "registry"), { recursive: true, force: true });
+    // From outside nobody can tell, and the answer says what to do about it.
+    await assert.rejects(w.move(), /can't be told from outside it.*In that tab, type: !rex-agents account move --self personal/s);
+    setTakesOver("personal", true, w.env);
+    const waiter = join(w.env.HOME!, "waiter.mjs");
+    writeFileSync(waiter, "setTimeout(() => {}, 1200);");
+    w.env.REX_BLOCK = "block:work";
+    assert.throws(() => queueSelfMove(rex, registry, { account: "personal", cli: waiter, env: w.env }), /can't be told from outside it/);
+    // A file that calls itself another conversation is not the one Codex named.
+    const other = "99999999-2222-4333-8444-555555555555";
+    writeFileSync(join(w.day, `rollout-2026-01-01T00-00-01-${other}.jsonl`), JSON.stringify({ type: "session_meta", payload: { id: OLD, cwd: w.cwd } }) + "\n");
+    assert.throws(() => queueSelfMove(rex, registry, { account: "personal", cli: waiter, env: { ...w.env, CODEX_THREAD_ID: other } }), /can't be told from outside it/);
+    assert.throws(() => queueSelfMove(rex, registry, { account: "personal", cli: waiter, env: { ...w.env, CODEX_THREAD_ID: "not an id" } }), /can't be told from outside it/);
+    assert.equal(readPaneRegistration("block:work", undefined, w.env), null);
+    const queued = queueSelfMove(rex, registry, { account: "personal", cli: waiter, env: { ...w.env, CODEX_THREAD_ID: OLD } });
+    assert.match(queued.id, /^[0-9a-f]{16}$/);
+    assert.equal(readPaneRegistration("block:work", undefined, w.env)?.sessionId, OLD);
+    assert.equal(readPaneRegistration("block:work", undefined, w.env)?.transcriptPath, w.talk);
+    // What was typed to Codex's shell is written down as the person's too, and calls nothing off.
+    appendFileSync(w.talk, JSON.stringify({ type: "response_item", timestamp: new Date().toISOString(), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<user_shell_command>\n<command>\nrex-agents account move --self personal\n</command>\n</user_shell_command>" }] } }) + "\n");
+    delete w.env.REX_BLOCK;
+    await waitAndMove(rex, registry, { blockId: "block:work", requestId: queued.id, pollMs: 60, settleMs: 20, bootTimeoutMs: 3000, env: w.env }).catch(() => undefined);
+    assert.doesNotMatch(String(readMoveStatus("block:work", w.env)?.why ?? ""), /Something was said in that pane/);
   });
 });

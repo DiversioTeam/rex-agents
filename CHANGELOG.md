@@ -4,6 +4,13 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Know which conversation a Claude tab runs from the note Claude keeps for each running program, where Claude tells the terminal nothing. Tabs a person started could not be moved, peeked at or asked without it.
+- Answer Claude's question in the new tab of an `account move`, whether a conversation another account started may be copied to this one, and say so. Only that question, only in the tab the move opened, only for the account that was asked for. Any other question stops the move and is shown.
+- Say Codex's answer about hooks again for an account's folder, so a Codex tab on an account no longer stops at "Hooks need review".
+- Tell a suggestion that Claude or Codex draws faintly in its input box from something typed: a pane with a suggestion in it is quiet, and can be asked.
+- Confirm a paste in a Codex session in which nothing was said yet (no rules, drifting dots), after a row that fills the box to its edge, and with the mark of more above right after the text. A question to a new Codex pane was withheld before.
+- Move a Codex tab that was started without a conversation from inside it: `!rex-agents account move --self NAME`. Codex names the conversation to the commands it starts and to nobody else.
+- Don't count what is typed to a harness's shell mode as something said to the agent, so a move asked for there is not called off by its own command.
 - Add `rex-agents account`: name your sign-ins (for example company and personal), see which one Claude, Codex and Pi start on, and start a peer on another with `--account NAME` on `spawn`, `ask new:` and `fanout`. A folder where somebody else is signed in than the recorded account is refused, so work never lands on the wrong plan unnoticed. Nothing switches on its own.
 - Show the account commands in the README with two recordings, made from invented accounts by `node scripts/record-demos.mjs --accounts`. `rex-agents account` no longer prints folders; `account list` and `--json` still do.
 - Start peers on the account the caller's shell is on, in panes as well as headless, with the same sign-in check as `--account`. A pane no longer starts wherever the Rex server was started.

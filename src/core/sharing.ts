@@ -82,6 +82,8 @@ export interface ShareReport {
   proposed: string[];
   /** There in the usual folder, and not what the name means: a file for a folder, a link to nowhere or back to the folder itself. */
   unfit: string[];
+  /** How many answers about hooks, given for the usual folder, were said again for this one (Codex). */
+  hooks?: number;
   /** Could not be linked this time, and why. */
   failed: string[];
   why?: string;
@@ -307,6 +309,14 @@ export function shareFolder(harness: string, hub: string, home: string, opts: { 
     } catch {
       // The links are made. A record that can't be written, as on a full disk, only means that a link written
       // over later is taken for a file of the account's own.
+    }
+  }
+  if (!opts.dry && harness === "codex") {
+    try {
+      const carried = carryCodexHooks(home, hub);
+      if (carried > 0) report.hooks = carried;
+    } catch {
+      // Then Codex asks about its hooks in this folder, as it would have.
     }
   }
   return report;
@@ -889,4 +899,86 @@ export function codexMachineSettings(dir = "/etc/codex"): string[] {
     for (const entry of toml) for (const what of codexElsewhere(entry)) found.push(`${what} in ${join(dir, file)}`);
   }
   return found;
+}
+
+/**
+ * Codex asks once whether the hooks in its folder may run, and keeps the answer in its settings under the
+ * folder's own path. An account's folder has the same hooks file, by link, under another path: without more,
+ * Codex asks again there, and a tab opened for the account stops at that question with nobody to answer it.
+ *
+ * So the answer the person gave for the usual folder is said again for the account's. Only an answer that is
+ * there, for the very same file, with the same mark of what the file held when it was allowed: a hook that was
+ * changed since is asked about again, in both. Returns how many answers were written.
+ */
+export function carryCodexHooks(home: string, hub: string): number {
+  const same = (name: string): boolean => {
+    try {
+      return lstatSync(join(home, name)).isSymbolicLink() && realpathSync(join(home, name)) === realpathSync(join(hub, name));
+    } catch {
+      return false;
+    }
+  };
+  if (!same("hooks.json") || !same("config.toml")) return 0;
+  let path: string;
+  let text: string;
+  let mode: number;
+  try {
+    path = realpathSync(join(hub, "config.toml"));
+    text = readFileSync(path, "utf8");
+    mode = statSync(path).mode & 0o777;
+  } catch {
+    return 0;
+  }
+  // Codex names a hook by the path it was given, and a path can be given either way round a link.
+  const paths = (folder: string): string[] => [...new Set([join(folder, "hooks.json"), join(real(folder), "hooks.json")])];
+  const plain = (word: string): boolean => !/["\\\n\r]/.test(word);
+  if (![...paths(home), ...paths(hub)].every(plain)) return 0;
+  const lines = text.split("\n");
+  const tables = new Map<string, { at: number; hash?: string; hashAt?: number }>();
+  let open: { at: number; hash?: string; hashAt?: number } | null = null;
+  lines.forEach((line, at) => {
+    if (/^\s*\[/.test(line)) {
+      const named = /^\[hooks\.state\."([^"\\]+)"\]\s*$/.exec(line);
+      open = named ? { at } : null;
+      if (named && open) tables.set(named[1]!, open);
+      return;
+    }
+    const hash = /^trusted_hash\s*=\s*"([^"\\]+)"\s*$/.exec(line);
+    if (open && hash) {
+      open.hash = hash[1]!;
+      open.hashAt = at;
+    }
+  });
+  const added: string[] = [];
+  let written = 0;
+  for (const from of paths(hub)) {
+    for (const [key, table] of [...tables]) {
+      if (!key.startsWith(`${from}:`) || !table.hash) continue;
+      for (const to of paths(home)) {
+        const name = `${to}${key.slice(from.length)}`;
+        const there = tables.get(name);
+        if (there?.hash === table.hash) continue;
+        if (there && there.hashAt !== undefined) lines[there.hashAt] = `trusted_hash = "${table.hash}"`;
+        else if (there) lines[there.at] = `${lines[there.at]}\ntrusted_hash = "${table.hash}"`;
+        else added.push(`[hooks.state."${name}"]\ntrusted_hash = "${table.hash}"`);
+        tables.set(name, { at: -1, hash: table.hash });
+        written++;
+      }
+    }
+  }
+  if (written === 0) return 0;
+  const body = lines.join("\n").replace(/\n*$/, "\n") + added.map((one) => `\n${one}\n`).join("");
+  const beside = `${path}.rex-agents-${process.pid}`;
+  try {
+    writeFileSync(beside, body, { mode });
+    renameSync(beside, path);
+  } catch {
+    try {
+      rmSync(beside, { force: true });
+    } catch {
+      // Nothing was changed, and nothing is left behind that matters.
+    }
+    return 0;
+  }
+  return written;
 }

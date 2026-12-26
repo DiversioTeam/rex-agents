@@ -1,5 +1,6 @@
 import { requirePrompt } from "./prompt.js";
-import { accountFolderEnv, accountLaunchEnv, paneLaunch } from "./accounts.js";
+import { accountFolderEnv, accountLaunchEnv, paneLaunch, usualFolder } from "./accounts.js";
+import { carryCodexHooks } from "./sharing.js";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -51,6 +52,11 @@ export interface SpawnOptions {
   ephemeral?: boolean;
   focus?: boolean;
   bootTimeoutMs?: number;
+  /**
+   * Asked when the new pane stops at a question of its harness, with what is on its screen. `true` says the
+   * question was answered and the start goes on. Only `account move` has an answer, to one question.
+   */
+  answer?: (screen: string) => boolean | Promise<boolean>;
   allowCrossRepo?: boolean;
   initialPrompt?: string;
   waitReplyMs?: number;
@@ -231,6 +237,14 @@ export async function openPeerPaneInRex(
   const pane = isEffectivelyRemote ? { env, prefix: [] as string[], launch: undefined } : paneLaunch(adapter.id, { account: opts.account, asIs: opts.asIs, cwd: opts.cwd || process.cwd() }, env);
   const accountLaunch = pane.launch;
   env = pane.env;
+  if (accountLaunch && adapter.id === "codex") {
+    // Codex would ask in the new pane whether its hooks may run, though the person answered that already.
+    try {
+      carryCodexHooks(accountLaunch.folder, usualFolder("codex", env));
+    } catch {
+      // Then Codex asks, and the pane says so.
+    }
+  }
 
   let targetCwd: string;
   if (isEffectivelyRemote) {
@@ -432,7 +446,16 @@ export async function waitForOpenedPeerPane(
   let lease = opened.lease;
 
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
-  const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
+  let bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
+  let answers = 0;
+  // A question that whoever opened the pane can answer is not a stop. Twice at most: nothing asks more often.
+  const answered = async (screen: string): Promise<boolean> => {
+    if (!opts.answer || answers >= 2 || !(await opts.answer(screen))) return false;
+    answers++;
+    bootDeadline = Math.max(bootDeadline, Date.now() + Math.min(opts.bootTimeoutMs ?? 45_000, 20_000));
+    return true;
+  };
+  const stopped = (message: string, screen: string): Error => Object.assign(new Error(message), { screen });
   let spawnedPid: number | undefined;
   let reachedReady = false;
   let observedCwd = targetCwd;
@@ -485,6 +508,11 @@ export async function waitForOpenedPeerPane(
       if (st.isBlocked) {
         oscBlockedStreak++;
         if (oscBlockedStreak >= OSC_BLOCKED_CONFIRM_TICKS) {
+          const asked = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 6000 }));
+          if (await answered(asked)) {
+            oscBlockedStreak = 0;
+            continue;
+          }
           await updateLease(
             lease.leaseId,
             {
@@ -494,8 +522,9 @@ export async function waitForOpenedPeerPane(
             },
             env,
           );
-          throw new Error(
+          throw stopped(
             `Spawned ${adapter.displayName} pane (${blockId}) stopped on a startup prompt (${st.blockedKind}: ${st.blockedMessage}). Leaving pane open for user inspection.${dialogHint}`,
+            asked,
           );
         }
         continue;
@@ -507,6 +536,10 @@ export async function waitForOpenedPeerPane(
       if (classified.state === "dialog_blocked") {
         screenDialogStreak++;
         if (screenDialogStreak >= SCREEN_DIALOG_CONFIRM_TICKS) {
+          if (await answered(stripTerminalControls(screen))) {
+            screenDialogStreak = 0;
+            continue;
+          }
           await updateLease(
             lease.leaseId,
             {
@@ -516,8 +549,9 @@ export async function waitForOpenedPeerPane(
             },
             env,
           );
-          throw new Error(
+          throw stopped(
             `Spawned ${adapter.displayName} pane (${blockId}) requires human confirmation (${classified.reason ?? "dialog"}). Leaving pane open.${dialogHint}`,
+            stripTerminalControls(screen),
           );
         }
         continue;

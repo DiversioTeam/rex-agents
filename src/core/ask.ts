@@ -40,6 +40,7 @@ import {
   resolveTargetPeer,
   type DiscoveredAgentPane,
 } from "./discovery.js";
+import { onlySuggested } from "./faint.js";
 
 export interface AskOptions {
   target: string;
@@ -418,7 +419,7 @@ function verifySendableNow(
 
   // Even a leased pane can contain a human draft or an earlier partial delivery.
   // After paste, confirmPaste checks the complete editor against our own input.
-  if (!opts.pastedCaptureLimit && classified.hasUnsentDraft) {
+  if (!opts.pastedCaptureLimit && classified.hasUnsentDraft && !onlySuggested(rex, peer.blockId)) {
     return {
       ok: false,
       permanent: true,

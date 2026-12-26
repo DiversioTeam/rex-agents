@@ -15,7 +15,11 @@ import type { PermissionProfile } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
 import { clearMovedAway, getProcessStartSignature, getStateRoot, listActiveLeases, listPaneAliases, markMovedAway, movePaneAliases, normalizeAliasName, readAccountBinding, readMovedAway, registerPaneSession } from "../rex/state.js";
 import { extractResumeUuidFromCommand } from "../adapters/claude.js";
-import { ACCOUNT_HARNESSES, decideLaunch, processFolderEnv, readAccounts, recheckAccount, shellAccount, usualFolder } from "./accounts.js";
+import { findRolloutByThreadId } from "../adapters/codex.js";
+import { stripTerminalControls } from "../security/redact.js";
+import { ACCOUNT_HARNESSES, decideLaunch, foldersOf, processFolderEnv, readAccounts, recheckAccount, shellAccount, usualFolder } from "./accounts.js";
+import { claudeConversationOf } from "./claude-note.js";
+import { onlySuggested } from "./faint.js";
 import { confirmPaste, readComposer } from "./paste.js";
 import { detectPrivilegePosture } from "../security/policy.js";
 import { ancestorsOf, runsUnder } from "./ancestry.js";
@@ -74,6 +78,88 @@ export interface MoveResult {
   verified: boolean;
   /** Something was said in the pane it came from after the copy was made. The copy doesn't have it. */
   diverged?: boolean;
+  /** A question of the harness that the move answered in the new tab, in words. */
+  answered?: string;
+}
+
+/**
+ * Claude asks, in the tab a copy opens in, whether a conversation that another account started may be copied to
+ * the one signed in there: its history then goes to that account. First a choice of three, then "are you sure".
+ *
+ * The move is that question's yes. A person asked for this conversation on that account by name, or allowed
+ * agents beforehand to take their work there. So the move answers it, and says that it did: only this question,
+ * only in the tab the move itself opened, only when the question stands last on the screen, and only when the
+ * account it names is the one signed in to the folder the move was asked for.
+ */
+export function copyQuestion(screen: string): { step: "copy" | "sure"; mail: string; at: number; want: number } | null {
+  const lines = screen.split("\n").map((line) => line.replace(/\s+$/, "")).filter((line) => line.trim() !== "");
+  const option = (line: string): { text: string; marked: boolean } => {
+    const marked = /^\s*❯\s/.test(line);
+    return { text: line.replace(/^\s*❯?\s*/, ""), marked };
+  };
+  const marked = (rows: { marked: boolean }[]): number => (rows.filter((row) => row.marked).length === 1 ? rows.findIndex((row) => row.marked) : -1);
+  // What Claude shows last is the question. The same words further up are the conversation's own.
+  const last = (is: (line: string) => boolean): number => {
+    for (let at = lines.length - 1; at >= 0; at--) if (is(lines[at]!)) return at;
+    return -1;
+  };
+  const first = last((line) => line.trim() === "This session belongs to another account");
+  if (first >= 0 && lines.length - first === 7) {
+    const mail = /^\s*Logged in as\s+(\S+@\S+)$/.exec(lines[first + 2]!)?.[1];
+    const rows = lines.slice(first + 3, first + 6).map(option);
+    const at = marked(rows);
+    if (mail && /^\s*Started as\s/.test(lines[first + 1]!) && at >= 0 && rows[0]!.text === "Exit Claude Code" && rows[1]!.text === "Change login" &&
+      rows[2]!.text === `Copy to ${mail} and continue` && /^\s*enter to confirm/.test(lines[first + 6]!)) return { step: "copy", mail, at, want: 2 };
+  }
+  const second = last((line) => /^\s*Copy this session to \S+@\S+\?$/.test(line));
+  if (second >= 0) {
+    const mail = /to (\S+@\S+)\?$/.exec(lines[second]!)![1]!;
+    const rest = lines.slice(second + 1);
+    const rows = rest.slice(-3, -1).map(option);
+    const at = marked(rows);
+    // Between the question and its two answers stands what it means, in a few lines.
+    if (rest.length >= 3 && rest.length <= 7 && at >= 0 && rows[0]!.text === "Continue" && rows[1]!.text === "Go Back" && /^\s*enter to confirm/.test(rest.at(-1)!) &&
+      rest.slice(0, -3).every((line) => !/^\s*❯/.test(line))) return { step: "sure", mail, at, want: 0 };
+  }
+  return null;
+}
+
+/** Who is signed in to that Claude folder, as the folder's own note says it. */
+function claudeMail(folder: string, usual: boolean): string | null {
+  for (const file of usual ? [join(dirname(folder), ".claude.json"), join(folder, ".claude.json")] : [join(folder, ".claude.json")]) {
+    try {
+      const who = (JSON.parse(readFileSync(file, "utf8")) as { oauthAccount?: { emailAddress?: unknown } }).oauthAccount?.emailAddress;
+      if (typeof who === "string" && who.trim()) return who.trim();
+    } catch {
+      // Looked for in the next place.
+    }
+  }
+  return null;
+}
+
+/**
+ * Answers Claude's copy question in a tab the move opened. Returns which step it answered, or `null` when what
+ * is on the screen is not that question, names another account, or the choice could not be seen to be made.
+ */
+async function answerCopyQuestion(rex: RexClient, pane: { blockId: string; sessionId: string }, mail: string | null, done: Set<string>, pauseMs: number): Promise<"copy" | "sure" | null> {
+  if (!rex.sendKey || !mail) return null;
+  const read = () => copyQuestion(stripTerminalControls(rex.captureBlock(pane.blockId, { trim: true, maxChars: 6000 })));
+  const asked = read();
+  if (!asked || asked.mail.toLowerCase() !== mail.toLowerCase() || done.has(asked.step)) return null;
+  for (let moves = Math.abs(asked.want - asked.at); moves > 0; moves--) {
+    rex.sendKey(pane.sessionId, pane.blockId, asked.want > asked.at ? "down" : "up");
+    await new Promise((resolve) => setTimeout(resolve, pauseMs));
+  }
+  // Enter goes in only once the mark is seen on the answer that was meant.
+  let now = read();
+  for (let looks = 0; looks < 6 && !(now && now.step === asked.step && now.at === asked.want); looks++) {
+    await new Promise((resolve) => setTimeout(resolve, pauseMs));
+    now = read();
+  }
+  if (!now || now.step !== asked.step || now.at !== asked.want || now.mail !== asked.mail) return null;
+  done.add(asked.step);
+  rex.sendKey(pane.sessionId, pane.blockId, "enter");
+  return asked.step;
 }
 
 /** Harnesses that can start as a copy of a conversation. */
@@ -132,7 +218,7 @@ function quiet(rex: RexClient, registry: AdapterRegistry, peer: DiscoveredAgentP
   const screen = rex.captureBlock(peer.blockId, { trim: true, maxChars: 4000 });
   const seen = adapter.classifyScreen(screen, rex.getBlockModes?.(peer.blockId));
   if (seen.state !== "ready") return seen.state === "dialog_blocked" ? "it is waiting at a question" : seen.state === "working" ? "it is working" : "its screen can't be read as waiting for a prompt";
-  if (seen.hasUnsentDraft) return "something is typed there and not sent";
+  if (seen.hasUnsentDraft && !onlySuggested(rex, peer.blockId)) return "something is typed there and not sent";
   return null;
 }
 
@@ -222,7 +308,10 @@ function find(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions, env:
  * terminal is the one on its screen. Claude reports the conversation it runs; Codex one it resumed, with the
  * word "resume" (the conversation a copy was forked from is named with "fork", and is not its own).
  */
-function reportsAnother(rex: RexClient, peer: DiscoveredAgentPane, conversation: string): boolean {
+function reportsAnother(rex: RexClient, peer: DiscoveredAgentPane, conversation: string, env: NodeJS.ProcessEnv): boolean {
+  // Claude's own note for the program says it first, where there is one.
+  const noted = peer.harness === "claude" ? claudeConversationOf(peer.harnessPid, foldersOf("claude", env)) : null;
+  if (noted) return noted !== conversation;
   const told = rex.getBlockResumeRecords(peer.blockId)
     .filter((one) => !one.owner?.pid || one.owner.pid === peer.harnessPid)
     .map((one) => {
@@ -237,7 +326,7 @@ function reportsAnother(rex: RexClient, peer: DiscoveredAgentPane, conversation:
 }
 
 /** How a pane's conversation is known. What a screen shows is not among them: a screen can show any id. */
-const KNOWN_BY = new Set(["session_registry", "osc7577_resume_uuid", "resume_argv_uuid", "open_fd_rollout"]);
+const KNOWN_BY = new Set(["session_registry", "claude_session_note", "osc7577_resume_uuid", "resume_argv_uuid", "open_fd_rollout"]);
 
 /** What a move needs to know, and every reason it can never happen. Whether the pane is quiet is not asked here. */
 function check(rex: RexClient, peer: DiscoveredAgentPane, account: string, env: NodeJS.ProcessEnv, allowCrossRepo: boolean, expect?: MoveOptions["expect"]) {
@@ -271,9 +360,13 @@ function check(rex: RexClient, peer: DiscoveredAgentPane, account: string, env: 
   const transcript = peer.transcript;
   if (transcript.status !== "ready" || transcript.confidence !== "exact" || !transcript.sessionId || !transcript.path) {
     stop(
-      transcript.status === "pending_first_turn"
-        ? `Nothing has been said in that pane yet, so there is nothing to copy. Say something there first, or start a new one: rex-agents spawn ${harness} --account ${account}.`
-        : "Which conversation runs in that pane can't be told for certain.",
+      transcript.evidence === "unmapped_fresh_or_closed_fd"
+        ? `Which conversation runs in that pane can't be told from outside it: nothing has been said there yet, or Codex started it without one and shows no other program what it runs. ` +
+          `Codex does tell the commands it starts itself. In that tab, type: !rex-agents account move --self ${account} (for that, "${account}" has to be an account that takes over). ` +
+          `Or start the conversation again with codex resume and its id, and move that.`
+        : transcript.status === "pending_first_turn"
+          ? `Nothing has been said in that pane yet, so there is nothing to copy. Say something there first, or start a new one: rex-agents spawn ${harness} --account ${account}.`
+          : "Which conversation runs in that pane can't be told for certain.",
     );
   }
   if (!KNOWN_BY.has(transcript.evidence)) {
@@ -281,7 +374,7 @@ function check(rex: RexClient, peer: DiscoveredAgentPane, account: string, env: 
   }
   const conversation = transcript.sessionId!;
   const file = transcript.path!;
-  if (reportsAnother(rex, peer, conversation)) {
+  if (reportsAnother(rex, peer, conversation, env)) {
     stop("That pane was started with one conversation and reports another now, so it can't be told for certain which one runs there.");
   }
   const hub = usualFolder(harness, env);
@@ -368,8 +461,11 @@ function codexCopy(hub: string, conversation: string, since: number): { id: stri
  * What shows that the new pane runs a copy of that conversation, and not something else that happens to be up.
  * Returns the copy's own id, or `null` when nothing shows it.
  */
-function theCopy(rex: RexClient, harness: string, pane: { blockId: string; pid: number }, conversation: string, asked: string | undefined, hub: string, since: number): { id: string; path?: string } | null | "many" {
+function theCopy(rex: RexClient, harness: string, pane: { blockId: string; pid: number }, conversation: string, asked: string | undefined, hub: string, since: number, env: NodeJS.ProcessEnv = process.env): { id: string; path?: string } | null | "many" {
   if (harness === "claude") {
+    // Claude's own note for the program in the new tab says which conversation it runs, where the terminal's
+    // record says nothing.
+    if (asked && asked !== conversation && claudeConversationOf(pane.pid, foldersOf("claude", env)) === asked) return { id: asked };
     // Claude tells the terminal itself which conversation it runs, and it leaves when it can't find the one it
     // was to copy. The id it was asked to use proves nothing until the program that runs there reports it.
     const told = rex.getBlockResumeRecords(pane.blockId).some((one) => (!one.owner?.pid || one.owner.pid === pane.pid) && extractResumeUuidFromCommand(one.command) === asked);
@@ -441,7 +537,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     let left = ` The new tab ${opened.blockId} is closed.`;
     let stays = false;
     try {
-      const typed = registry.get(harness)!.classifyScreen(rex.captureBlock(opened.blockId, { trim: true, maxChars: 4000 }), rex.getBlockModes?.(opened.blockId)).hasUnsentDraft;
+      const typed = registry.get(harness)!.classifyScreen(rex.captureBlock(opened.blockId, { trim: true, maxChars: 4000 }), rex.getBlockModes?.(opened.blockId)).hasUnsentDraft && !onlySuggested(rex, opened.blockId);
       if (typed) {
         stays = true;
         left = ` Something is typed in the new tab ${opened.blockId} and not sent, so it was left open. Close it yourself.`;
@@ -471,12 +567,27 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     throw again;
   };
   let spawned;
+  let answered: string | undefined;
+  const steps = new Set<string>();
+  const mail = harness === "claude" ? claudeMail(launch.folder, real(launch.folder) === real(usualFolder(harness, env))) : null;
   try {
-    spawned = await waitForOpenedPeerPane(rex, registry, opened, { harness, account: opts.account, bootTimeoutMs: opts.bootTimeoutMs, env });
+    spawned = await waitForOpenedPeerPane(rex, registry, opened, {
+      harness,
+      account: opts.account,
+      bootTimeoutMs: opts.bootTimeoutMs,
+      env,
+      answer: harness !== "claude" ? undefined : async () => {
+        const step = await answerCopyQuestion(rex, { blockId: opened.blockId, sessionId: opened.lease.sessionId }, mail, steps, opts.settleMs !== undefined && opts.settleMs < 500 ? 20 : 250);
+        if (step) answered = `Claude asked whether this conversation, started on another account, may be copied to ${mail}: its history goes to that account. The move answered yes.`;
+        return step !== null;
+      },
+    });
   } catch (err) {
+    const screen = (err as { screen?: unknown }).screen;
+    const shown = typeof screen === "string" ? screen.split("\n").map((line) => line.trim()).filter(Boolean).slice(-8).map((line) => line.slice(0, 110)) : [];
     // What the start says about leaving the pane open is about a start by hand. Here it is closed again.
     const first = (err instanceof Error ? err.message : String(err)).split("\n")[0]!.replace(/ Leaving pane open.*$/, "").replace(/ To close this lease.*$/, "").replace(/:$/, ".");
-    return undo(`The conversation could not be opened on "${opts.account}": ${first}`, false, false);
+    return undo(`The conversation could not be opened on "${opts.account}": ${first}${shown.length > 0 ? `\nIt stopped at this, which the move has no answer to:\n${shown.map((line) => `    ${line}`).join("\n")}\n` : ""}`, false, false);
   }
   const result: MoveResult = {
     harness,
@@ -484,6 +595,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     to: { blockId: opened.blockId, account: opts.account, conversation: null, leaseId: spawned.lease.leaseId, aliases: [] },
     oldPane: "left_open",
     verified: true,
+    ...(answered ? { answered } : {}),
   };
   const moved: string[] = [];
   try {
@@ -503,16 +615,16 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
       return await undo(`The sign-in or the settings of "${opts.account}" changed while the copy was opening.`);
     }
     // Codex writes its copy down as it starts. On a slow start that is a moment later: looked for a few times.
-    let shown = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since);
+    let shown = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since, env);
     for (let tries = 0; shown === null && harness === "codex" && tries < (opts.settleMs !== undefined && opts.settleMs < 500 ? 2 : 12); tries++) {
       await new Promise((done) => setTimeout(done, opts.settleMs !== undefined && opts.settleMs < 500 ? 50 : 500));
-      shown = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since);
+      shown = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since, env);
     }
     if (shown && shown !== "many" && harness === "codex") {
       // One copy now may be another move's, whose own copy is written a moment later. Looked at once more, and
       // the program in the new tab has to be the one that was started, still.
       await new Promise((done) => setTimeout(done, opts.settleMs !== undefined && opts.settleMs < 500 ? 60 : 700));
-      const second = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since);
+      const second = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since, env);
       const still = byBlock(rex, registry, opened.blockId, env);
       if (!still || !sameProgram(still, spawned.lease.spawnedPid, spawned.lease.spawnedStartSig)) {
         return await undo("The program in the new tab left while its copy was being looked for.");
@@ -537,7 +649,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     const again = byBlock(rex, registry, peer.blockId, env);
     if (!again) return await undo("The pane it was moving from can't be found any more.");
     const changed =
-      again.harnessPid !== peer.harnessPid || again.transcript.sessionId !== conversation || reportsAnother(rex, again, conversation)
+      again.harnessPid !== peer.harnessPid || again.transcript.sessionId !== conversation || reportsAnother(rex, again, conversation, env)
         ? "another program or conversation runs there now"
         : stamp(file) !== seenAt
           ? "something was said there while the copy was opening"
@@ -652,8 +764,8 @@ export async function tellPane(
     const ui = pasted ? (adapter.readComposer?.(screen) ?? readComposer(screen, pane.harness)).outside : screen;
     const seen = adapter.classifyScreen(ui, modes);
     if (seen.state === "dialog_blocked" || seen.state === "working" || (!pasted && seen.state !== "ready")) throw new Error("the new tab does not wait for a prompt");
-    if (!pasted && seen.hasUnsentDraft) throw new Error("something is typed in the new tab already");
-    if (reportsAnother(rex, now, pane.conversation ?? now.transcript.sessionId ?? "")) throw new Error("another conversation runs in the new tab now");
+    if (!pasted && seen.hasUnsentDraft && !onlySuggested(rex, pane.blockId)) throw new Error("something is typed in the new tab already");
+    if (reportsAnother(rex, now, pane.conversation ?? now.transcript.sessionId ?? "", env)) throw new Error("another conversation runs in the new tab now");
     guard?.();
     return now;
   };
@@ -775,11 +887,31 @@ function forget(request: MoveRequest, env: NodeJS.ProcessEnv): void {
  */
 function lastSaid(registry: AdapterRegistry, peer: DiscoveredAgentPane): string {
   try {
-    const turns = registry.get(peer.harness)!.readTranscript(peer.transcript, { maxTurns: 40 }).turns.filter((turn) => turn.role === "user");
+    // What a person types to the shell from inside the harness, and what the shell printed, is written down as
+    // theirs too. It is not said to the agent, and the command that asks for the move is itself one of these.
+    const toShell = /^\s*<(bash-input|bash-stdout|bash-stderr|local-command-[a-z]+|user_shell_command)>/;
+    const turns = registry.get(peer.harness)!.readTranscript(peer.transcript, { maxTurns: 40 }).turns.filter((turn) => turn.role === "user" && !toShell.test(turn.text));
     const last = turns.at(-1);
     return last ? `${last.timestamp ?? ""}|${last.text.length}|${last.text.slice(0, 200)}` : "";
   } catch {
     return "";
+  }
+}
+
+/** The id a Codex conversation's file gives itself in its first line. */
+function rolloutId(path: string): string | null {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const buffer = Buffer.alloc(65_536);
+      const first = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8").split("\n")[0]!;
+      const meta = JSON.parse(first) as { type?: string; payload?: { id?: unknown } };
+      return meta.type === "session_meta" && typeof meta.payload?.id === "string" ? meta.payload.id : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
   }
 }
 
@@ -820,13 +952,24 @@ export function queueSelfMove(
   }
   // Everything that does not depend on the pane being quiet is checked now, so a move that can never happen is
   // refused in words here and not an hour later in a file.
-  const peer = find(rex, registry, { target: blockId, account: opts.account, self: true }, env);
+  let peer = find(rex, registry, { target: blockId, account: opts.account, self: true }, env);
   if (peer.lease?.ephemeral) {
     throw new Error("This pane is closed by whoever started it as soon as it has answered, so there would be nothing left to move. Say in your answer that the account is running out, and what is left to do. Nothing was changed.");
   }
   // "Its own" is the pane this very command runs in: started from the agent there, not merely told its name.
   if ((opts.ownPane ?? runsUnder)(peer.harnessPid) !== true) {
     throw new Error("--self moves the conversation of the pane this command runs in, and this command was not started from the agent in that pane. Nothing was changed.");
+  }
+  // Codex shows no other program which conversation runs in a pane it started without one. It does tell the
+  // commands it starts itself, and this command is one of those: that is what the lines above made sure of.
+  if (peer.harness === "codex" && !(peer.transcript.confidence === "exact" && peer.transcript.sessionId)) {
+    const told = env.CODEX_THREAD_ID?.trim() ?? "";
+    const path = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(told) ? findRolloutByThreadId(told, env) : undefined;
+    // The file has to say itself that it is that conversation.
+    if (path && rolloutId(path) === told) {
+      registerPaneSession({ blockId, pid: peer.harnessPid, harness: "codex", sessionId: told, transcriptPath: path, cwd: conversationCwd(path) ?? peer.cwd }, env);
+      peer = find(rex, registry, { target: blockId, account: opts.account, self: true }, env);
+    }
   }
   // Asked before anything else about the conversation: one that was just moved here may not have said anything
   // on this account yet, and "nothing to copy" would be the wrong answer to give.

@@ -31,7 +31,7 @@ const CONTEXT_WRAPPER_RE =
   /^\s*<(environment_context|user_instructions|permissions_instructions|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|app-context|app_context|subagent_notification)\b[^>]*>[\s\S]*<\/\1>\s*$/;
 
 function getCodexSessionsDir(env: NodeJS.ProcessEnv = process.env): string {
-  const base = env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  const base = env.CODEX_HOME?.trim() || join(env.HOME?.trim() || homedir(), ".codex");
   return join(base, "sessions");
 }
 
@@ -63,7 +63,7 @@ function isRootRolloutFile(filePath: string): { isRoot: boolean; threadId?: stri
   return { isRoot: true };
 }
 
-function findRolloutByThreadId(threadId: string, env?: NodeJS.ProcessEnv): string | undefined {
+export function findRolloutByThreadId(threadId: string, env?: NodeJS.ProcessEnv): string | undefined {
   const root = getCodexSessionsDir(env);
   if (!existsSync(root)) return undefined;
   const years = readdirSync(root).sort().reverse();

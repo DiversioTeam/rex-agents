@@ -3,6 +3,8 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
+import { foldersOf } from "../core/accounts.js";
+import { claudeConversationOf } from "../core/claude-note.js";
 import {
   isShellProcessName,
   isSshForeground,
@@ -31,7 +33,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SYSTEM_REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
 
 function getClaudeProjectsDir(env: NodeJS.ProcessEnv = process.env): string {
-  const base = env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude");
+  // The home folder is the one the caller's environment names, as everywhere else that asks about accounts.
+  const base = env.CLAUDE_CONFIG_DIR?.trim() || join(env.HOME?.trim() || homedir(), ".claude");
   return join(base, "projects");
 }
 
@@ -164,10 +167,14 @@ export const claudeAdapter: HarnessAdapter = {
     const matchingResume = snapshot.resumeRecords.find(
       (r) => (!r.owner?.pid || r.owner.pid === hit.pid) && (r.rule === "claude" || r.program === "claude"),
     );
+    // Claude's own note for this program comes first: it names the conversation on the screen now, also after
+    // the conversation was changed inside the program, and also where Claude tells the terminal nothing.
+    const noted = snapshot.isRemoteHost ? null : claudeConversationOf(hit.pid, foldersOf("claude", snapshot.env ?? process.env));
     const sessionUuid =
-      snapshot.registration?.harness === "claude"
+      noted ??
+      (snapshot.registration?.harness === "claude"
         ? snapshot.registration.sessionId
-        : extractResumeUuidFromCommand(matchingResume?.command);
+        : extractResumeUuidFromCommand(matchingResume?.command));
 
     return {
       adapterId: "claude",
@@ -175,6 +182,7 @@ export const claudeAdapter: HarnessAdapter = {
       isForegroundItself: hit.isForegroundItself,
       foregroundChildName: hit.foregroundChildName,
       sessionUuid,
+      ...(noted ? { sessionNoted: true } : {}),
     };
   },
 
@@ -196,7 +204,8 @@ export const claudeAdapter: HarnessAdapter = {
       };
     }
 
-    if (snapshot.registration?.harness === "claude" && snapshot.registration.transcriptPath) {
+    const changed = detected.sessionNoted === true && snapshot.registration?.sessionId !== detected.sessionUuid;
+    if (!changed && snapshot.registration?.harness === "claude" && snapshot.registration.transcriptPath) {
       const exists = existsSync(snapshot.registration.transcriptPath);
       return {
         adapterId: "claude",
@@ -219,7 +228,7 @@ export const claudeAdapter: HarnessAdapter = {
         adapterId: "claude",
         status: foundPath ? "ready" : "pending_first_turn",
         confidence: "exact",
-        evidence: "osc7577_resume_uuid",
+        evidence: detected.sessionNoted ? "claude_session_note" : "osc7577_resume_uuid",
         sessionId: detected.sessionUuid,
         path: foundPath ?? expectedPath,
       };

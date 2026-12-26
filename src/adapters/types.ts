@@ -53,6 +53,8 @@ export interface DetectedHarness {
   isForegroundItself: boolean;
   foregroundChildName?: string;
   sessionUuid?: string;
+  /** The conversation is the one the harness's own note for this program names, not the one it was started with. */
+  sessionNoted?: boolean;
   isRemoteSsh?: boolean;
 }
 

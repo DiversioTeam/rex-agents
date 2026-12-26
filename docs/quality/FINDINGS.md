@@ -518,3 +518,30 @@ Left open after it:
 - `acct use NAME` moves a shell, which is in no project until something is started from it: a project's settings are asked when a peer is started, not when the shell is moved.
 - A machine that hides other users' programs from `ps` can't show what started a command: `takeover on` and `--self` are refused there.
 - A lease runs out after four hours; a pane started with wider permissions than usual gets a copy with the usual ones after that.
+
+
+### First real moves between two sign-ins (2026-12-26)
+
+The owner's own sign-ins for a personal and a company plan, in a configuration of its own: a tab moved by command and a tab that moved itself, with Claude Code 2.1.358 and Codex 0.179 on Linux. All four went through in the end, and each copy answered with the word it was told before the move. Nothing below was found by a test or a reader; each has a test now, under "what the first real moves between two sign-ins found stays found" and beside it.
+
+| # | Was | Found | Fixed |
+| --- | --- | --- | --- |
+| Z01 | Breaking | Claude on that machine tells the terminal nothing about its conversation. Every Claude tab a person had started was "can't be told for certain": none could be moved. | Claude's own note for the running program says it, for that very program. It is believed over what the pane was started with. |
+| Z02 | Breaking | In the new tab Claude asks whether a conversation another account started may be copied. The move saw "a start-up prompt", closed the tab and gave up: no conversation could change account at all. | The move answers that one question and says so. Another question stops it, and what was asked is shown. |
+| Z03 | Breaking | Codex asked "Hooks need review" in the account's folder, where the same hooks have another path. | The answer given for the usual folder is said again for the account's, for the same file with the same mark. |
+| Z04 | Breaking | After each turn Claude draws a suggestion in its input box. It was read as something typed: a move by the agent itself waited until it gave up. | Faint letters are told from typed ones in the terminal's own output. |
+| Z05 | Breaking | A question to a new Codex pane was pasted and never sent: its first screen has no rules and drifting dots, a full row is followed by an empty one, and the mark of more above touches the text. | The paste is confirmed on that screen. What was strict stays strict. |
+| Z06 | Breaking | Codex on Linux shows no other program which conversation a tab runs that was started without one, and the answer was "nothing has been said yet". | It tells its own commands: the move is asked for from inside the tab. From outside the answer says so. |
+| Z07 | Hurts | The command that asked for the move from the tab's shell mode was written down as the person's, and called the move off. | What is typed to the shell is not said to the agent. |
+
+Seen and left as it is:
+
+- An agent in a pane, asked by another agent to move itself, said no twice: on that machine an account change needs the owner's word, and a peer's request is not that. Whether an agent moves by itself when its own plan runs out was not seen; that needs a plan to run out.
+- A waiter that was stopped leaves its request behind; the next request takes it over.
+- No recording of a real move: it would show real accounts, and this repository is public.
+
+Left open after it:
+
+- On macOS none of this was tried. There the note's own time stands in for the system's count of when a program started.
+- A conversation Codex named to its command stays the pane's on record. A new conversation started in the same Codex afterwards is not seen.
+- A person who moves their own tab from its shell mode needs the account to be one that takes over, as an agent does.

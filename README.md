@@ -404,6 +404,10 @@ An account's own folder shares settings, skills, plugins and conversations with 
 sign-in is separate. Each shared name is a link into the usual folder, made by `account add` and topped up at every
 start, so a skill or a setting added on one account is there on the others.
 
+Codex asks once for each folder whether the hooks in it may run. An account's folder has the same hooks file under
+another path, so what you answered for the usual folder is said again for the account's: only for a hook you allowed,
+and only as long as the file is what it was when you allowed it.
+
 ```bash
 rex-agents account share personal           # what each folder shares, and links what is missing
 ```
@@ -439,14 +443,25 @@ the pane it came from is looked at once more. Only then do its aliases go to the
 is on. The pane it came from stays open as the way back until you close it; `--close` closes one that `rex-agents`
 started, and a pane you started is never closed.
 
-How the copy is shown to hold the conversation: Claude tells the terminal which conversation it runs, and leaves when it
-can't find the one it was to copy. Codex writes the copy down at once, with the conversation it was copied from. What a
-screen says counts for neither.
+How a tab's conversation is known, and how the copy is shown to hold it: Claude keeps a note for each of its running
+programs in the folder with its settings, naming the conversation on its screen, and leaves when it can't find the one
+it was to copy. Codex writes the copy down at once, with the conversation it was copied from. What a screen says counts
+for neither.
+
+Claude asks in the new tab whether a conversation that another account started may be copied to the one signed in
+there, since its history then goes to that account. The move is your yes to that: it answers this one question, only in
+the tab it opened itself, only when the account the question names is the one signed in to the folder you asked for,
+and it says that it did. Any other question stops the move, which then shows what was asked and leaves everything as
+it was.
+
+Codex on Linux shows no other program which conversation runs in a tab that was started without one (plain `codex`),
+so such a tab can't be moved from outside. It does tell the commands it starts itself. In that tab, type
+`!rex-agents account move --self NAME`, or start the conversation again with `codex resume` and its id.
 
 The first reply on the new account reads the whole conversation again, at that account's cost. Whether a provider lets
-a conversation continue under another account is the provider's decision. It was tried with Claude between two Max
-accounts and worked. It was not tried with Codex, which marks each conversation with the account that made it. If the
-first reply fails, the old tab still has everything.
+a conversation continue under another account is the provider's decision. On 2026-12-26 it was tried between two real
+sign-ins, with Claude Code 2.1 and Codex 0.179, in a tab that was moved and in a tab that moved itself: each copy
+answered with what was said before the move. If the first reply fails, the old tab still has everything.
 
 #### Let agents move themselves
 
@@ -465,6 +480,10 @@ rex-agents account move --status            # how it went
 `takeover NAME on` asks you to type the account's name at a terminal, and refuses a command that has none, as every
 command an agent runs. That is a threshold, not a lock: an agent that can write your files could write this one too.
 Signing in to another account under that name takes the word back.
+
+You can use the same from inside a tab of your own: `!rex-agents account move --self personal` in Claude's or Codex's
+shell mode moves the conversation you are looking at, with no name or id to find. What is typed to the shell there is
+not counted as something said to the agent.
 
 `--self` checks at once what can never work, then leaves one waiter behind for that one request. Before it acts the waiter
 asks again whether you still allow it, whether the time is up, and whether the pane still runs the program and the
