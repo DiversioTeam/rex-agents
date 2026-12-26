@@ -34,6 +34,6 @@ test("TERM-2 wrapped command descriptions align with their shorter neighbors", (
   assert.equal(result.status, 0);
   const rows = result.stdout.split("\n");
   const column = (name: string, token: string) => rows.find(line => line.startsWith("  " + name + " "))!.indexOf(token);
-  assert.equal(column("doctor", "Check"), column("hosts", "List"));
-  assert.equal(column("fanout", "Ask"), column("hosts", "List"));
+  assert.equal(column("doctor", "Check"), column("hosts", "See"));
+  assert.equal(column("fanout", "Ask"), column("hosts", "See"));
 });

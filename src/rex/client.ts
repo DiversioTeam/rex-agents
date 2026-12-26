@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { quotable } from "../security/redact.js";
 import type { Osc7501Record } from "./osc.js";
 
 export class RexSandboxError extends Error {
@@ -96,6 +97,8 @@ export interface RexBlockModes {
 export interface RexHostEntry {
   label: string;
   endpoint?: string;
+  /** Every address Rex tries, in turn. */
+  endpoints?: string[];
   address?: string;
   this_machine?: boolean;
   reached?: boolean;
@@ -106,6 +109,59 @@ export interface RexHostsResponse {
   home?: RexHostEntry | null;
   hosts?: RexHostEntry[];
   warnings?: string[];
+}
+
+/** One readable line of a Rex error. Rex lists every address it tried, and Node repeats the whole command. */
+export function shortProblem(err: unknown): string {
+  const text = (err instanceof Error ? err.message : String(err)).slice(0, 8_000);
+  const first = text.split("\n").map((row) => row.replace(/^(?:Error|Command failed):\s*/, "").trim())
+    .find((row) => row && !/--server |^probing /.test(row)) ?? "";
+  // Another machine may have written it, so it stays in quotes.
+  return `Rex says "${quotable(first.split(": ").slice(-2).join(": "), 140) || "nothing"}"`;
+}
+
+/** Rex 1.0 wraps each host as { host: { label, endpoints, ... }, from, held }. Older builds listed the fields directly. */
+export function readHostEntry(entry: unknown): RexHostEntry[] {
+  if (!entry || typeof entry !== "object") return [];
+  const outer = entry as Record<string, unknown>;
+  const host = (outer.host && typeof outer.host === "object" ? outer.host : outer) as Record<string, unknown>;
+  const label = typeof host.label === "string" ? host.label.trim() : "";
+  if (!label) return [];
+  const endpoints = Array.isArray(host.endpoints) ? host.endpoints.filter((e): e is string => typeof e === "string") : [];
+  const endpoint = typeof host.endpoint === "string" ? host.endpoint : endpoints[0];
+  return [{
+    label,
+    ...(endpoint ? { endpoint } : {}),
+    ...(endpoints.length ? { endpoints } : {}),
+    ...(typeof host.address === "string" ? { address: host.address } : {}),
+    ...(typeof host.host_id === "string" && host.host_id ? { host_id: host.host_id } : {}),
+    ...(host.this_machine === true || outer.this_machine === true ? { this_machine: true } : {}),
+    ...(typeof outer.reached === "boolean" ? { reached: outer.reached } : typeof host.reached === "boolean" ? { reached: host.reached } : {}),
+  }];
+}
+
+/** Every address Rex tries for a host, in turn. */
+export function addressesOf(host: RexHostEntry): string[] {
+  return host.endpoints ?? [host.endpoint ?? host.address ?? ""].filter(Boolean);
+}
+
+/**
+ * An earlier entry of Rex's list that leads to the same machine: Rex saved the same machine ID for both, or tries the
+ * same address first and one of the two has no other way than the other has. Only this machine's own list decides that.
+ * What a machine says its ID is doesn't.
+ */
+export function sameMachineAs(host: RexHostEntry, earlier: readonly RexHostEntry[]): RexHostEntry | undefined {
+  const mine = addressesOf(host);
+  return earlier.find((other) => {
+    if (host.host_id && other.host_id) return host.host_id === other.host_id;
+    const theirs = addressesOf(other);
+    return mine.length > 0 && mine[0] === theirs[0] && (mine.every((address) => theirs.includes(address)) || theirs.every((address) => mine.includes(address)));
+  });
+}
+
+/** Whether a host that surely is the same machine as one that didn't answer has another way to it. */
+export function hasOtherWay(host: RexHostEntry, failed: RexHostEntry): boolean {
+  return addressesOf(host).some((address) => !addressesOf(failed).includes(address));
 }
 
 export interface NewPaneResult {
@@ -201,18 +257,16 @@ export interface RexClient {
 export function isRexClientSameAsLocal(rex: RexClient, who?: RexWhoami): boolean {
   if (!rex.server) return true;
   const resolvedWho = who ?? rex.whoami();
-  if (resolvedWho.block_id) return true;
   if (rex.forServer) {
     try {
       const localProbe = rex.forServer(undefined);
-      if (localProbe !== rex && !localProbe.server) {
-        return localProbe.whoami().instance_id === resolvedWho.instance_id;
-      }
+      // This machine's own answer decides. The other side could claim a pane of the caller's.
+      if (localProbe !== rex && !localProbe.server) return localProbe.whoami().instance_id === resolvedWho.instance_id;
     } catch {
       return false;
     }
   }
-  return false;
+  return Boolean(resolvedWho.block_id);
 }
 
 function extractRexErrorDetail(err: unknown): string {
@@ -382,7 +436,8 @@ export class CliRexClient implements RexClient {
   }
 
   listHosts(): RexHostsResponse {
-    return this.runJson<RexHostsResponse>(["hosts", "--json"], { omitServerFlag: true });
+    const answer = this.runJson<Omit<RexHostsResponse, "hosts"> & { hosts?: unknown[] }>(["hosts", "--json"], { omitServerFlag: true });
+    return { ...answer, hosts: (Array.isArray(answer.hosts) ? answer.hosts : []).flatMap(readHostEntry) };
   }
 
   whoami(): RexWhoami {

@@ -2,7 +2,7 @@ import { posix as posixPath } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
 import type { BlockInspectionSnapshot, HarnessCapabilities, TranscriptRef } from "../adapters/types.js";
-import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { hasOtherWay, isRexClientSameAsLocal, type RexClient, type RexHostEntry, sameMachineAs, shortProblem } from "../rex/client.js";
 import { evaluateProgramStatusTree, type EvaluatedStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
@@ -104,12 +104,16 @@ export interface DiscoveryResult {
   callerRepo: RepoScopeIdentity;
   registeredAliases?: readonly PaneAliasRecord[];
   agents: DiscoveredAgentPane[];
+  /** Panes that didn't answer. An agent may be in one of them. */
+  unreadPanes?: number;
 }
 
 export interface MultiHostDiscoveryResult {
   agents: DiscoveredAgentPane[];
   hostResults: Array<{ host: string; serverInstanceId: string; hostId: string; agentCount: number }>;
   hostErrors: Array<{ host: string; error: string }>;
+  /** Machines that answered, with something about them a person should know. */
+  hostWarnings: Array<{ host: string; warning: string }>;
 }
 
 export interface DiscoverOptions {
@@ -189,6 +193,7 @@ export function discoverAgents(
   }
 
   const agents: DiscoveredAgentPane[] = [];
+  let unread = 0;
 
   for (const sess of targetSessions) {
     const batch = rex.discoverSession?.(sess.session_id);
@@ -227,6 +232,7 @@ export function discoverAgents(
         resumeRecords = pane?.resume ?? rex.getBlockResumeRecords(blk.block_id);
         rawTitle = pane?.title ?? rex.getBlockTitle(blk.block_id);
       } catch {
+        unread++;
         continue;
       }
 
@@ -450,6 +456,7 @@ export function discoverAgents(
     callerRepo,
     registeredAliases: activeAliases.filter((a) => visibleBlockIds.has(a.blockId)),
     agents,
+    ...(unread ? { unreadPanes: unread } : {}),
   };
   Object.defineProperty(result, ALL_REGISTERED_ALIASES, {
     value: activeAliases,
@@ -470,11 +477,14 @@ export function discoverAgentsAcrossHosts(
   const agents: DiscoveredAgentPane[] = [];
   const hostResults: MultiHostDiscoveryResult["hostResults"] = [];
   const hostErrors: MultiHostDiscoveryResult["hostErrors"] = [];
-  const seenServerInstances = new Set<string>();
+  let localHostId: string | undefined;
+  const hostWarnings: MultiHostDiscoveryResult["hostWarnings"] = [];
+  const seenServerInstances = new Map<string, string>();
 
   try {
     const localDisc = discoverAgents(localRex, registry, opts);
-    seenServerInstances.add(localDisc.serverInstanceId);
+    localHostId = localDisc.callerHostId;
+    seenServerInstances.set(localDisc.serverInstanceId, "this machine");
     agents.push(...localDisc.agents);
     hostResults.push({
       host: "local",
@@ -493,25 +503,35 @@ export function discoverAgentsAcrossHosts(
     hostErrors.push({ host: "hosts", error: sanitizeHostError(err) });
   }
 
-  const remoteLabels: string[] = [];
+  const remoteHosts: RexHostEntry[] = [];
   const seenLabels = new Set<string>();
   for (const h of hostsResp?.hosts ?? []) {
     const label = h.label?.trim();
-    if (!label || h.this_machine || seenLabels.has(label)) continue;
+    if (!label || h.this_machine || (h.host_id !== undefined && h.host_id === localHostId) || seenLabels.has(label)) continue;
     seenLabels.add(label);
-    remoteLabels.push(label);
+    remoteHosts.push({ ...h, label });
   }
 
   if (localRex.forServer) {
-    for (const label of remoteLabels) {
+    const answered: RexHostEntry[] = [];
+    const failed: RexHostEntry[] = [];
+    for (const host of remoteHosts) {
+      const { label } = host;
+      if (sameMachineAs(host, answered)) continue;
+      const silent = sameMachineAs(host, failed);
+      if (silent && !hasOtherWay(host, silent)) continue;
       try {
         const remoteClient = localRex.forServer(label);
         const remoteDisc = discoverAgents(remoteClient, registry, {
           ...opts,
           sessionId: opts.sessionId ?? "all",
         });
-        if (seenServerInstances.has(remoteDisc.serverInstanceId)) continue;
-        seenServerInstances.add(remoteDisc.serverInstanceId);
+        // Any machine can say any ID, so nothing is left out because of it.
+        const other = seenServerInstances.get(remoteDisc.serverInstanceId);
+        if (other) hostWarnings.push({ host: label, warning: `it gives the same ID as ${other}: a second way to reach it, so its agents are listed twice, or a machine posing as it` });
+        else seenServerInstances.set(remoteDisc.serverInstanceId, label);
+        // When another machine answers than the one Rex saved, this host's second way may still lead to the right one.
+        if (!host.host_id || host.host_id === remoteDisc.callerHostId) answered.push(host);
         agents.push(...remoteDisc.agents);
         hostResults.push({
           host: label,
@@ -520,12 +540,13 @@ export function discoverAgentsAcrossHosts(
           agentCount: remoteDisc.agents.length,
         });
       } catch (err: unknown) {
-        hostErrors.push({ host: label, error: sanitizeHostError(err) });
+        failed.push(host);
+        hostErrors.push({ host: label, error: shortProblem(err) });
       }
     }
   }
 
-  return { agents, hostResults, hostErrors };
+  return { agents, hostResults, hostErrors, hostWarnings };
 }
 
 /**

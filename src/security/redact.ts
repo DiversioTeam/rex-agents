@@ -45,6 +45,16 @@ export function sanitizeSingleLine(input: string | undefined | null, maxChars = 
 }
 
 /**
+ * Words another machine wrote, to be shown in quotes: one short line in which nothing can look like the end of the
+ * quotes, or like code. The length is cut first, because the patterns above get slow on a very long hostile text.
+ */
+export function quotable(value: unknown, chars: number): string {
+  if (typeof value !== "string") return "";
+  const plain = sanitizeSingleLine(value.slice(0, 2_000).replace(ANSI_ESCAPE_RE, ""), 2_000).replace(/[^\p{L}\p{M}\p{N}\s.,:;!?()/+&%#@_=*~'-]/gu, "'").replace(/\s+/g, " ");
+  return redactSecrets(sanitizeSingleLine(plain, chars));
+}
+
+/**
  * Redact common credential and token formats from peer transcripts and outputs.
  */
 export function redactSecrets(input: string): string {

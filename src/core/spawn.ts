@@ -1,3 +1,4 @@
+import { findHarnessOnHost } from "./hosts.js";
 import { requirePrompt } from "./prompt.js";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
@@ -6,7 +7,7 @@ import { inspect } from "node:util";
 import { AdapterRegistry } from "../adapters/registry.js";
 import { checkEffort, getRemoteBinaryEnvVar, hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
-import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { CliRexClient, isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   createPreSpawnLease,
@@ -143,11 +144,13 @@ export function checkedWriteDir(adapter: HarnessAdapter, opts: {
   return root;
 }
 
-function getRemoteAbsoluteBinaryPath(
+async function getRemoteAbsoluteBinaryPath(
   adapter: HarnessAdapter,
-  server: string,
+  rex: RexClient,
+  hostId: string,
   env: NodeJS.ProcessEnv,
-): string {
+): Promise<string> {
+  const server = rex.server!;
   const envKey = getRemoteBinaryEnvVar(adapter.id);
   const override = env[envKey]?.trim();
   const preferredName = adapter.primaryBinaryName?.trim() || adapter.id;
@@ -163,9 +166,11 @@ function getRemoteAbsoluteBinaryPath(
   if (preferredName.startsWith("/") && !hasDisallowedControlChar(preferredName)) {
     return preferredName;
   }
+  const found = rex instanceof CliRexClient ? await findHarnessOnHost(server, hostId, adapter.id, rex.binaryPath, env) : undefined;
+  if (found) return found;
   throw new Error(
     `Remote spawn on "${server}" requires an absolute executable path so --shell=none never relies on remote PATH or shell aliases. ` +
-      `Set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
+      `${adapter.displayName} wasn't found there, or looking took too long. See \`rex-agents hosts ${server}\`, or set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
   );
 }
 
@@ -252,7 +257,7 @@ export async function openPeerPaneInRex(
 
   const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
   const remoteAbsBin = isEffectivelyRemote
-    ? getRemoteAbsoluteBinaryPath(adapter, rex.server!, env)
+    ? await getRemoteAbsoluteBinaryPath(adapter, rex, who.host_id, env)
     : undefined;
   const launchAdapter: HarnessAdapter = isEffectivelyRemote
     ? Object.assign(Object.create(adapter) as HarnessAdapter, {
@@ -326,7 +331,7 @@ export async function openPeerPaneInRex(
           command: launchCommand,
         });
 
-  const blockId = created.block_ids[0];
+  const blockId = created.block_ids?.[0];
   if (!blockId) {
     await updateLease(lease.leaseId, { status: "released" }, env);
     throw new Error(`Rex did not return a block_id when spawning ${adapter.id}`);
