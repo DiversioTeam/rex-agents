@@ -403,3 +403,24 @@ Still open after it, on purpose or for want of a way to try it:
 - The MCP tools don't say in their answer that Pi, or a peer started as it is, was not checked; the server's own log does.
 - What is shared is shared whole (Codex's `config.toml`, the `plugins` folder).
 - Not forced by a test: aliases given back when one can't be moved; the mend when a program saves in that very moment.
+
+### Three testers who used it (2026-12-26)
+
+Astra at extra high, Carbon at high and Claude at high each got a copy of the tool and invented homes, and about twelve minutes to make the `account` commands lose a file, share a sign-in or say something untrue: 1,443, 387 and about 520 commands. What they saw, fixed with a test each under "what three testers found by using it stays found":
+
+| # | Was | Seen | Fixed |
+| --- | --- | --- | --- |
+| U01 | Breaking | Codex's provider said in a parent table, with dots or in braces was not seen; a `config.toml` that is not TOML, has bare carriage returns, zeros or another encoding read as fine. (All three.) | The settings are read as TOML, whole. What is not TOML this reader is sure of refuses. A table of 26 cases, with ordinary settings among them. |
+| U02 | Breaking | A usual folder that may not be entered, or is a link in a circle, read as "no settings". | Only "not there" is no settings. |
+| U03 | Breaking | `takeover on` took the name from a terminal that a program made for it. | The programs the command was started from are looked at: a coding agent among them is a no. Still a threshold, not a lock. |
+| U04 | Breaking | A file named like the record of links, in a form this version did not write, was written over. | Kept; nothing is recorded there. |
+| U05 | Hurts | A failed `add` left one harness's folder, and folders in the usual one; a failed `share` had changed one harness. | All or none, for both. |
+| U06 | Hurts | The usual folder a file, conversations a file or a link to nowhere, an account's folder a file or gone: called ready or shared, or blamed on the wrong folder. | `unknown`, `unfit`, and the folder that is wrong is named. |
+| U07 | Hurts | Claude's `forceLoginMethod`, other clouds' variables, a key kept beside the sign-in, an `env` that is a list, a project's own settings. | All counted; a project's settings count in the folder the peer starts in. |
+| U08 | Hurts | An empty folder that was there got no links and no word; a read-only usual folder got two untrue sentences. | An empty folder shares like a new one; `add` names what it linked and what it could not. |
+| U09 | Hurts | The same value in other quotes was refused; a mark before the first character made settings unreadable. | Both read as what they mean. |
+| U10 | Small | A read-only note was replaced; a refusal made folders; a long name got a label that `add` refused; the live list said nothing of what it didn't understand; a missing `--then-file` printed a raw error; `OPENAI_BASE_URL` stayed in a switched shell. | Each fixed. |
+
+They found nothing in: odd names and labels, links in the account's folder, files of the account's own, a damaged note, twelve and sixteen commands at once, a second sign-in in a folder, one sign-in in two folders, every `move` refusal, huge settings files, the copy of MCP servers, quotes and spaces in the home path.
+
+Seen and left: a command without a Rex server waits half a minute before it says so (all commands do); `--harness` given twice keeps the last; a profile nobody chose and a provider nobody selected are not counted.

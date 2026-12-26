@@ -228,7 +228,7 @@ export async function openPeerPaneInRex(
   const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
   // One decision about accounts for this pane, asked once it is known where the pane really opens: this machine
   // reached by its own host label is this machine. Another machine has folders of its own and is asked nothing.
-  const pane = isEffectivelyRemote ? { env, prefix: [] as string[], launch: undefined } : paneLaunch(adapter.id, { account: opts.account, asIs: opts.asIs }, env);
+  const pane = isEffectivelyRemote ? { env, prefix: [] as string[], launch: undefined } : paneLaunch(adapter.id, { account: opts.account, asIs: opts.asIs, cwd: opts.cwd || process.cwd() }, env);
   const accountLaunch = pane.launch;
   env = pane.env;
 
@@ -768,7 +768,7 @@ export async function runHeadlessPeer(
   if (!adapter || !adapter.buildHeadlessExec) {
     throw new Error(`Harness "${opts.harness}" does not support --headless execution`);
   }
-  env = accountLaunchEnv(adapter.id, opts.account, env, opts.asIs);
+  env = accountLaunchEnv(adapter.id, opts.account, env, opts.asIs, opts.cwd || process.cwd());
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
   assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "run headless");

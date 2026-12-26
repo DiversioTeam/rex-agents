@@ -141,7 +141,7 @@ export async function fanoutPeers(
     // Every sign-in is checked before the first peer starts: one wrong folder stops all of them. Also the
     // account the caller's shell is on, when none was named.
     if (opts.account || !isEffectivelyRemote) {
-      const decision = decideLaunch(ad.id, { account: opts.account, how: mode === "headless" ? "headless" : "pane", asIs: opts.asIs }, env);
+      const decision = decideLaunch(ad.id, { account: opts.account, how: mode === "headless" ? "headless" : "pane", asIs: opts.asIs, cwd: opts.cwd || process.cwd() }, env);
       if (decision.kind === "refused") throw new Error(decision.reason);
     }
     if (!isEffectivelyRemote) {

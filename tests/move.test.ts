@@ -486,6 +486,11 @@ test("an agent moves its own conversation only where the person allowed it, and 
     setTakesOver("personal", true, w.env);
     delete w.env.REX_BLOCK;
     await assert.rejects(wait(w, "made-up"), /A waiter runs only for a move that was asked for with: rex-agents account move --self NAME\. Nothing was changed/);
+    // Nor for a request that is another waiter's.
+    const other = await own();
+    ask(other);
+    await assert.rejects(wait(other, "not-this-one"), /A waiter runs only for a move that was asked for/);
+    assert.equal(other.fake.opened.length, 0);
     // Nor for a request that somebody wrote by hand for an account the person never allowed.
     setTakesOver("personal", false, w.env);
     mkdirSync(moves(w), { recursive: true });

@@ -19,6 +19,7 @@ import { redactSecrets } from "./security/redact.js";
 import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -275,13 +276,15 @@ function shareLines(rows: ReturnType<typeof shareAccount>, all: boolean): string
       if (all) lines.push(`${who} is the usual folder itself (${row.hub}).`);
       continue;
     }
-    const nothing = row.shared.length + row.own.length + row.diverged.length + row.absent.length === 0;
+    const nothing = row.shared.length + row.own.length + row.diverged.length + row.absent.length + row.unfit.length + row.proposed.length + row.failed.length === 0;
     if (nothing) {
       if (all) lines.push(row.harness === "pi" ? `${who} shares nothing: who is signed in to Pi can't be checked, so its folder is kept apart.` : `${who} shares nothing: ${row.hub} is not there.`);
       continue;
     }
     if (all) lines.push(`${who} shares with ${row.hub}: ${row.shared.join(", ") || "nothing yet"}.`);
     if (row.mended.length) lines.push(`  linked again: ${row.mended.join(", ")}.`);
+    if (row.unfit.length) lines.push(`${all ? "  " : `${who}: `}not shared: ${row.unfit.join(", ")}. What stands under that name in ${row.hub} is not a folder or file of the usual kind, or leads back to that folder itself.`);
+    if (row.failed.length) lines.push(`${all ? "  " : `${who}: `}could not be linked: ${row.failed.join(", ")} (${row.why}).`);
     if (row.own.length) lines.push(`${all ? "  " : `${who}: `}its own, not shared: ${row.own.join(", ")}. To share one, move it away from ${row.home} and run: rex-agents account share ${row.account}`);
     for (const name of row.diverged) {
       lines.push(
@@ -291,6 +294,23 @@ function shareLines(rows: ReturnType<typeof shareAccount>, all: boolean): string
     }
   }
   return lines;
+}
+
+/** Whether one of the programs this command was started from is a coding agent. `false` where that can't be seen. */
+function startedByAnAgent(): string | null {
+  const agents = /^(claude|codex|agy|antigravity|pi|opencode|aider|gemini)$/;
+  let pid = process.ppid;
+  for (let hop = 0; hop < 24 && pid > 1; hop++) {
+    const out = spawnSync("ps", ["-o", "ppid=,args=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
+    const line = (out.stdout ?? "").trim();
+    const match = /^(\d+)\s+(.*)$/.exec(line);
+    if (!match) return null;
+    const words = match[2]!.split(/\s+/).slice(0, 3).map((word) => basename(word));
+    const found = words.find((word) => agents.test(word));
+    if (found) return found;
+    pid = Number(match[1]);
+  }
+  return null;
 }
 
 /** `rex-agents account ...`: names for sign-ins. Never starts, stops or signs in anything itself. */
@@ -372,13 +392,24 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
       }
     }
     const along = broughtAlong();
-    const fresh = flags.booleans.has("--usual") ? [] : shareAccount(name, harnesses, { dry: true }).filter((row) => !row.usual && row.shared.length > 0);
-    const came = fresh.length
-      ? `\n\nThe new folders share settings, skills and conversations with the usual ones (${fresh.map((row) => row.harness).join(", ")}). Only the sign-in is their own. See: rex-agents account share ${name}` +
+    let looked: ReturnType<typeof shareAccount> = [];
+    try {
+      looked = flags.booleans.has("--usual") ? [] : shareAccount(name, harnesses, { dry: true }).filter((row) => !row.usual);
+    } catch {
+      // A folder that is not one is said by the table above and by `account list`.
+    }
+    const fresh = looked.filter((row) => row.shared.length > 0);
+    // Only what is linked is called shared, by its name. What was left out is said with the reason.
+    const apart = looked.filter((row) => row.shared.length === 0 && row.proposed.length > 0).map((row) => row.harness);
+    const short = looked.filter((row) => row.shared.length > 0 && row.proposed.length > 0);
+    const came = (fresh.length
+      ? `\n\nShared with the usual folders, so only the sign-in is the account's own:\n${fresh.map((row) => `  ${row.harness}: ${row.shared.join(", ")}`).join("\n")}\nSee: rex-agents account share ${name}` +
+        short.map((row) => `\nNot linked yet on ${row.harness}: ${row.proposed.join(", ")}. Try: rex-agents account share ${name}`).join("") +
         along.filter((one) => one.seeded).map((one) =>
           `\nClaude keeps its MCP servers and trusted folders with the sign-in, so those were copied once: ${one.seeded!.servers.length} server${one.seeded!.servers.length === 1 ? "" : "s"}, ${one.seeded!.trusted} trusted folder${one.seeded!.trusted === 1 ? "" : "s"}.` +
           (one.seeded!.left.length ? ` Left out, because it carries a key of its own: ${one.seeded!.left.join(", ")}.` : "")).join("")
-      : "";
+      : "") +
+      (apart.length ? `\n\nThe ${apart.join(" and ")} folder${apart.length === 1 ? " was" : "s were"} there already with something in ${apart.length === 1 ? "it" : "them"}, so nothing was linked into ${apart.length === 1 ? "it" : "them"}. To share settings, skills and conversations: rex-agents account share ${name}` : "");
     say({ accounts: rows, shares: fresh, broughtAlong: along }, accountRows(rows) + came + (todo.length
       ? "\n\nSign in once in each folder, then record it:\n" + todo.map((row) => `  ${signInHint(row.harness, row.usual ? null : row.home)}`).join("\n") + `\n  rex-agents account adopt ${name}`
       : ""));
@@ -419,14 +450,17 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
     const width = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
     const table = rows.map((row) => row.map((cell, column) => cell.padEnd(width[column]!)).join("  ").trimEnd()).join("\n");
     const why = shown.filter((row) => !row.ready && row.why).map((row) => `${row.harness} ${row.account}: ${row.why}`);
+    // What the note says and this version doesn't understand is said here as in the list: an account may be in it.
+    const trouble = noteAdvice();
+    if (trouble) process.exitCode = 1;
     const loose = (harnesses.length ? unnamed.filter((row) => harnesses.includes(row.harness)) : unnamed).map((row) =>
       row.usual
         ? `Somebody is signed in to ${row.harness} in its usual folder, and that sign-in has no name. Name it: rex-agents account add NAME --usual --harness ${row.harness}`
         : `Somebody is signed in to ${row.harness} in ${row.folder}, and that sign-in has no name. Name it: rex-agents account add ${basename(row.folder)} --harness ${row.harness}, then: rex-agents account adopt ${basename(row.folder)} ${row.harness}`);
-    say({ accounts: shown, unnamed: harnesses.length ? unnamed.filter((row) => harnesses.includes(row.harness)) : unnamed }, shown.length || loose.length
+    say({ accounts: shown, unnamed: harnesses.length ? unnamed.filter((row) => harnesses.includes(row.harness)) : unnamed, notUnderstood: noteTrouble() }, shown.length || loose.length
       ? [shown.length ? table : "No accounts are named yet.", ...(why.length ? ["", ...why] : []), ...(loose.length ? ["", ...loose] : []),
-        "", "ready: its recorded sign-in is the one in its folder. takes over: you allowed agents to move their own work there without asking."].join("\n")
-      : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+        "", "ready: its recorded sign-in is the one in its folder. takes over: you allowed agents to move their own work there without asking."].join("\n") + trouble
+      : trouble ? `No account in the note could be used.${trouble}` : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
     return;
   }
   if (sub === "takeover") {
@@ -788,7 +822,14 @@ async function main(): Promise<void> {
       const stray = ["--harness", "--label"].find((flag) => flags.values.has(flag)) ?? (flags.booleans.has("--usual") ? "--usual" : undefined);
       if (stray) throw new Error(`account move doesn't take ${stray}. Nothing was changed.`);
       const thenFile = flags.values.get("--then-file");
-      const then = flags.values.get("--then") ?? (thenFile ? readFileSync(thenFile, "utf8") : undefined);
+      let then = flags.values.get("--then");
+      if (then === undefined && thenFile) {
+        try {
+          then = readFileSync(thenFile, "utf8");
+        } catch {
+          throw new Error(`${thenFile} can't be read, so there is nothing to tell the new tab. Nothing was changed.`);
+        }
+      }
       if (flags.booleans.has("--status")) {
         const block = flags.positionals[1] ?? process.env.REX_BLOCK?.trim() ?? getRex().whoami().block_id;
         const status = block ? readMoveStatus(block) : null;
@@ -858,7 +899,10 @@ async function main(): Promise<void> {
       // run by an agent has no terminal to be asked at. It is a threshold, not a lock: whoever can write the
       // person's files can write this one too.
       const name = flags.positionals[1]!;
-      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      // A terminal is not yet a person: an agent's shell can have one. So the programs this command was started
+      // from are looked at too, and one of them being a coding agent is a no.
+      const agent = startedByAnAgent();
+      if (!process.stdin.isTTY || !process.stdout.isTTY || agent) {
         throw new Error(
           `Only a person at a terminal can allow that. Type it yourself in a terminal: rex-agents account takeover ${name} on. Nothing was changed.` +
             (process.env.REX_BLOCK ? " If you are an agent: ask the user, and do not look for another way." : ""),

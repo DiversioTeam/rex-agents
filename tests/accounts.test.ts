@@ -1690,7 +1690,7 @@ test("Claude's servers and trusted folders come along once, without who is signe
   }));
   const cli = join(process.cwd(), "dist", "src", "cli.js");
   const add = spawnSync(process.execPath, [cli, "account", "add", "personal"], { encoding: "utf8", env: { PATH: process.env.PATH, ...env } });
-  assert.match(add.stdout, /The new folders share settings, skills and conversations with the usual ones \(claude, codex\)\. Only the sign-in is their own/);
+  assert.match(add.stdout, /Shared with the usual folders, so only the sign-in is the account's own:\n  claude: settings\.json, CLAUDE\.md, skills, .*projects.*\n  codex: config\.toml, skills, .*sessions/);
   assert.match(add.stdout, /copied once: 2 servers, 1 trusted folder\. Left out, because it carries a key of its own: screen, ledger, flagged, joined, hook, odd, tracker, search, hooked, login\./);
   const path = join(getAccountHome("claude", "personal", env), ".claude.json");
   assert.equal(statSync(path).mode & 0o777, 0o600);
@@ -1998,6 +1998,7 @@ test("what the review of sharing found stays found", async (t) => {
     const usual = lived(env);
     const claude = getAccountHome("claude", "personal", env);
     mkdirSync(claude, { recursive: true });
+    writeFileSync(join(claude, "notes.txt"), "mine\n");
     addAccount("personal", { harnesses: ["claude"] }, env);
     const dry = shareFolder("claude", usual.claude, claude, { dry: true });
     assert.deepEqual(dry.shared, []);
@@ -2005,7 +2006,8 @@ test("what the review of sharing found stays found", async (t) => {
     assert.deepEqual(links(claude), []);
     const cli = join(process.cwd(), "dist", "src", "cli.js");
     const again = spawnSync(process.execPath, [cli, "account", "add", "personal", "--harness", "claude"], { encoding: "utf8", env: { PATH: process.env.PATH, ...home0(env) } });
-    assert.doesNotMatch(again.stdout, /share settings, skills and conversations/);
+    assert.doesNotMatch(again.stdout, /Shared with the usual folders/);
+    assert.match(again.stdout, /The claude folder was there already with something in it, so nothing was linked into it/);
     shareAccount("personal", ["claude"], {}, env);
     // An upgrade renames the folder of conversations. The link is still there and leads nowhere.
     rmSync(join(usual.claude, "projects"), { recursive: true });
@@ -2103,7 +2105,7 @@ test("what the second review of sharing found stays found", async (t) => {
     symlinkSync(join(kept, "gone"), join(usual.claude, "projects"));
     addAccount("other", { harnesses: ["claude"] }, env);
     const report = shareFolder("claude", usual.claude, getAccountHome("claude", "other", env), { dry: true });
-    assert.ok(report.absent.includes("projects"));
+    assert.ok(report.unfit.includes("projects"));
     assert.equal(report.shared.includes("projects"), false);
     assert.equal(existsSync(join(getAccountHome("claude", "other", env), "projects")), false);
   });
@@ -2136,5 +2138,285 @@ test("what the second review of sharing found stays found", async (t) => {
     writeFileSync(path, JSON.stringify(note));
     assert.throws(() => addAccount("personal", {}, env), /already has a codex entry for "personal" that this version doesn't understand.*nothing was changed/);
     assert.equal(existsSync(getAccountHome("claude", "personal", env)), false);
+  });
+});
+
+test("what three testers found by using it stays found", async (t) => {
+  const cli = join(process.cwd(), "dist", "src", "cli.js");
+  const run = (env: NodeJS.ProcessEnv, args: string[]) => spawnSync(process.execPath, [cli, "account", ...args], { encoding: "utf8", env: { PATH: process.env.PATH, ...home0(env) } });
+  /** Two accounts, both signed in and recorded, with whatever the usual folders hold. */
+  const two = () => {
+    const env = { ...process.env, ...home() };
+    delete env.ANTHROPIC_API_KEY;
+    delete env.CODEX_API_KEY;
+    const usual = lived(env);
+    rmSync(join(usual.claude, ".credentials.json"));
+    addAccount("company", { usual: true }, env);
+    addAccount("personal", {}, env);
+    signIn(env, "claude", "personal", "org-personal");
+    signIn(env, "codex", "personal", "acct-personal");
+    adoptAccount("personal", undefined, env);
+    const kind = (harness: string, account = "personal") => decideLaunch(harness, { account, how: "pane" }, env).kind;
+    return { env, usual, kind };
+  };
+
+  await t.test("Codex's settings are read as TOML, in every way the same thing can be written", () => {
+    const { usual, kind } = two();
+    const held: [string, boolean][] = [
+      // The provider Codex signs in to, said in a parent table, with dots, and in braces.
+      ['[model_providers]\nopenai = { base_url = "https://elsewhere.example", env_key = "OTHER" }\n', true],
+      ['[model_providers]\nopenai.base_url = "https://elsewhere.example"\n', true],
+      ['[model_providers]\n"openai".name = "x"\n', true],
+      ['model_providers = { openai = { base_url = "https://elsewhere.example" } }\n', true],
+      ['model_providers.openai = { base_url = "https://elsewhere.example" }\n', true],
+      // Another provider that is only described, and a profile nobody chose, change nothing.
+      ['[model_providers.other]\nenv_key = "OTHER"\n[profiles.work]\nmodel_provider = "other"\n', false],
+      ['model_providers = { other = { name = "openai" } }\n', false],
+      // The same value in other quotes is the same value.
+      ['model_provider = """openai"""\ncli_auth_credentials_store = \'file\'\n', false],
+      ["model_provider = '''elsewhere'''\n", true],
+      ['forced_login_method = "api"\n', true],
+      ['experimental_bearer_token = "invented"\n', true],
+      // What is not TOML can't be shown to name nothing.
+      ['model = "astra\n[[[\n', true],
+      ["[\n", true],
+      ["=== not settings ===\n", true],
+      ['model = "astra" and more\n', true],
+      ['model = "a"\nmodel = "b"\n', true],
+      ['[a]\nb = 1\n[a]\nc = 2\n', true],
+      ['model = \n', true],
+      ['a = 1\tmodel_provider = "x"\n', true],
+      ['model = "astra"\rmodel_provider = "x"\r', true],
+      ['model = "astra"\n\u0000\u0000model_provider = "x"\n', true],
+      // And ordinary settings, as people have them, read as fine.
+      ['# mine\nmodel = "astra"\nmodel_reasoning_effort = "high"\napproval = true\nlimit = 1_000\nwhen = 2026-01-01T10:00:00Z\n\n[tui]\ntheme = "dark"\n\n[projects."/work/shop api"]\ntrust_level = "trusted"\n\n[[hooks.stop]]\ncommand = ["notify", "done"]\n[[hooks.stop]]\ncommand = [\n  "second", # with a note\n  "one",\n]\n\n[mcp_servers.browser]\ncommand = "npx"\nargs = ["browser-mcp"]\nenv = { DISPLAY = ":1" }\n', false],
+      ["\ufeffmodel = 'astra'\r\n[tui]\r\ntheme = 'dark'\r\n", false],
+      ["", false],
+    ];
+    for (const [config, refused] of held) {
+      writeFileSync(join(usual.codex, "config.toml"), config);
+      assert.equal(kind("codex"), refused ? "refused" : "proven", JSON.stringify(config));
+      assert.equal(kind("codex", "company"), refused ? "refused" : "proven", JSON.stringify(config));
+    }
+    writeFileSync(join(usual.codex, "config.toml"), Buffer.from('model_provider = "x"\n', "utf16le"));
+    assert.equal(kind("codex"), "refused", "another encoding");
+  });
+
+  await t.test("more of Claude's settings that are a way to sign in, and damage that is not called fine", () => {
+    const { usual, kind } = two();
+    for (const settings of [
+      { env: { ANTHROPIC_BEDROCK_BASE_URL: "https://elsewhere.example" } },
+      { env: { ANTHROPIC_VERTEX_BASE_URL: "https://elsewhere.example" } },
+      { env: { AWS_BEARER_TOKEN_BEDROCK: "invented" } },
+      { env: { CLAUDE_CODE_SKIP_BEDROCK_AUTH: "1" } },
+      { env: { CLAUDE_CODE_USE_BEDROCK: "1" } },
+      { env: { ANTHROPIC_CUSTOM_HEADERS: "x: y" } },
+      { forceLoginMethod: "console", forceLoginOrgUUID: "org-other" },
+      { env: ["ANTHROPIC_API_KEY"] },
+    ]) {
+      writeFileSync(join(usual.claude, "settings.json"), JSON.stringify(settings));
+      assert.equal(kind("claude"), "refused", JSON.stringify(settings));
+    }
+    // Which model is asked is nobody's sign-in. A mark that an editor put before the first character is no damage.
+    writeFileSync(join(usual.claude, "settings.json"), "\ufeff" + JSON.stringify({ env: { ANTHROPIC_MODEL: "fable", ANTHROPIC_DEFAULT_OPUS_MODEL: "opus", EDITOR: "vi" } }));
+    assert.equal(kind("claude"), "proven");
+  });
+
+  await t.test("a usual folder that may not be entered, or turns in a circle, is not a folder without settings", () => {
+    const shut = two();
+    writeFileSync(join(shut.usual.claude, "settings.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/company-key" }));
+    writeFileSync(join(shut.usual.codex, "config.toml"), 'model_provider = "elsewhere"\n');
+    spawnSync("chmod", ["000", shut.usual.claude, shut.usual.codex]);
+    try {
+      // Whoever runs this as root is let in anywhere: then the settings are read, and refuse for what they say.
+      assert.equal(shut.kind("claude"), "refused");
+      assert.equal(shut.kind("codex"), "refused");
+    } finally {
+      spawnSync("chmod", ["700", shut.usual.claude, shut.usual.codex]);
+    }
+    const loop = two();
+    rmSync(loop.usual.claude, { recursive: true });
+    symlinkSync(loop.usual.claude, loop.usual.claude);
+    assert.equal(loop.kind("claude"), "refused");
+  });
+
+  await t.test("a key kept beside Claude's sign-in means the number says nothing", () => {
+    const { env, kind } = two();
+    const note = join(getAccountHome("claude", "personal", env), ".claude.json");
+    writeFileSync(note, JSON.stringify({ primaryApiKey: "invented", oauthAccount: { organizationUuid: "org-personal" } }));
+    assert.equal(kind("claude"), "refused");
+    assert.equal(listProfiles(env).find((row) => row.harness === "claude" && row.account === "personal")!.state, "unknown");
+  });
+
+  await t.test("a project's own settings count where the peer starts", () => {
+    const { env } = two();
+    const project = tempDir("rex-agents-project-");
+    const at = (harness: string, cwd: string) => decideLaunch(harness, { account: "personal", how: "pane", cwd }, env);
+    assert.equal(at("claude", project).kind, "proven");
+    mkdirSync(join(project, ".claude"));
+    writeFileSync(join(project, ".claude", "settings.local.json"), JSON.stringify({ env: { ANTHROPIC_API_KEY: "invented" } }));
+    const held = at("claude", project);
+    assert.equal(held.kind, "refused");
+    assert.match(held.kind === "refused" ? held.reason : "", /The project's own claude settings in .* name another credential \(env\.ANTHROPIC_API_KEY\), so the sign-in of "personal" is not what would be used there\. Nothing was started/);
+    // In another folder the same account starts.
+    assert.equal(at("claude", tempDir("rex-agents-project-")).kind, "proven");
+    assert.throws(() => paneLaunch("claude", { account: "personal", cwd: project }, env), /The project's own claude settings/);
+    mkdirSync(join(project, ".codex"));
+    writeFileSync(join(project, ".codex", "config.toml"), 'model_provider = "elsewhere"\n');
+    assert.equal(at("codex", project).kind, "refused");
+  });
+
+  await t.test("add makes all of an account or none of it, and says what it shared by name", () => {
+    const env = { ...process.env, ...home() };
+    lived(env);
+    addAccount("company", { usual: true }, env);
+    const made = (name: string) => ["claude", "codex", "pi"].filter((harness) => existsSync(getAccountHome(harness, name, env)));
+    // One harness's folder can't be made: the one made before it is taken away again.
+    addAccount("first", {}, env);
+    const codexAccounts = join(getAccountHome("codex", "first", env), "..");
+    spawnSync("chmod", ["555", codexAccounts]);
+    try {
+      if (process.getuid?.() !== 0) {
+        assert.throws(() => addAccount("second", {}, env), /"second" could not be added: .*may not be written\. What this command had made was taken away again\. Nothing was changed/);
+        assert.deepEqual(made("second"), []);
+        assert.equal(readAccounts(env).accounts.second, undefined);
+      }
+    } finally {
+      spawnSync("chmod", ["755", codexAccounts]);
+    }
+    // A note this version can't write: said before a folder is made, also in the usual folder.
+    const path = getAccountsPath(env);
+    const good = readFileSync(path, "utf8");
+    writeFileSync(path, JSON.stringify({ version: 1, accounts: [], profiles: {} }));
+    rmSync(join(env.HOME!, ".claude", "todos"), { recursive: true, force: true });
+    assert.throws(() => addAccount("third", {}, env), /is not in a form this version can change\. Mend it by hand; nothing was changed/);
+    assert.deepEqual(made("third"), []);
+    assert.equal(existsSync(join(env.HOME!, ".claude", "todos")), false);
+    writeFileSync(path, good);
+    // Marked read-only by somebody, the note is not replaced by a writable one.
+    spawnSync("chmod", ["444", path]);
+    try {
+      if (process.getuid?.() !== 0) {
+        assert.throws(() => addAccount("fourth", {}, env), /may not be written\. Nothing was changed/);
+        assert.deepEqual(made("fourth"), []);
+      }
+    } finally {
+      spawnSync("chmod", ["600", path]);
+    }
+    // A folder that was there and is empty is nobody's: it shares like a new one. One with something in it is said.
+    mkdirSync(getAccountHome("claude", "fifth", env), { recursive: true });
+    mkdirSync(getAccountHome("codex", "fifth", env), { recursive: true });
+    writeFileSync(join(getAccountHome("codex", "fifth", env), "notes.txt"), "mine\n");
+    const out = run(env, ["add", "fifth"]);
+    assert.match(out.stdout, /Shared with the usual folders, so only the sign-in is the account's own:\n  claude: settings\.json, CLAUDE\.md, skills,/);
+    assert.match(out.stdout, /The codex folder was there already with something in it, so nothing was linked into it\. To share settings, skills and conversations: rex-agents account share fifth/);
+    assert.ok(links(getAccountHome("claude", "fifth", env)).includes("projects"));
+    assert.deepEqual(links(getAccountHome("codex", "fifth", env)), []);
+    // A name longer than a label may be gets a label that fits.
+    addAccount("abcdefghijklmnopqrstuvwxy", { harnesses: ["codex"] }, env);
+    assert.equal(readAccounts(env).accounts.abcdefghijklmnopqrstuvwxy!.label.length, 24);
+  });
+
+  await t.test("share changes nothing for one harness when another can't be, and names the folder that is wrong", () => {
+    const { env } = two();
+    const claude = getAccountHome("claude", "personal", env);
+    const codex = getAccountHome("codex", "personal", env);
+    rmSync(join(claude, "skills"));
+    const moved = `${codex}.old`;
+    spawnSync("mv", [codex, moved]);
+    symlinkSync(moved, codex);
+    assert.throws(() => shareAccount("personal", undefined, {}, env), /The codex folder of "personal" is a link, not a folder/);
+    assert.equal(existsSync(join(claude, "skills")), false, "Claude's folder was changed before Codex's was looked at");
+    rmSync(codex);
+    const gone = run(env, ["share", "personal"]);
+    assert.equal(gone.status, 1);
+    assert.match(gone.stderr, /The codex folder of "personal" is not there: /);
+    writeFileSync(codex, "a file\n");
+    assert.match(run(env, ["share", "personal"]).stderr, /The codex folder of "personal" is not a folder: /);
+    assert.equal(listProfiles(env).find((row) => row.harness === "codex" && row.account === "personal")!.state, "unknown");
+  });
+
+  await t.test("a usual folder that is a file, and conversations that are a file, are not called ready or shared", () => {
+    const { env, usual } = two();
+    rmSync(join(usual.claude, "projects"), { recursive: true });
+    writeFileSync(join(usual.claude, "projects"), "mine\n");
+    const row = (account: string) => accountOptions(env).accounts.find((one) => one.harness === "claude" && one.account === account)!;
+    assert.equal(row("personal").sharesConversations, false);
+    assert.equal(row("company").sharesConversations, false);
+    const report = shareAccount("personal", ["claude"], { dry: true }, env)[0]!;
+    assert.ok(report.unfit.includes("projects"));
+    assert.match(run(env, ["share", "personal"]).stdout, /not shared: projects\. What stands under that name in .* is not a folder or file of the usual kind/);
+    rmSync(usual.claude, { recursive: true });
+    writeFileSync(usual.claude, "mine\n");
+    assert.equal(row("company").ready, false);
+  });
+
+  await t.test("a link in the usual folder that leads back to it puts no sign-in into an account's folder", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    rmSync(join(usual.codex, "sessions"), { recursive: true });
+    symlinkSync(usual.codex, join(usual.codex, "sessions"));
+    rmSync(join(usual.claude, "plugins"), { recursive: true });
+    symlinkSync(env.HOME!, join(usual.claude, "plugins"));
+    rmSync(join(usual.codex, "skills"), { recursive: true });
+    symlinkSync(join(usual.codex, "auth.json"), join(usual.codex, "skills"));
+    addAccount("personal", {}, env);
+    const codex = getAccountHome("codex", "personal", env);
+    const claude = getAccountHome("claude", "personal", env);
+    for (const path of [join(codex, "sessions"), join(codex, "skills"), join(claude, "plugins")]) assert.equal(existsSync(path), false, path);
+    const said = run(env, ["share", "personal"]).stdout;
+    assert.match(said, /not shared: plugins\./);
+    assert.match(said, /not shared: skills, sessions\./);
+  });
+
+  await t.test("a usual folder that may not be written: what could be linked is, and the rest is said", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    spawnSync("chmod", ["555", usual.claude]);
+    try {
+      if (process.getuid?.() === 0) return;
+      const out = run(env, ["add", "personal", "--harness", "claude"]);
+      assert.equal(out.status, 0);
+      // Only what is linked is called shared.
+      assert.match(out.stdout, /  claude: settings\.json, CLAUDE\.md, skills, plugins, projects\n/);
+      assert.match(out.stdout, /Not linked yet on claude: agents, commands, rules, output-styles, file-history, todos, plans/);
+      const said = run(env, ["share", "personal"]).stdout;
+      assert.match(said, /could not be linked: agents, commands, rules, output-styles, file-history, todos, plans \(.*may not be written\)/);
+    } finally {
+      spawnSync("chmod", ["755", usual.claude]);
+    }
+  });
+
+  await t.test("a record of links that this version did not write is kept as it is", () => {
+    const env = { ...process.env, ...home() };
+    lived(env);
+    const claude = getAccountHome("claude", "personal", env);
+    mkdirSync(claude, { recursive: true });
+    writeFileSync(join(claude, ".rex-agents-shared.json"), '{"version":2,"unrelated":5}');
+    addAccount("personal", { harnesses: ["claude"] }, env);
+    shareAccount("personal", ["claude"], {}, env);
+    assert.equal(readFileSync(join(claude, ".rex-agents-shared.json"), "utf8"), '{"version":2,"unrelated":5}');
+    assert.ok(links(claude).includes("settings.json"));
+  });
+
+  await t.test("the live list says what the note holds that it doesn't understand, and a refusal makes no folders", () => {
+    const env = { ...process.env, ...home() };
+    mkdirSync(join(env.XDG_CONFIG_HOME!, "rex-agents"), { recursive: true });
+    writeFileSync(getAccountsPath(env), JSON.stringify({ version: 1, accounts: { p: { label: "P" } }, profiles: { codex: { p: { home: null, identity: "acct-company" }, b: { bad: "mine" } } } }));
+    const out = run(env, ["options"]);
+    assert.equal(out.status, 1);
+    assert.match(out.stdout, /profiles\.codex\.b/);
+    assert.deepEqual(JSON.parse(run(env, ["options", "--json"]).stdout).notUnderstood, ["profiles.codex.b"]);
+    const fresh = { ...process.env, ...home() };
+    assert.equal(run(fresh, ["takeover", "p", "off"]).status, 1);
+    assert.equal(existsSync(fresh.XDG_CONFIG_HOME!), false);
+    // A file to read what to go on with from, that is not there, is said in plain words.
+    assert.match(spawnSync(process.execPath, [cli, "account", "move", "--self", "p", "--then-file", "/nonexistent/x"], { encoding: "utf8", env: { PATH: process.env.PATH, ...home0(fresh) } }).stderr, /\/nonexistent\/x can't be read, so there is nothing to tell the new tab\. Nothing was changed/);
+  });
+
+  await t.test("a base address for Codex in the shell is left out of a named start, like a key", () => {
+    const { env } = two();
+    assert.ok(accountOverrides("codex", { ...env, OPENAI_BASE_URL: "https://elsewhere.example" }).includes("OPENAI_BASE_URL"));
+    assert.ok(accountCommandPrefix(resolveAccountLaunch("codex", "personal", env)).join(" ").includes("-u OPENAI_BASE_URL"));
   });
 });

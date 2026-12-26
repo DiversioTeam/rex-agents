@@ -16,11 +16,11 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
-import { type Seeded, type ShareReport, UNREADABLE, mendShare, seedClaudeNote, shareFolder, sharesConversations, signInSettingsFor } from "./sharing.js";
+import { type Seeded, type ShareReport, UNREADABLE, mendShare, projectSignInSettings, seedClaudeNote, shareFolder, sharesConversations, signInSettingsFor } from "./sharing.js";
 
 export interface AccountProfile {
   /** The folder with the sign-in. `null` is the harness's usual folder. */
@@ -101,7 +101,7 @@ export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = Objec
     variable: "CODEX_HOME",
     usual: ".codex",
     checks: true,
-    overrides: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
+    overrides: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"],
     keys: ["CODEX_API_KEY", "CODEX_ACCESS_TOKEN"],
     strips: ["OPENAI_API_KEY"],
   },
@@ -410,6 +410,14 @@ function writeAccounts(note: AccountsNote, env: NodeJS.ProcessEnv): void {
   const path = notePath(env);
   const odd = asRead.get(note)?.unwritable;
   if (odd) throw new Error(`"${odd}" in ${path} is not in a form this version can change. Mend it by hand; nothing was changed.`);
+  // Somebody who made the note read-only meant it. A new file in its place would be writable again.
+  if (existsSync(path)) {
+    try {
+      accessSync(path, constants.W_OK);
+    } catch {
+      throw new Error(`${path} may not be written. Nothing was changed.`);
+    }
+  }
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(forWriting(note), null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, path);
@@ -608,6 +616,8 @@ function readSignIn(harness: string, home: string, usual: boolean): SignIn {
     if (!parsed) return cantTell;
     const who = parsed.oauthAccount as Record<string, unknown> | null | undefined;
     const number = who?.organizationUuid ?? who?.accountUuid;
+    // A key kept in that file is used in place of the sign-in beside it: then the number says nothing.
+    if (!empty(parsed.primaryApiKey)) return empty(number) ? keyed : cantTell;
     if (empty(number)) return signedIn || (who !== undefined && who !== null) ? keyed : nobody;
     return numbered(number);
   }
@@ -669,6 +679,8 @@ function stateOf(harness: string, profile: AccountProfile, note: AccountsNote, e
   const { home, usual } = profileHome(harness, profile, env);
   if (!ACCOUNT_HARNESSES[harness]!.checks) return { state: "unchecked", signedInAs: null };
   if (unusable.has(profile) || (!usual && isLink(home))) return { state: "unknown", signedInAs: null };
+  // Something that is there under the folder's name and is not a folder: nobody can be signed in to that.
+  if (existsSync(home) && !statSync(home).isDirectory()) return { state: "unknown", signedInAs: null };
   const read = readSignIn(harness, home, usual);
   if (read.unknown) return { state: "unknown", signedInAs: null };
   const now = read.identity;
@@ -749,7 +761,11 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
   const harnesses = (opts.harnesses?.length ? opts.harnesses : Object.keys(ACCOUNT_HARNESSES)).map((h) => (checkHarness(h), h));
   const note = readAccounts(env);
   // A label that was given changes it. Otherwise the one it has stays.
-  const label = (opts.label ?? note.accounts[name]?.label ?? name[0]!.toUpperCase() + name.slice(1)).trim();
+  // The note has to be one this version can write, before a folder is made for an account it could not record.
+  const odd = asRead.get(note)?.unwritable;
+  if (odd) throw new Error(`"${odd}" in ${getAccountsPath(env)} is not in a form this version can change. Mend it by hand; nothing was changed.`);
+  // A name can be longer than a label may be. The label it gets by itself is cut to fit.
+  const label = (opts.label ?? note.accounts[name]?.label ?? (name[0]!.toUpperCase() + name.slice(1)).slice(0, 24)).trim();
   if (!goodLabel(label)) {
     throw new Error("A label is 1 to 24 characters and never an address. It is what shows on screens that get shared.");
   }
@@ -774,70 +790,96 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
       if (existsSync(home) && !statSync(home).isDirectory()) throw new Error(`${home} is there and is not a folder. Nothing was changed.`);
     }
   }
-  for (const harness of harnesses) {
-    const profiles = (note.profiles[harness] ??= bare());
-    // The note has something for this name and harness that was not understood: a record without its account,
-    // a folder that is not a path. Adding over it would throw away what somebody wrote there.
-    if (!profiles[name] && Object.hasOwn(plain(raw[harness]), name)) {
-      throw new Error(`The note already has a ${harness} entry for "${name}" that this version doesn't understand. Mend or remove it by hand in ${getAccountsPath(env)}; nothing was changed.`);
-    }
-    if (profiles[name]) {
-      if (opts.usual && profiles[name]!.home !== null) {
-        throw new Error(`"${name}" already has a ${harness} folder of its own, so --usual can't name the usual one too. Nothing was changed.`);
+  // All of it or none of it: a folder made for one harness is taken away again when the next one can't be made.
+  const created: string[] = [];
+  const hubMade: string[] = [];
+  try {
+    for (const harness of harnesses) {
+      const profiles = (note.profiles[harness] ??= bare());
+      // The note has something for this name and harness that was not understood: a record without its account,
+      // a folder that is not a path. Adding over it would throw away what somebody wrote there.
+      if (!profiles[name] && Object.hasOwn(plain(raw[harness]), name)) {
+        throw new Error(`The note already has a ${harness} entry for "${name}" that this version doesn't understand. Mend or remove it by hand in ${getAccountsPath(env)}; nothing was changed.`);
       }
-      continue;
-    }
-    if (opts.usual) {
-      const taken = Object.entries(profiles).find(([, profile]) => profile.home === null)?.[0];
-      if (taken) throw new Error(`The usual ${harness} folder is already named "${taken}". Remove that first, or leave out --usual.`);
-      // Naming what is signed in names nothing where nobody is: somebody who uses that harness with a key
-      // would have every launch held to a sign-in that isn't there.
-      const there = ACCOUNT_HARNESSES[harness]!.checks ? readSignIn(harness, usualHome(harness, env), true) : null;
-      if (there?.unknown) {
-        throw new Error(`Can't tell who is signed in to ${harness} in its usual folder: its sign-in can't be read. Nothing was changed.`);
+      if (profiles[name]) {
+        if (opts.usual && profiles[name]!.home !== null) {
+          throw new Error(`"${name}" already has a ${harness} folder of its own, so --usual can't name the usual one too. Nothing was changed.`);
+        }
+        continue;
       }
-      const nobody = there !== null && !there.identity;
-      if (nobody && !opts.harnesses?.length) continue;
-      profiles[name] = { home: null, identity: null };
-      made.push(harness);
-    } else {
-      const home = getAccountHome(harness, name, env);
-      if (isLink(home)) throw new Error(`${home} is a link, not a folder. Nothing was changed. An account keeps its sign-in in a folder of its own.`);
-      // A folder that is already there is somebody's: it is used as it is, and whoever is signed in there is
-      // recorded only by `adopt`.
-      const fresh = !existsSync(home);
-      if (!fresh && !statSync(home).isDirectory()) throw new Error(`${home} is there and is not a folder. Nothing was changed.`);
-      if (fresh) mkdirSync(home, { recursive: true, mode: 0o700 });
-      profiles[name] = { home, identity: null };
-      if (fresh) made.push(harness);
-      // A new folder starts with the usual one's settings, skills and conversations. A folder that was there
-      // already is somebody's: `account share` links it when they ask.
-      if (fresh) begin(harness, home, env);
+      if (opts.usual) {
+        const taken = Object.entries(profiles).find(([, profile]) => profile.home === null)?.[0];
+        if (taken) throw new Error(`The usual ${harness} folder is already named "${taken}". Remove that first, or leave out --usual.`);
+        // Naming what is signed in names nothing where nobody is: somebody who uses that harness with a key
+        // would have every launch held to a sign-in that isn't there.
+        const there = ACCOUNT_HARNESSES[harness]!.checks ? readSignIn(harness, usualHome(harness, env), true) : null;
+        if (there?.unknown) {
+          throw new Error(`Can't tell who is signed in to ${harness} in its usual folder: its sign-in can't be read. Nothing was changed.`);
+        }
+        const nobody = there !== null && !there.identity;
+        if (nobody && !opts.harnesses?.length) continue;
+        profiles[name] = { home: null, identity: null };
+        made.push(harness);
+      } else {
+        const home = getAccountHome(harness, name, env);
+        if (isLink(home)) throw new Error(`${home} is a link, not a folder. Nothing was changed. An account keeps its sign-in in a folder of its own.`);
+        // A folder that is already there is somebody's: it is used as it is, and whoever is signed in there is
+        // recorded only by `adopt`.
+        const fresh = !existsSync(home);
+        if (!fresh && !statSync(home).isDirectory()) throw new Error(`${home} is there and is not a folder. Nothing was changed.`);
+        if (fresh) {
+          mkdirSync(home, { recursive: true, mode: 0o700 });
+          created.push(home);
+        }
+        profiles[name] = { home, identity: null };
+        if (fresh) made.push(harness);
+        // A new folder starts with the usual one's settings, skills and conversations. So does one that was
+        // there and is empty. A folder with something in it is somebody's: `account share` links it when they ask.
+        if (fresh || readdirSync(home).length === 0) hubMade.push(...begin(harness, home, env));
+      }
     }
+    if (opts.usual && !opts.harnesses?.length && !note.accounts[name] && !made.some((harness) => ACCOUNT_HARNESSES[harness]!.checks)) {
+      throw new Error("Nobody is signed in to Claude or Codex in the usual folders, so there is nothing to name. Sign in first, or name one harness with --harness.");
+    }
+    // Asking again, as for another label, takes nothing back that the person allowed.
+    note.accounts[name] = { label, ...(note.accounts[name]?.takesOver ? { takesOver: true as const } : {}) };
+    recordIdentities(note, name, opts.usual ? made : [], env);
+    writeAccounts(note, env);
+  } catch (err) {
+    for (const dir of created.reverse()) rmSync(dir, { recursive: true, force: true });
+    // Folders made in the usual folder for the links to lead to: taken away again where they are still empty.
+    for (const dir of hubMade.reverse()) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        // Something is in it by now, or it is gone.
+      }
+    }
+    const said = err instanceof Error ? err.message : String(err);
+    if (/nothing was changed/i.test(said)) throw err;
+    const code = (err as NodeJS.ErrnoException).code;
+    const path = (err as NodeJS.ErrnoException).path;
+    const why = code === "EACCES" || code === "EPERM" || code === "EROFS" ? `${path ?? "a folder it needs"} may not be written` : said;
+    throw new Error(`"${name}" could not be added: ${why}. What this command had made was taken away again. Nothing was changed.`);
   }
-  if (opts.usual && !opts.harnesses?.length && !note.accounts[name] && !made.some((harness) => ACCOUNT_HARNESSES[harness]!.checks)) {
-    throw new Error("Nobody is signed in to Claude or Codex in the usual folders, so there is nothing to name. Sign in first, or name one harness with --harness.");
-  }
-  // Asking again, as for another label, takes nothing back that the person allowed.
-  note.accounts[name] = { label, ...(note.accounts[name]?.takesOver ? { takesOver: true as const } : {}) };
-  recordIdentities(note, name, opts.usual ? made : [], env);
-  writeAccounts(note, env);
   return listProfiles(env).filter((row) => row.account === name);
 }
 
 /** What an account's folder got when it was made, for the screen that made it. Never a reason for `add` to fail. */
 const begun = new WeakMap<NodeJS.ProcessEnv, { harness: string; seeded: Seeded | null }[]>();
 
-function begin(harness: string, home: string, env: NodeJS.ProcessEnv): void {
+function begin(harness: string, home: string, env: NodeJS.ProcessEnv): string[] {
+  let made: string[] = [];
   try {
-    shareFolder(harness, usualHome(harness, env), home);
+    made = shareFolder(harness, usualHome(harness, env), home).hubMade;
     if (harness === "claude") {
       const seeded = seedClaudeNote(join(env.HOME?.trim() || homedir(), ".claude.json"), join(home, ".claude.json"));
       begun.set(env, [...(begun.get(env) ?? []), { harness, seeded }]);
     }
   } catch (err) {
-    process.stderr.write(`rex-agents: ${harness} for this account shares nothing yet: ${err instanceof Error ? err.message : String(err)}. Try: rex-agents account share\n`);
+    process.stderr.write(`rex-agents: ${harness} for this account could not be given all it shares: ${err instanceof Error ? err.message : String(err)}. See: rex-agents account share\n`);
   }
+  return made;
 }
 
 /** What the last `addAccount` with this environment brought along from the usual folders. */
@@ -847,6 +889,8 @@ export function broughtAlong(env: NodeJS.ProcessEnv = process.env): { harness: s
 
 /** Says whether an agent may move its own work to this account without asking. Only a person's command sets it. */
 export function setTakesOver(nameIn: string | undefined, on: boolean, env: NodeJS.ProcessEnv = process.env): void {
+  // Asked before anything is made: a refusal leaves no folder behind.
+  if (!readAccounts(env).accounts[checkName(nameIn)]) throw new Error(`No account named "${checkName(nameIn)}". Nothing was changed.`);
   changing(env, () => {
     const name = checkName(nameIn);
     const note = readAccounts(env);
@@ -944,12 +988,21 @@ export function shareAccount(
   if (!note.accounts[name]) throw new Error(`No account named "${name}".`);
   const harnesses = (harnessesIn?.length ? harnessesIn : Object.keys(ACCOUNT_HARNESSES)).map((h) => (checkHarness(h), h));
   const rows = [];
+  // Every folder is looked at before one is changed: "nothing was changed" has to be true when it is said.
+  for (const harness of harnesses) {
+    const profile = note.profiles[harness]?.[name];
+    if (!profile || profile.home === null) continue;
+    const { home } = profileHome(harness, profile, env);
+    if (isLink(home)) throw new Error(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was changed.`);
+    if (!(existsSync(home) && statSync(home).isDirectory())) {
+      throw new Error(`The ${harness} folder of "${name}" is ${existsSync(home) ? "not a folder" : "not there"}: ${home}. Nothing was changed.`);
+    }
+  }
   for (const harness of harnesses) {
     const profile = note.profiles[harness]?.[name];
     if (!profile) continue;
     const hub = usualHome(harness, env);
     const { home, usual } = profileHome(harness, profile, env);
-    if (profile.home !== null && isLink(home)) throw new Error(`The ${harness} folder of "${name}" is a link, not a folder: ${home}. Nothing was changed.`);
     const mended = usual || opts.dry ? { mended: [], differs: [] } : mendShare(harness, hub, home);
     const report = shareFolder(harness, hub, home, { dry: opts.dry });
     rows.push({ ...report, account: name, usual, mended: mended.mended, differs: mended.differs });
@@ -1082,6 +1135,8 @@ export interface LaunchAsk {
   how: "pane" | "headless";
   /** `--as-is`: start in the account's folder whoever is signed in there. */
   asIs?: boolean;
+  /** The folder the peer starts in. A project's own settings there count like the account's. */
+  cwd?: string;
 }
 
 /** Said after a refusal that `--as-is` would lift. A switch of the shell leaves it out: it has no such option. */
@@ -1135,13 +1190,16 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
   // Settings that name another credential reach every account, since settings are shared: also the ones this
   // start would link in. Then the sign-in in the folder is not what would be used, whatever it says. That never
   // lifts a refusal below: a sign-in that is somebody else's or can't be read stays refused, as it is or not.
-  const elsewhere = signInSettingsFor(harness, home, usualHome(harness, env), known.overrides);
+  const inProject = ask.cwd ? projectSignInSettings(harness, ask.cwd, known.overrides) : [];
+  const elsewhere = [...signInSettingsFor(harness, home, usualHome(harness, env), known.overrides), ...inProject];
   const settingsFile = harness === "codex" ? "config.toml" : "settings.json";
   const held = (): LaunchDecision =>
     refused(
       (elsewhere.includes(UNREADABLE)
         ? `The ${harness} settings of "${name}" can't be read (${settingsFile} in ${home}), so it can't be told whether they name another credential. Nothing was started. Mend that file.`
-        : `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
+        : inProject.length > 0
+          ? `The project's own ${harness} settings in ${ask.cwd} name another credential (${inProject.filter((one) => one !== UNREADABLE).join(", ") || "they can't be read"}), so the sign-in of "${name}" is not what would be used there. Nothing was started.`
+          : `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
           `Take that out of ${settingsFile} in ${home}${profile.home === null ? "" : ` or ${usualHome(harness, env)}`}.`) + AS_IS_HINT,
     );
   // A key stands in for a sign-in only when nobody named the account (a named account is started without keys),
@@ -1402,8 +1460,8 @@ export function processFolderEnv(harness: string, pid: number | undefined, env: 
  * The environment for a new peer without a pane, after `decideLaunch`. On a proven account, or one to start as
  * it is, that is the account's folder without keys. Otherwise the caller's own, unchanged.
  */
-export function accountLaunchEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv, asIs = false): NodeJS.ProcessEnv {
-  const decision = decideLaunch(harness, { account, how: "headless", asIs }, env);
+export function accountLaunchEnv(harness: string, account: string | undefined, env: NodeJS.ProcessEnv, asIs = false, cwd?: string): NodeJS.ProcessEnv {
+  const decision = decideLaunch(harness, { account, how: "headless", asIs, cwd }, env);
   if (decision.kind === "refused") throw new Error(decision.reason);
   if (decision.kind === "unnamed" && decision.folder) return { ...env, [decision.variable]: decision.folder };
   if (decision.kind !== "proven" && decision.kind !== "as_is") return env;
@@ -1448,7 +1506,7 @@ export function stillThatPeer(harness: string, started: { folder: string; pid?: 
  * The same for a pane, which inherits nothing from the caller: the environment to plan the launch with, the words
  * that go before the command, and the account to keep with the pane.
  */
-export function paneLaunch(harness: string, ask: { account?: string; asIs?: boolean }, env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; prefix: string[]; launch?: AccountLaunch } {
+export function paneLaunch(harness: string, ask: { account?: string; asIs?: boolean; cwd?: string }, env: NodeJS.ProcessEnv): { env: NodeJS.ProcessEnv; prefix: string[]; launch?: AccountLaunch } {
   const decision = decideLaunch(harness, { ...ask, how: "pane" }, env);
   switch (decision.kind) {
     case "refused":

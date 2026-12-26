@@ -80,6 +80,13 @@ export interface ShareReport {
   absent: string[];
   /** With `dry`: what a real run would link. Never counted as shared. */
   proposed: string[];
+  /** There in the usual folder, and not what the name means: a file for a folder, a link to nowhere or back to the folder itself. */
+  unfit: string[];
+  /** Could not be linked this time, and why. */
+  failed: string[];
+  why?: string;
+  /** Folders this call made in the usual folder, so that the two never grow one each. */
+  hubMade: string[];
 }
 
 const RECORD = ".rex-agents-shared.json";
@@ -135,6 +142,13 @@ function locked<T>(home: string, work: () => T): T {
 
 function record(home: string, links: readonly string[]): void {
   const path = join(home, RECORD);
+  // A file of that name that this version did not write is somebody's. It is kept, and nothing is recorded.
+  try {
+    const was = JSON.parse(readFileSync(path, "utf8")) as { version?: unknown; links?: unknown } | null;
+    if (!was || was.version !== 1 || !Array.isArray(was.links)) return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+  }
   const temp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(temp, JSON.stringify({ version: 1, links: [...new Set(links)].sort() }, null, 2) + "\n", { mode: 0o600 });
   renameSync(temp, path);
@@ -164,6 +178,18 @@ function leadsTo(path: string, target: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether what stands under a shared name in the usual folder is what the name means: a folder for a folder, a
+ * file for a file. A link that leads back to the usual folder itself, or to a folder it lies in, would put the
+ * usual sign-in inside the account's folder.
+ */
+function fits(one: SharedName, target: string, hub: string): boolean {
+  if (!one.dir) return isFile(target);
+  if (!isFolder(target)) return false;
+  const [to, usual] = [real(target), real(hub)];
+  return to !== usual && !usual.startsWith(to.endsWith("/") ? to : `${to}/`);
 }
 
 /** Makes a folder that another launch may be making at this moment. */
@@ -196,7 +222,7 @@ function isFolder(path: string): boolean {
  * a file or folder of the account's own stays, and is reported. With `dry` nothing is changed at all.
  */
 export function shareFolder(harness: string, hub: string, home: string, opts: { dry?: boolean } = {}): ShareReport {
-  const report: ShareReport = { harness, hub, home, shared: [], made: [], own: [], diverged: [], absent: [], proposed: [] };
+  const report: ShareReport = { harness, hub, home, shared: [], made: [], own: [], diverged: [], absent: [], proposed: [], unfit: [], failed: [], hubMade: [] };
   const names = SHARED[harness] ?? [];
   // Without the usual folder there is nothing to share with, and without the account's there is nowhere to link.
   if (names.length === 0 || !isFolder(hub) || !isFolder(home) || real(hub) === real(home)) return report;
@@ -220,8 +246,8 @@ export function shareFolder(harness: string, hub: string, home: string, opts: { 
         makeFolder(target);
       }
       // A link whose end is not there, or is not what the name means, shares nothing.
-      if (one.dir ? !isFolder(target) : kind(target) !== "none" && !isFile(target)) {
-        report.absent.push(one.name);
+      if (kind(target) !== "none" && !fits(one, target, hub)) {
+        report.unfit.push(one.name);
         continue;
       }
       report.shared.push(one.name);
@@ -234,8 +260,12 @@ export function shareFolder(harness: string, hub: string, home: string, opts: { 
     // What stands under that name in the usual folder has to be what the name means: a folder for a folder, a
     // file for a file. A link to nowhere, or a file where a folder belongs, is not something to link to.
     const there2 = kind(target);
-    if ((there2 === "none" && !one.dir) || (there2 !== "none" && (one.dir ? !isFolder(target) : !isFile(target)))) {
+    if (there2 === "none" && !one.dir) {
       report.absent.push(one.name);
+      continue;
+    }
+    if (there2 !== "none" && !fits(one, target, hub)) {
+      report.unfit.push(one.name);
       continue;
     }
     if (opts.dry) {
@@ -243,12 +273,22 @@ export function shareFolder(harness: string, hub: string, home: string, opts: { 
       report.proposed.push(one.name);
       continue;
     }
-    if (kind(target) === "none") makeFolder(target);
     try {
-      symlinkSync(target, link);
+      if (kind(target) === "none") {
+        makeFolder(target);
+        report.hubMade.push(target);
+      }
+      try {
+        symlinkSync(target, link);
+      } catch (err) {
+        // Two launches at once: the other one made it.
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST" || !leadsTo(link, target)) throw err;
+      }
     } catch (err) {
-      // Two launches at once: the other one made it. Anything else is said by whoever called.
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || !leadsTo(link, target)) throw err;
+      // One name that can't be linked, as in a usual folder that may not be written, is said. The others go on.
+      report.failed.push(one.name);
+      report.why ??= (err as NodeJS.ErrnoException).code === "EACCES" ? `${hub} may not be written` : err instanceof Error ? err.message : String(err);
+      continue;
     }
     report.shared.push(one.name);
     report.made.push(one.name);
@@ -400,78 +440,244 @@ export const UNREADABLE = "can't be read";
 
 /** The text of a settings file. `null`: no such file. `undefined`: it is there, or a link is, and it can't be read. */
 function settingsText(path: string): string | null | undefined {
-  if (kind(path) === "none") return null;
   try {
-    return readFileSync(path, "utf8");
+    lstatSync(path);
+  } catch (err) {
+    // Not there is no settings. A folder that may not be entered, or a link that turns in a circle, is not that.
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? null : undefined;
+  }
+  try {
+    // Some editors put a mark before the first character. It is not part of the settings.
+    return readFileSync(path, "utf8").replace(/^\ufeff/, "");
   } catch {
     return undefined;
   }
 }
 
-/** How many lists a line leaves open, counting only what stands outside quotes. */
-function listsLeftOpen(text: string): number {
-  let depth = 0;
-  let quote: string | null = null;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (quote) {
-      if (c === "\\" && quote === '"') i++;
-      else if (c === quote) quote = null;
-    } else if (c === '"' || c === "'") quote = c;
-    else if (c === "#") break;
-    else if (c === "[") depth++;
-    else if (c === "]") depth--;
+/** A text value as it is meant, whichever quotes it is written in. */
+function meant(value: string): string {
+  for (const quote of [THREE_DOUBLE, THREE_SINGLE, '"', "'"]) {
+    if (value.startsWith(quote) && value.endsWith(quote) && value.length >= 2 * quote.length) return value.slice(quote.length, -quote.length);
   }
-  return depth;
+  return value;
 }
 
-/**
- * Codex's settings, line by line: what stands before the first table (the settings of Codex as a whole), and the
- * names of all tables. Text and lists that run over lines are stepped over: a `[` inside them starts no table.
- * `null`: it can't be told where something ends.
- */
-function readToml(text: string): { top: string[]; tables: string[] } | null {
-  const top: string[] = [];
-  const tables: string[] = [];
-  let open: string | null = null;
-  let lists = 0;
-  let inTop = true;
-  for (const line of text.split(/\r?\n/)) {
-    if (open) {
-      if (line.includes(open)) open = null;
-      continue;
-    }
-    if (lists > 0) {
-      lists += listsLeftOpen(line);
-      continue;
-    }
-    const table = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/.exec(line);
-    if (table) {
-      inTop = false;
-      tables.push(table[1]!.replace(/["'\s]/g, ""));
-      continue;
-    }
-    const starts = /=\s*("""|''')/.exec(line);
-    if (starts) {
-      if (!line.slice(starts.index + starts[0].length).includes(starts[1]!)) open = starts[1]!;
-    } else {
-      const at = line.indexOf("=");
-      if (at >= 0) lists = Math.max(0, listsLeftOpen(line.slice(at + 1)));
-    }
-    if (inTop) top.push(line);
-  }
-  return open || lists > 0 ? null : { top, tables };
+interface TomlEntry {
+  /** The table it stands in, as its parts. Empty: before the first table. */
+  table: string[];
+  key: string[];
+  /** The value as it is written. */
+  value: string;
 }
+
+const BARE_VALUE = /^(true|false|[+-]?(inf|nan)|[+-]?\d[\d_]*(\.[\d_]+)?([eE][+-]?[\d_]+)?|0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|\d{4}-\d{2}-\d{2}([Tt]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}(:\d{2}(\.\d+)?)?)$/;
+const THREE_DOUBLE = '"'.repeat(3);
+const THREE_SINGLE = "'".repeat(3);
+
+/**
+ * Codex's settings, read for their shape: every table and every `key = value`, with texts, lists and tables in
+ * braces stepped over as wholes. `null` whenever something is not TOML this reader is sure of: a file that Codex
+ * may read another way than this does can't be shown to name no credential.
+ */
+function readToml(input: string): TomlEntry[] | null {
+  const s = input.replace(/\r\n/g, "\n");
+  // No character that isn't text: a stray carriage return, a zero, another encoding.
+  if (/[\u0000-\u0008\u000b-\u001f\u007f\ufffd]/.test(s)) return null;
+  const out: TomlEntry[] = [];
+  let i = 0;
+  let table: string[] = [];
+  let scope = "";
+  let depth = 0;
+  const tables = new Set<string>();
+  const keys = new Set<string>();
+  const blank = () => {
+    while (s[i] === " " || s[i] === "\t") i++;
+  };
+  const anything = () => {
+    for (;;) {
+      blank();
+      if (s[i] === "#") while (i < s.length && s[i] !== "\n") i++;
+      if (s[i] === "\n") i++;
+      else return;
+    }
+  };
+  const restOfLine = (): boolean => {
+    blank();
+    if (s[i] === "#") while (i < s.length && s[i] !== "\n") i++;
+    if (i >= s.length) return true;
+    if (s[i] !== "\n") return false;
+    i++;
+    return true;
+  };
+  const closing = (from: number): number => {
+    for (let j = from; j < s.length; j++) {
+      if (s[j] === "\\") j++;
+      else if (s[j] === '"') return j;
+      else if (s[j] === "\n") return -1;
+    }
+    return -1;
+  };
+  const key = (): string[] | null => {
+    const path: string[] = [];
+    for (;;) {
+      blank();
+      let part: string;
+      if (s[i] === '"') {
+        const j = closing(i + 1);
+        if (j < 0) return null;
+        part = s.slice(i + 1, j);
+        // A name written with an escape in it can spell any setting.
+        if (part.includes("\\")) return null;
+        i = j + 1;
+      } else if (s[i] === "'") {
+        const j = s.indexOf("'", i + 1);
+        if (j < 0 || s.slice(i + 1, j).includes("\n")) return null;
+        part = s.slice(i + 1, j);
+        i = j + 1;
+      } else {
+        const bare = /^[A-Za-z0-9_-]+/.exec(s.slice(i, i + 256));
+        if (!bare) return null;
+        part = bare[0];
+        i += part.length;
+      }
+      path.push(part);
+      blank();
+      if (s[i] !== ".") return path;
+      i++;
+    }
+  };
+  const value = (): boolean => {
+    if (s.startsWith(THREE_DOUBLE, i)) {
+      let j = i + 3;
+      for (;;) {
+        const k = s.indexOf(THREE_DOUBLE, j);
+        if (k < 0) return false;
+        let slashes = 0;
+        while (s[k - 1 - slashes] === "\\") slashes++;
+        if (slashes % 2 === 1) {
+          j = k + 1;
+          continue;
+        }
+        i = k + 3;
+        while (s[i] === '"') i++;
+        return true;
+      }
+    }
+    if (s.startsWith(THREE_SINGLE, i)) {
+      const k = s.indexOf(THREE_SINGLE, i + 3);
+      if (k < 0) return false;
+      i = k + 3;
+      while (s[i] === "'") i++;
+      return true;
+    }
+    if (s[i] === '"') {
+      const j = closing(i + 1);
+      if (j < 0) return false;
+      i = j + 1;
+      return true;
+    }
+    if (s[i] === "'") {
+      const j = s.indexOf("'", i + 1);
+      if (j < 0 || s.slice(i + 1, j).includes("\n")) return false;
+      i = j + 1;
+      return true;
+    }
+    if (s[i] === "[") {
+      if (++depth > 64) return false;
+      i++;
+      for (;;) {
+        anything();
+        if (s[i] === "]") break;
+        if (!value()) return false;
+        anything();
+        if (s[i] === ",") i++;
+        else if (s[i] !== "]") return false;
+      }
+      i++;
+      depth--;
+      return true;
+    }
+    if (s[i] === "{") {
+      if (++depth > 64) return false;
+      i++;
+      blank();
+      if (s[i] !== "}") {
+        for (;;) {
+          if (!key()) return false;
+          if (s[i] !== "=") return false;
+          i++;
+          blank();
+          if (!value()) return false;
+          blank();
+          if (s[i] === ",") {
+            i++;
+            continue;
+          }
+          if (s[i] !== "}") return false;
+          break;
+        }
+      }
+      i++;
+      depth--;
+      return true;
+    }
+    const bare = /^[A-Za-z0-9_+\-.:]+/.exec(s.slice(i, i + 128));
+    if (!bare || !BARE_VALUE.test(bare[0])) return false;
+    i += bare[0].length;
+    return true;
+  };
+  let elements = 0;
+  while (i < s.length) {
+    anything();
+    if (i >= s.length) break;
+    if (s[i] === "[") {
+      const many = s[i + 1] === "[";
+      i += many ? 2 : 1;
+      const path = key();
+      if (!path || !s.startsWith(many ? "]]" : "]", i)) return null;
+      i += many ? 2 : 1;
+      if (!restOfLine()) return null;
+      table = path;
+      // The same table twice is not TOML. A list of tables may have many of one name.
+      scope = many ? `${path.join("\0")}\0#${elements++}` : path.join("\0");
+      if (!many) {
+        if (tables.has(scope)) return null;
+        tables.add(scope);
+      }
+      continue;
+    }
+    const path = key();
+    if (!path || s[i] !== "=") return null;
+    i++;
+    blank();
+    const from = i;
+    if (!value()) return null;
+    const written = s.slice(from, i);
+    if (!restOfLine()) return null;
+    const id = `${scope}\0\0${path.join("\0")}`;
+    if (keys.has(id)) return null;
+    keys.add(id);
+    out.push({ table, key: path, value: written });
+  }
+  return out;
+}
+
+/** Settings of Codex as a whole that send its sign-in somewhere else, or take it from somewhere else. */
+const CODEX_ELSEWHERE = new Set(["profile", "openai_base_url", "chatgpt_base_url", "forced_login_method", "forced_chatgpt_workspace_id", "preferred_auth_method", "experimental_bearer_token"]);
+
+/** What in Claude's settings can be set for a session and is not a way to sign in: which model is asked. */
+const CLAUDE_ENV_FINE = /^ANTHROPIC_(MODEL|SMALL_FAST_MODEL|SMALL_FAST_MODEL_AWS_REGION|DEFAULT_[A-Z]+_MODEL|LOG)$/;
 
 /**
  * Settings that make a harness use another credential than the sign-in in its folder. Settings are shared, so
  * one of these reaches every account, and the sign-in that was checked is then not the one that is used.
  * Settings that are there and can't be read count too: what can't be read can't be shown to name none.
  */
-export function signInSettings(harness: string, folder: string, keys: readonly string[]): string[] {
+export function signInSettings(harness: string, folder: string, keys: readonly string[], file?: string): string[] {
   const found: string[] = [];
   if (harness === "claude") {
-    const text = settingsText(join(folder, "settings.json"));
+    const text = settingsText(join(folder, file ?? "settings.json"));
     if (text === null) return [];
     let settings: unknown;
     try {
@@ -480,43 +686,52 @@ export function signInSettings(harness: string, folder: string, keys: readonly s
       return [UNREADABLE];
     }
     if (plain(settings) !== settings) return [UNREADABLE];
+    // What is set for a session is a list of names with values. Anything else there is damage.
+    const set = (settings as Record<string, unknown>).env;
+    if (set !== undefined && set !== null && plain(set) !== set) return [UNREADABLE];
     for (const key of ["apiKeyHelper", "awsCredentialExport", "awsAuthRefresh", "gcpAuthRefresh"]) {
       const value = plain(settings)[key];
       if (value !== undefined && value !== null && value !== "") found.push(key);
     }
+    for (const key of ["forceLoginMethod", "forceLoginOrgUUID"]) {
+      const value = plain(settings)[key];
+      if (value !== undefined && value !== null && value !== "") found.push(key);
+    }
     for (const name of Object.keys(plain(plain(settings).env))) {
-      if (keys.includes(name)) found.push(`env.${name}`);
+      // Anything Anthropic's own that is not a choice of model, and every way to another cloud's sign-in.
+      const other = (/^ANTHROPIC_/.test(name) && !CLAUDE_ENV_FINE.test(name)) || /^CLAUDE_CODE_USE_/.test(name) || /^CLAUDE_CODE_SKIP_[A-Z_]*AUTH$/.test(name) || name === "AWS_BEARER_TOKEN_BEDROCK";
+      if (keys.includes(name) || other) found.push(`env.${name}`);
     }
   }
   if (harness === "codex") {
-    const text = settingsText(join(folder, "config.toml"));
+    const text = settingsText(join(folder, file ?? "config.toml"));
     if (text === null) return [];
     const toml = text === undefined ? null : readToml(text);
     if (!toml) return [UNREADABLE];
-    // Anything said about the provider Codex signs in to, in a table of its own, changes where that sign-in goes.
-    if (toml.tables.some((name) => name === "model_providers.openai" || name.startsWith("model_providers.openai."))) found.push("[model_providers.openai]");
-    for (const line of toml.top) {
-      // The same said with a dot: model_providers.openai.base_url = "…"
-      if (/^\s*["']?model_providers["']?\s*\.\s*["']?openai["']?\s*[.=]/.test(line)) found.push("model_providers.openai");
-      const match = /^\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*=\s*(.*?)\s*(#.*)?$/.exec(line);
-      if (!match) continue;
-      const key = match[1] ?? match[2] ?? match[3]!;
-      // A name written with an escape in it can spell any setting.
-      if (key.includes("\\")) return [UNREADABLE];
-      const value = match[4]!;
-      if (key === "model_provider" && !/^["']openai["']$/.test(value)) found.push(key);
-      if (key === "profile" || key === "openai_base_url" || key === "chatgpt_base_url") found.push(key);
+    for (const entry of toml) {
+      const whole = [...entry.table, ...entry.key];
+      // Anything said about the provider Codex signs in to changes where that sign-in goes: in a table of its
+      // own, with dots, or in braces.
+      if (whole[0] === "model_providers" && (whole[1] === "openai" || (whole.length === 1 && /(^|[{,\s])["']?openai["']?\s*[.=]/.test(entry.value)))) {
+        found.push("model_providers.openai");
+      }
+      if (entry.table.length > 0 || entry.key.length !== 1) continue;
+      const key = entry.key[0]!;
+      if (key === "model_provider" && meant(entry.value) !== "openai") found.push(key);
+      if (CODEX_ELSEWHERE.has(key)) found.push(key);
       // Kept in the system's keyring, the sign-in is not the one in this folder.
-      if (key === "cli_auth_credentials_store" && !/^["']file["']$/.test(value)) found.push(key);
+      if (key === "cli_auth_credentials_store" && meant(entry.value) !== "file") found.push(key);
     }
   }
-  return found;
+  return [...new Set(found)];
 }
 
 /** Whether an account's folder reaches the usual folder's conversations: what a move to that account resumes. */
 export function sharesConversations(harness: string, hub: string, home: string): boolean {
   const name = CONVERSATIONS[harness];
   if (!name) return false;
+  // Conversations are kept in a folder. A file or a link to nowhere under that name keeps none.
+  if (!isFolder(join(hub, name))) return false;
   if (real(hub) === real(home)) return true;
   return existsSync(join(home, name)) && real(join(home, name)) === real(join(hub, name));
 }
@@ -530,8 +745,19 @@ export function signInSettingsFor(harness: string, home: string, hub: string, ke
   let own = signInSettings(harness, home, keys);
   // The account's link to the usual settings, where the usual folder has none: there are no settings, and none
   // can come to life but the ones a harness writes there itself.
-  if (own.includes(UNREADABLE) && kind(join(home, name)) === "link" && leadsTo(join(home, name), join(hub, name)) && kind(join(hub, name)) === "none") own = [];
+  if (own.includes(UNREADABLE) && kind(join(home, name)) === "link" && leadsTo(join(home, name), join(hub, name)) && settingsText(join(hub, name)) === null) own = [];
   // Settings it doesn't have yet come at its next start. So do settings behind a link that leads nowhere yet.
   const coming = real(home) !== real(hub) && (kind(join(home, name)) === "none" || own.includes(UNREADABLE)) && (SHARED[harness] ?? []).some((one) => one.name === name) ? signInSettings(harness, hub, keys) : [];
   return [...new Set([...own, ...coming])];
+}
+
+/**
+ * The same in the folder a peer starts in: a project can carry settings of its own, and a key or a helper set
+ * there is used whatever account was named.
+ */
+export function projectSignInSettings(harness: string, cwd: string, keys: readonly string[]): string[] {
+  const found: string[] = [];
+  const files = harness === "claude" ? [[".claude", "settings.json"], [".claude", "settings.local.json"]] : harness === "codex" ? [[".codex", "config.toml"]] : [];
+  for (const [folder, file] of files) found.push(...signInSettings(harness, join(cwd, folder!), keys, file));
+  return [...new Set(found)];
 }

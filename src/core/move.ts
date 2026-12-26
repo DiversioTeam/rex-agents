@@ -404,7 +404,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     if (!copy || !sameProgram(copy, spawned.lease.spawnedPid, spawned.lease.spawnedStartSig)) {
       return await undo(`Another program runs in the new tab than the one that was started there.`);
     }
-    const now = decideLaunch(harness, { account: opts.account, how: "pane" }, env);
+    const now = decideLaunch(harness, { account: opts.account, how: "pane", cwd }, env);
     if (now.kind !== "proven" || !now.launch.checked || now.launch.identity !== launch.identity || real(now.launch.folder) !== real(launch.folder)) {
       return await undo(`The sign-in or the settings of "${opts.account}" changed while the copy was opening.`);
     }
