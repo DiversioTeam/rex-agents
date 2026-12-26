@@ -24,9 +24,25 @@ async function title(number, label) {
   await delay(450);
 }
 
+// A refusal is written to stderr with a failing exit. Show it, folded to the frame.
+function refusal(shell) {
+  try {
+    run("/bin/bash", ["-euo", "pipefail", "-c", shell]);
+  } catch (error) {
+    const words = String(error.stderr).trim().replace(/^Error: /u, "").split(/\s+/u);
+    const rows = [""];
+    for (const word of words) {
+      if (rows.at(-1) && (rows.at(-1) + " " + word).length > 58) rows.push(word);
+      else rows[rows.length - 1] += (rows.at(-1) ? " " : "") + word;
+    }
+    return rows.join("\n");
+  }
+  throw new Error("Expected a refusal");
+}
+
 // Only publish output matching the expected synthetic answer. Never record
 // raw host paths, credentials, provider diagnostics or request identifiers.
-async function command(lines, pattern) {
+async function command(lines, pattern, refused = false) {
   for (const [i, line] of lines.entries()) {
     write(i ? "    " : `  ${cyan}$ `);
     for (const piece of line.match(/.{1,5}/gu)) {
@@ -36,7 +52,7 @@ async function command(lines, pattern) {
     write(reset + "\n");
   }
   const shell = lines.join("\n");
-  const result = run("/bin/bash", ["-euo", "pipefail", "-c",
+  const result = refused ? refusal(shell) : run("/bin/bash", ["-euo", "pipefail", "-c",
     process.env.RECORD_PROVIDERS === "yes" ? 'exec 2>"$PROGRESS"\n' + shell : shell]).trim();
   assert.ok(pattern.test(result), "Unexpected command result");
   for (const row of result.split("\n")) write(`    ${yellow}${row}${reset}\n`);
@@ -66,6 +82,24 @@ async function record(which) {
     await command(["rex-agents fanout --harnesses claude,codex \\", "--read-only --headless --effort high --json \\",
       "'HTTP Too Many Requests. Just the status code.' |", "jq -r '.results[] | .harness + \"  \" + .replyMarkdown'"],
       /^claude  429\ncodex  429$/);
+  } else if (which === "accounts") {
+    await title("05", "See and switch accounts");
+    await command(["rex-agents account"], /^harness +account +label +sign-in\nclaude +company +Company +signed in\ncodex +company +Company +signed in\n/);
+    await command(['eval "$(rex-agents account shell)"', "acct use personal"], /^harness +account +label +sign-in\nclaude +personal +Personal +signed in\ncodex +personal +Personal +signed in\n/);
+  } else if (which === "wrong-sign-in") {
+    await title("06", "A wrong sign-in starts nothing");
+    await command(["rex-agents ask new:claude --account client \\", '--headless --read-only "Review the tests"'],
+      /^claude for "client" is signed in as "personal", not as\sthe\sone recorded\. Nothing was started\./, true);
+  } else if (which === "sharing") {
+    await title("07", "Accounts share all but the sign-in");
+    await command(["rex-agents account share personal | fold -s -w 60"],
+      /^"personal" on claude shares with ~\/\.claude: settings\.json,[\s\S]*projects[\s\S]*"personal" on codex shares with ~\/\.codex:[\s\S]*sessions[\s\S]*"personal" on pi shares nothing/);
+  } else if (which === "takeover") {
+    await title("08", "Agents move only where you said so");
+    await command(["rex-agents account options --harness claude | fold -s -w 60"],
+      /^harness +account +here +ready +conversations +takes over\n(?=[\s\S]*claude +company +yes +yes +shared +ask first)(?=[\s\S]*claude +personal +yes +shared +ask first)/);
+    await command(["rex-agents account takeover personal on"],
+      /^Only a person at a terminal can allow that\. Type it\syourself in a terminal: rex-agents account takeover\spersonal on\. Nothing was changed\./, true);
   } else throw new Error("Unknown demo");
   await delay(800);
 }
@@ -73,7 +107,7 @@ async function record(which) {
 if (scene === "--scene") {
   try { await record(process.argv[3]); } catch { process.exitCode = 1; }
 } else {
-  assert.ok(!scene || scene === "--providers");
+  assert.ok(!scene || scene === "--providers" || scene === "--accounts");
   const out = resolve("docs/assets");
   const root = mkdtempSync(join(tmpdir(), "rex-record-"));
   const manifest = join(root, "rex-demo.json");
@@ -84,10 +118,45 @@ if (scene === "--scene") {
   symlinkSync(resolve("dist/src/cli.js"), join(root, "rex-agents"));
   const env = { ...process.env, REX_BLOCK: "", REX_AGENTS_STATE_DIR: join(root, "state"),
     XDG_CONFIG_HOME: join(root, "config"), REX_DEMO_BIN: resolve("examples/rex-demo"),
-    PATH: root + ":" + process.env.PATH, RECORD_PROVIDERS: scene ? "yes" : "no",
+    PATH: root + ":" + process.env.PATH, RECORD_PROVIDERS: scene === "--providers" ? "yes" : "no",
     PROGRESS: join(root, "progress"), SCRIPT: resolve("scripts/record-demos.mjs"), SHELL: "/bin/sh" };
+  const shared = () => env;
   const program = (cmd, args) => JSON.parse(run(cmd, [...args, "--json"], env));
-  function capture(name) {
+  // Two invented accounts in a home folder of their own. No sign-in of this machine is read or used.
+  function accounts() {
+    const home = join(root, "home");
+    const mine = { ...env, HOME: home, XDG_DATA_HOME: join(root, "data") };
+    for (const name of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"]) delete mine[name];
+    const number = digit => `${digit.repeat(8)}-0000-4000-8000-${digit.repeat(12)}`;
+    const signIn = (folder, claude, codex) => {
+      mkdirSync(folder.claude, { recursive: true });
+      writeFileSync(join(folder.claude, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: number(claude) } }));
+      if (!codex) return;
+      mkdirSync(folder.codex, { recursive: true });
+      writeFileSync(join(folder.codex, "auth.json"), JSON.stringify({ tokens: { account_id: number(codex) } }));
+    };
+    const kept = name => ({ claude: join(mine.XDG_DATA_HOME, "rex-agents", "accounts", "claude", name),
+      codex: join(mine.XDG_DATA_HOME, "rex-agents", "accounts", "codex", name) });
+    signIn({ claude: home, codex: join(home, ".codex") }, "1", "2");
+    // What somebody who has used both for a while has in the usual folders.
+    for (const folder of [".claude/skills", ".claude/projects", ".codex/skills", ".codex/sessions"]) mkdirSync(join(home, folder), { recursive: true });
+    writeFileSync(join(home, ".claude", "settings.json"), "{}\n");
+    writeFileSync(join(home, ".claude", "CLAUDE.md"), "Be brief.\n");
+    writeFileSync(join(home, ".codex", "config.toml"), 'model = "invented"\n');
+    run("rex-agents", ["account", "add", "company", "--usual"], mine);
+    run("rex-agents", ["account", "add", "personal"], mine);
+    signIn(kept("personal"), "3", "4");
+    run("rex-agents", ["account", "adopt", "personal"], mine);
+    capture("accounts", mine);
+    capture("sharing", mine);
+    // Nobody is at a terminal in a recording, as nobody is when an agent runs the command.
+    capture("takeover", { ...mine, REX_BLOCK: "" });
+    // A folder set up for a client, where the personal account signed in by mistake.
+    run("rex-agents", ["account", "add", "client", "--harness", "claude"], mine);
+    signIn(kept("client"), "3", "");
+    capture("wrong-sign-in", mine);
+  }
+  function capture(name, env = shared()) {
     console.log("Recording " + name);
     const raw = join(root, name + ".cast");
     const file = join(out, name + ".cast");
@@ -116,7 +185,10 @@ if (scene === "--scene") {
   writeFileSync(anchor, "");
   process.chdir(root);
   try {
-    if (scene) {
+    if (scene === "--accounts") {
+      process.chdir(old);
+      try { accounts(); } finally { rmSync(root, { recursive: true }); }
+    } else if (scene) {
       process.chdir(old);
       console.log("Private progress file", env.PROGRESS);
       try { capture("fanout"); } finally { rmSync(root, { recursive: true }); }
@@ -130,6 +202,7 @@ if (scene === "--scene") {
         capture("conversation");
         capture("resume");
         capture("adapter");
+        accounts();
       } finally {
         process.chdir(old);
         cleanupLiveSession({

@@ -347,6 +347,8 @@ export interface PaneLease {
   sessionUuid?: string;
   ownerBlockId?: string | null;
   writeDir?: string;
+  /** The named account the peer was started on, by name only. What was checked then is kept apart: `AccountBinding`. */
+  account?: string;
   ephemeral: boolean;
   permissionProfile?: "read-only" | "default" | "dangerous";
   readOnlyEnforced?: boolean;
@@ -368,6 +370,7 @@ export async function createPreSpawnLease(
     sessionUuid?: string;
     ownerBlockId?: string | null;
     writeDir?: string;
+    account?: string;
     ephemeral: boolean;
     ownsWindow?: boolean;
     permissionProfile?: "read-only" | "default" | "dangerous";
@@ -393,6 +396,7 @@ export async function createPreSpawnLease(
     cwd: init.cwd,
     sessionUuid: init.sessionUuid,
     writeDir: init.writeDir,
+    ...(init.account ? { account: init.account } : {}),
     ownerBlockId: init.ownerBlockId ?? null,
     ephemeral: init.ephemeral,
     permissionProfile: init.permissionProfile,
@@ -402,7 +406,11 @@ export async function createPreSpawnLease(
   };
 
   await withFileMutex(lockPath, () => {
-    const raw = readJsonIfExists<LeaseStoreFile>(storePath) ?? { leases: [] };
+    let raw = readJsonIfExists<LeaseStoreFile>(storePath);
+    // A record that is there and can't be read is put aside, not written over: it may say what running peers
+    // were started with.
+    if (existsSync(storePath) && !(raw && Array.isArray(raw.leases))) renameSync(storePath, `${storePath}.unreadable-${now}`);
+    raw = raw && Array.isArray(raw.leases) ? raw : { leases: [] };
     raw.leases.push(lease);
     writePrivateJson(storePath, raw);
   });
@@ -427,6 +435,93 @@ export async function updateLease(
     writePrivateJson(storePath, raw);
     return updated;
   });
+}
+
+/**
+ * What the peer in one pane was started with: the account, its folder and the sign-in that was checked then.
+ * Kept in a file of its own for each pane, apart from the leases. A lease stops giving its holder rights after
+ * some hours and shares one file with every other lease. This stays true for as long as that program runs, and
+ * nothing that happens to another pane's record can lose it.
+ */
+export interface AccountBinding {
+  blockId: string;
+  harness: string;
+  account: string;
+  /** The folder as a whole path, also when it was the harness's usual one. */
+  folder: string;
+  usual: boolean;
+  /** The provider's number that was signed in there. Never an address or a key. */
+  identity: string | null;
+  /** Nobody checked the sign-in at the start, so there is nothing to compare with later. */
+  unchecked: boolean;
+  /** The program the pane was started with, once it is known. Another program in that pane is not this peer. */
+  pid?: number;
+  /** The folder it was started in. */
+  cwd?: string;
+  at: string;
+}
+
+function bindingPath(blockId: string, env?: NodeJS.ProcessEnv): string {
+  return join(getStateRoot(env), "account-bindings", `${blockId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+}
+
+export function writeAccountBinding(binding: Omit<AccountBinding, "at">, env?: NodeJS.ProcessEnv): void {
+  const path = bindingPath(binding.blockId, env);
+  const folder = ensurePrivateDir(join(getStateRoot(env), "account-bindings"));
+  writePrivateJson(path, { ...binding, at: new Date().toISOString() });
+  // Panes come and go, and a pane's name is never used twice. A record is cleared away only when nothing was
+  // sent to its pane for two months and the program it names is gone. Each prompt to a pane renews its record,
+  // and notes the program that runs there by then, so a pane that is in use keeps its record through restarts.
+  try {
+    const old = 60 * 24 * 60 * 60 * 1000;
+    for (const name of readdirSync(folder)) {
+      const file = join(folder, name);
+      if (file === path || Date.now() - statSync(file).mtimeMs < old) continue;
+      const pid = (readJsonIfExists<Partial<AccountBinding>>(file) ?? {}).pid;
+      if (typeof pid !== "number" || getProcessStartSignature(pid) === null) unlinkSync(file);
+    }
+  } catch {
+    // Tidying is never a reason to fail a launch.
+  }
+}
+
+/** The pane is gone, and a pane's name is never used twice: its record has nothing left to say. */
+export function removeAccountBinding(blockId: string, env?: NodeJS.ProcessEnv): void {
+  try {
+    unlinkSync(bindingPath(blockId, env));
+  } catch {
+    // Not there, or not ours to remove: closing a pane never fails over its record.
+  }
+}
+
+/**
+ * `none`: this pane's peer was not started on an account by rex-agents. `damaged`: it was, and what it was started
+ * with can't be read. The two are never the same answer: the second holds a prompt back.
+ */
+export function readAccountBinding(
+  blockId: string,
+  env?: NodeJS.ProcessEnv,
+): { state: "none" } | { state: "damaged"; path: string } | { state: "found"; binding: AccountBinding } {
+  const path = bindingPath(blockId, env);
+  let parsed: Partial<AccountBinding> | null;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<AccountBinding> | null;
+  } catch (err) {
+    // Not there is no record. Anything else, as a folder that may not be entered, is a record that can't be read.
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? { state: "none" } : { state: "damaged", path };
+  }
+  const whole =
+    parsed !== null &&
+    typeof parsed === "object" &&
+    typeof parsed.harness === "string" &&
+    typeof parsed.account === "string" &&
+    typeof parsed.folder === "string" &&
+    typeof parsed.usual === "boolean" &&
+    typeof parsed.unchecked === "boolean" &&
+    (parsed.identity === null || typeof parsed.identity === "string") &&
+    (parsed.pid === undefined || Number.isInteger(parsed.pid));
+  return whole ? { state: "found", binding: parsed as AccountBinding } : { state: "damaged", path };
 }
 
 export function listActiveLeases(
@@ -677,6 +772,57 @@ export async function setPaneAlias(
     }
     writePrivateJson(storePath, raw);
     return record;
+  });
+}
+
+function leftPath(blockId: string, env?: NodeJS.ProcessEnv): string {
+  return join(getStateRoot(env), "moves", `${blockId.replace(/[^A-Za-z0-9._-]/g, "_")}.left.json`);
+}
+
+/** A pane whose conversation was moved to another account, and whose names went with it. */
+export function markMovedAway(blockId: string, to: { blockId: string; account: string; aliases?: string[] }, env?: NodeJS.ProcessEnv): void {
+  ensurePrivateDir(join(getStateRoot(env), "moves"));
+  writePrivateJson(leftPath(blockId, env), { ...to, at: new Date().toISOString() });
+}
+
+/** The tab the conversation went to is gone: the pane it came from is the conversation's only place again. */
+export function clearMovedAway(blockId: string, env?: NodeJS.ProcessEnv): void {
+  try {
+    unlinkSync(leftPath(blockId, env));
+  } catch {
+    // Not there.
+  }
+}
+
+export function readMovedAway(blockId: string, env?: NodeJS.ProcessEnv): { blockId: string; account: string; aliases: string[] } | null {
+  const left = readJsonIfExists<{ blockId?: unknown; account?: unknown; aliases?: unknown }>(leftPath(blockId, env));
+  if (!left || typeof left.blockId !== "string" || typeof left.account !== "string") return null;
+  return { blockId: left.blockId, account: left.account, aliases: Array.isArray(left.aliases) ? left.aliases.filter((one): one is string => typeof one === "string") : [] };
+}
+
+/**
+ * Gives every name of one pane to another pane, in one write: all of them or none. Returns the names.
+ */
+export async function movePaneAliases(
+  input: { fromBlockId: string; toBlockId: string; serverInstanceId: string; harness?: string },
+  env?: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "aliases.lock");
+  const storePath = join(root, "aliases.json");
+  const now = new Date().toISOString();
+  return withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<AliasStoreFile>(storePath) ?? { aliases: [] };
+    const moved: string[] = [];
+    for (const record of raw.aliases) {
+      if (record.blockId !== input.fromBlockId || record.serverInstanceId !== input.serverInstanceId) continue;
+      record.blockId = input.toBlockId;
+      if (input.harness) record.harness = input.harness;
+      record.updatedAt = now;
+      moved.push(record.alias);
+    }
+    if (moved.length > 0) writePrivateJson(storePath, raw);
+    return moved;
   });
 }
 

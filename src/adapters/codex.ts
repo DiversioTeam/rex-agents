@@ -32,7 +32,7 @@ const CONTEXT_WRAPPER_RE =
   /^\s*<(environment_context|user_instructions|permissions_instructions|collaboration_mode|skills_instructions|apps_instructions|plugins_instructions|app-context|app_context|subagent_notification)\b[^>]*>[\s\S]*<\/\1>\s*$/;
 
 function getCodexSessionsDir(env: NodeJS.ProcessEnv = process.env): string {
-  const base = env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  const base = env.CODEX_HOME?.trim() || join(env.HOME?.trim() || homedir(), ".codex");
   return join(base, "sessions");
 }
 
@@ -64,7 +64,7 @@ function isRootRolloutFile(filePath: string): { isRoot: boolean; threadId?: stri
   return { isRoot: true };
 }
 
-function findRolloutByThreadId(threadId: string, env?: NodeJS.ProcessEnv): string | undefined {
+export function findRolloutByThreadId(threadId: string, env?: NodeJS.ProcessEnv): string | undefined {
   const root = getCodexSessionsDir(env);
   if (!existsSync(root)) return undefined;
   const years = readdirSync(root).sort().reverse();
@@ -263,7 +263,8 @@ export const codexAdapter: HarnessAdapter = {
     // 4. Verified Codex TUI footer UUIDv7 (Codex prints its exact thread UUID in the TUI status footer).
     if (opts?.captureScreen) {
       try {
-        const footer = opts.captureScreen().split(/\r?\n/).slice(-12).join("\n");
+        // A copy says which conversation it was forked from. That id is the other one's, never its own.
+        const footer = opts.captureScreen().split(/\r?\n/).slice(-12).filter((line) => !/forked from/i.test(line)).join("\n");
         const m = footer.match(/\b(01[0-9a-f]{6}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12})\b/i);
         if (m?.[1]) {
           const threadId = m[1];
@@ -499,6 +500,11 @@ export const codexAdapter: HarnessAdapter = {
       args.push(...resolved.flags);
       dangerousFlagsUsed = resolved.flags;
       dangerousModeApplied = resolved.flags.length > 0;
+    }
+    // `codex fork ID` takes the same options as a plain start, after the word and before the id.
+    if (opts.forkOf) {
+      args.splice(bin.prefixArgs.length, 0, "fork");
+      args.push(opts.forkOf);
     }
     return {
       command: [bin.executable, ...args],

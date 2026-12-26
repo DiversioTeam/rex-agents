@@ -26,6 +26,9 @@ Use `rex-agents` whenever the user wants you to inspect, read from, talk to, spi
 | *"Have a fresh Codex review my unstaged diff and close it when done."* | `rex-agents ask new:codex "<prompt>" --read-only` (`--headless` for no UI pane; `--keep` to leave open) |
 | *"Open Claude, Codex, and Agy in parallel to critique this RFC and clean up."* | `rex-agents fanout --headless --harnesses claude,codex,agy --read-only "<prompt>"` (omit `--headless` when the user wants live visible Rex panes) |
 | *"Spin up 3–5 parallel workers to edit/test different modules without pausing on every prompt."* | Inspect `rex-agents adapters --json` and **ask the user once** for confirmation naming exact flags -> then run `rex-agents spawn <h> --dangerous` or `rex-agents fanout --harnesses ... --dangerous` |
+| *"Which account is this session on?"* or *"Run that reviewer on my personal account."* | `rex-agents account` (which account each harness starts on here) -> `rex-agents ask new:codex --account personal --headless --read-only "<prompt>"` |
+| *"Move that session to my personal account."* | `rex-agents account options` (is it ready, does it share conversations) -> `rex-agents account move @alias personal` |
+| *You are about to run out of your plan's limit and the work is not done.* | `rex-agents account options --json` -> an account of your harness that is not `here`, is `ready` and `takesOver`: `rex-agents account move --self NAME --then "<what to go on with>"`, then end your turn. None: hand over to another harness, or tell the user. See "When your account is running out". |
 | *"Expose rex-agents as an MCP server for my AI client."* | `rex-agents mcp --print-config` (registers `rex-agents mcp` over stdio with zero daemon) |
 | *"Use a subagent to interview a persistent Claude split across 2 turns, having it use its own subagents."* | Delegate to your native subagent -> `rex-agents spawn claude --split right --as @auditor --read-only` -> `rex-agents ask @auditor "..." --subagents encourage` -> follow-up `ask` -> `rex-agents close @auditor` |
 
@@ -88,6 +91,16 @@ rex-agents close --mine
 
 # 7. Optional zero-daemon stdio MCP server (for MCP-native hosts/clients)
 rex-agents mcp --print-config
+
+# 8. Accounts: named sign-ins (for example company and personal) for Claude, Codex and Pi on this machine
+rex-agents account                     # which account each harness starts on from this shell
+rex-agents account list                # every named account, and whether its recorded sign-in is still there
+rex-agents ask new:claude --account personal --headless --read-only "Review the tests"
+rex-agents spawn codex --account personal --as @side
+rex-agents account options --json      # what can be used right now, read fresh: ready, shares conversations, takes over
+rex-agents account share personal      # what personal's folders share with the usual ones (settings, skills, conversations)
+rex-agents account move @side personal # continue @side's conversation on personal, as a copy in a new tab
+rex-agents account move --self personal --then "Go on with the failing webhook test."   # your own conversation
 ```
 
 ## Unattended Fan-Out & Verification Contract (Follow Every Time)
@@ -111,6 +124,41 @@ Never fire-and-forget peer agents and leave the user waiting on stuck panes:
 2. **Callee-side subagents (`--subagents allow|encourage|forbid`):** Use `--subagents encourage` for broad multi-module audits, or `--subagents forbid` for fast answers strictly from existing session memory.
 
 For adapter capabilities, dangerous-mode flags, overrides, and diagnostics (`rex-agents doctor`), see [references/adapters.md](./references/adapters.md).
+
+## Accounts
+
+An account is a name the user gave to one sign-in, with its own folder per harness. The folders share settings, skills, plugins and conversations with the usual folder; only the sign-in is separate. Which account pays for work is the user's decision: a plan's limits and a company's terms depend on it.
+
+Use `--account NAME` on `spawn`, `ask new:` and `fanout` when the user named the account for this task, or after asking them once. The one case where you act on your own is below.
+
+### When your account is running out
+
+This machine may have other accounts and other harnesses. You do not have to stop when one plan runs dry. Check before you are stuck, not after: at the limit you can no longer think about what to hand over.
+
+1. Notice early. When the harness says a limit is near, or the machine's usage tool does (for example `agent-usage`, where it is installed), and the work in front of you will not fit, stop starting new work.
+2. Look at what is there now: `rex-agents account options --json`. It is read fresh at every call, so trust it over what you remember. An account you can move to on your own is a row of your own harness with `here: false`, `ready: true`, `sharesConversations: true` and `takesOver: true`. If you know that account is nearly used up as well, it is not a place to go. `takesOver` is the user's word. Only they can give it, at a terminal; `rex-agents account takeover NAME on` refuses when you run it. Do not look for another way: ask them.
+3. Move yourself: finish or stop your background work first (it does not move along), then run `rex-agents account move --self NAME --then "<what to go on with>"` and end your turn at once. The copy has the whole conversation, so write only what the conversation does not show, in a few sentences: each background command or subagent you stopped, with where its output went and how to start it again (none of them moves along), and, last, the exact next action. The command only asks for the move: nothing moves while you work, and looking at `--status` before you stop only keeps it waiting. When your pane rests, the conversation opens as a copy in a new tab on NAME and is told what you wrote. Your old tab stays open as the way back and is yours no more: do not go on there. Say "asked to move to NAME", not "moved".
+4. A conversation that an agent moved stays where it arrived: it is not moved on or back by an agent for six hours, and `--self` refuses. If the new account runs out too, tell the user.
+5. No account to move to? If another agent started you (you are answering a `rex-agents` request, or `REX_AGENTS_DEPTH` is set), do not start anybody: say in your answer that the account is running out and what is left, and let your caller decide. Otherwise you may hand over to another harness, on the same terms: the account it would spend has to take over. `rex-agents adapters --json` says what is installed. In `rex-agents account options --json`, pick a row of that harness with `ready: true` and `takesOver: true`, and name it: `rex-agents spawn HARNESS --account NAME --json`. No such row: ask the user, and never pick Pi for this (its sign-in can't be checked). Write the handoff (what was asked, what is done, what is left, how to check) into a new file outside the repository, for example in a folder from `mktemp -d`, so nothing of anybody's is written over and nothing is committed by accident. Start the other harness with the limits you have yourself: `--read-only` if you are read-only, never `--dangerous` unless the user gave you that. Use the block and lease that the spawn prints (`blockId` and `lease.leaseId`), not a name somebody else may use, and do not wait for its answer, since you are nearly out: `rex-agents ask BLOCK --lease-id LEASE --no-wait "Read /path/to/handoff.md and go on"`. Another model does not have your conversation: the note is all it gets.
+6. Neither? Say so plainly, with what is left to do, and stop.
+
+Always tell the user in one line what you did: which account or harness the work was handed to and why. Never move work to an account that does not take over, never to one that is not ready, and never to get around a refusal.
+
+### Rules
+
+- Before a long or costly run, check `rex-agents account`. If it says `ANOTHER SIGN-IN`, `not signed in` or `signed in, not recorded`, stop and tell the user. Do not sign in, adopt or rename anything for them.
+- A launch on an account whose folder holds another sign-in is refused before anything starts. Report it. Do not retry on another account.
+- `--account` starts local peers only. A peer that is already running stays on the account it was started on; `account move` continues its conversation on another one as a copy in a new tab named for that account, and leaves the old tab open as the way back (`--close` closes one that `rex-agents` started, never a person's).
+- `account move` refuses unless everything can be shown to be safe. Report what it says. If it says the new tab could not be confirmed to hold the conversation, nothing was handed over: tell the user to look at that tab.
+- The first reply after a move reads the whole conversation again, at the new account's cost. Whether a provider lets a conversation continue on another account is the provider's decision: if the first reply there fails, the old tab still has everything.
+- Without `--account`, a new peer starts on the account the calling shell is on. Say which one that is (`rex-agents account`) before a costly run.
+- A launch is refused unless the account is proven: its recorded sign-in is the one in its folder. Report the reason as it is printed. Never add `--as-is` on your own: it starts a folder whoever is signed in there, and only the user may ask for that.
+- A prompt to a running peer is held back when the sign-in in its folder changed since it started. Report it; do not start a replacement on another account.
+- If a command says `accounts.json` can't be read or is not valid, stop. Do not edit, move or delete that file: it is the user's.
+- A key in the shell (`ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like) outranks a sign-in. `rex-agents account` names it. Never unset, print or move a key yourself: tell the user.
+- Pi's sign-in can't be checked, so Pi shares nothing with other accounts and its conversations can't move. Two people in one Claude organization or Codex workspace look the same. Say so when it matters.
+- What is shared is shared with every account: an MCP server or a setting added on one account is there on the others. Settings that name another credential (`apiKeyHelper`, a key in `env`, another model provider) hold every named launch back. Report it; do not edit the settings.
+- Labels are what screens show. They are never addresses: do not put an email address or a person's name in `--label`.
 
 ## Safety Rules (Enforced by `rex-agents`)
 

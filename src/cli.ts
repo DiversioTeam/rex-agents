@@ -1,15 +1,36 @@
 #!/usr/bin/env node
+import {
+  ACCOUNT_SHELL_FUNCTION,
+  accountShellLines,
+  addAccount,
+  adoptAccount,
+  accountOptions,
+  broughtAlong,
+  setTakesOver,
+  shareAccount,
+  leftBehind,
+  listProfiles,
+  noteTrouble,
+  removeAccount,
+  signInHint,
+  whichAccounts,
+} from "./core/accounts.js";
 import { redactSecrets, sanitizeSingleLine } from "./security/redact.js";
 import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
+import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { getDangerousArgsEnvVar, resolveDangerousModeFlags } from "./adapters/helpers.js";
 import { AdapterRegistry, checkAdapterFile } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
 import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
+import { isMoveRequest, moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "./core/move.js";
+import { startedByAnAgent } from "./core/ancestry.js";
 import { fanoutPeers } from "./core/fanout.js";
 import { hostsText, hostText, knownMachines } from "./core/host-text.js";
 import { forAgents, readHosts, UnknownHostError } from "./core/hosts.js";
@@ -64,6 +85,11 @@ const VALUE_FLAGS = new Set([
   "-H",
   "--as",
   "--alias",
+  "--account",
+  "--label",
+  "--then",
+  "--then-file",
+  "--request",
   "--salt", "--project",
 ]);
 
@@ -192,6 +218,296 @@ function resolveLaunchPermissionProfile(opts: {
   return opts.defaultProfile;
 }
 
+const SIGN_IN_WORDS: Record<string, string> = {
+  ok: "signed in",
+  other: "ANOTHER SIGN-IN",
+  signed_out: "not signed in",
+  unrecorded: "signed in, not recorded",
+  unchecked: "can't be checked",
+  unknown: "CAN'T TELL WHO",
+  unnamed: "no name",
+};
+
+/** `folders: false` for the question "which account am I on": the folder is in `--json` and in `account list`. */
+function accountRows(
+  rows: readonly { account: string | null; label: string | null; harness: string; home: string; state: string; signedInAs: string | null }[],
+  folders = true,
+): string {
+  const cells = rows.map((row) => [
+    row.harness,
+    row.account ?? "-",
+    row.label ?? "-",
+    SIGN_IN_WORDS[row.state] +
+      (row.state === "other" ? ` (${row.signedInAs ? `it is "${row.signedInAs}"` : "not one of your names"})` : "") +
+      // A folder without a name that holds a sign-in with one: that is the plan in use there.
+      (row.state === "unnamed" && row.signedInAs ? ` (signed in: "${row.signedInAs}")` : ""),
+    ...(folders ? [row.home] : []),
+  ]);
+  const head = ["harness", "account", "label", "sign-in", ...(folders ? ["folder"] : [])];
+  const widths = head.map((title, i) => Math.max(title.length, ...cells.map((cell) => cell[i]!.length)));
+  return [head, ...cells].map((cell) => cell.map((value, i) => (i === cell.length - 1 ? value : value.padEnd(widths[i]!))).join("  ")).join("\n");
+}
+
+/** What to do about the rows that are not as recorded, in words under the table. The exit status is 1 then. */
+function accountAdvice(
+  rows: readonly { account: string | null; harness: string; home: string; state: string; signedInAs?: string | null; usual?: boolean; overriddenBy?: readonly string[] }[],
+  /** The short answer to "which account am I on" leaves out what the longer list and the help explain. */
+  brief = false,
+): string {
+  const lines: string[] = [];
+  for (const row of rows.filter((one) => one.state === "other" && one.account)) {
+    lines.push(
+      `Somebody other than the recorded sign-in is signed in to ${row.harness} for "${row.account}". Nothing starts there until that is settled:`,
+      `  sign in again with the account that belongs there: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
+    );
+    // A sign-in that already has a name can't get a second one, so adopting is no way out there.
+    if (!row.signedInAs) lines.push(`  or, if the new sign-in is the one you want under this name: rex-agents account adopt ${row.account} ${row.harness}`);
+  }
+  for (const row of rows.filter((one) => one.state === "unknown" && one.account)) {
+    lines.push(
+      `Can't tell who is signed in to ${row.harness} for "${row.account}": its sign-in or what was recorded for it can't be used. Nothing starts there.`,
+      `  sign in there again: ${signInHint(row.harness, row.usual === true ? null : row.home)}`,
+      `  then record it: rex-agents account adopt ${row.account} ${row.harness}`,
+    );
+  }
+  for (const row of rows.filter((one) => one.state === "unrecorded" && one.account)) {
+    lines.push(`"${row.account}" has a ${row.harness} sign-in that was never recorded. Check it is the right one, then: rex-agents account adopt ${row.account} ${row.harness}`);
+  }
+  for (const row of rows.filter((one) => (one.overriddenBy?.length ?? 0) > 0)) {
+    lines.push(
+      `${row.overriddenBy!.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of the account shown.` +
+        " A peer that rex-agents starts on a named account whose sign-in is as recorded leaves it out.",
+    );
+  }
+  const unchecked = [...new Set(rows.filter((row) => row.state === "unchecked").map((row) => row.harness))];
+  if (unchecked.length && !brief) {
+    lines.push(`can't be checked: ${unchecked.join(", ")} doesn't say who is signed in, so only its folder is known.`);
+  }
+  return lines.length ? `\n\n${lines.join("\n")}` : "";
+}
+
+/** What the note says and was not understood, in words for the screen. With it, nothing is called fine. */
+function noteAdvice(): string {
+  const trouble = noteTrouble();
+  if (trouble.length === 0) return "";
+  return (
+    `\n\nThe note says things this version doesn't understand: ${trouble.join(", ")}.\n` +
+    "They are left as they are. Until they are mended by hand, nothing starts from a folder that has no name here."
+  );
+}
+
+/** What an account's folders share with the usual ones, in words. Only what is news gets a line of its own. */
+function shareLines(found: ReturnType<typeof shareAccount>, all: boolean): string[] {
+  const lines: string[] = [];
+  // Folders are said the way people write them: from the home folder.
+  const mine = homedir();
+  const short = (path: string): string => (path === mine || path.startsWith(`${mine}/`) ? `~${path.slice(mine.length)}` : path);
+  const rows = found.map((row) => ({ ...row, hub: short(row.hub), home: short(row.home) }));
+  for (const row of rows) {
+    const who = `"${row.account}" on ${row.harness}`;
+    if (row.usual) {
+      if (all) lines.push(`${who} is the usual folder itself (${row.hub}).`);
+      continue;
+    }
+    const nothing = row.shared.length + row.own.length + row.diverged.length + row.absent.length + row.unfit.length + row.proposed.length + row.failed.length === 0;
+    if (nothing) {
+      if (all) lines.push(row.harness === "pi" ? `${who} shares nothing: who is signed in to Pi can't be checked, so its folder is kept apart.` : `${who} shares nothing: ${row.hub} is not there.`);
+      continue;
+    }
+    if (all) lines.push(`${who} shares with ${row.hub}: ${row.shared.join(", ") || "nothing yet"}.`);
+    if (row.mended.length) lines.push(`  linked again: ${row.mended.join(", ")}.`);
+    if (row.hooks) lines.push(`${all ? "  " : `${who}: `}Codex asks once for each folder whether its hooks may run. What you answered for ${row.hub} now also stands for this folder; a hook you did not allow is still not allowed.`);
+    // What a mend set aside and could not put back is said: somebody's save is in it.
+    for (const kept of row.differs.filter((one) => one.includes(" kept as "))) lines.push(`${all ? "  " : `${who}: `}${kept}. Something saved there while it was being linked again: look at both.`);
+    if (row.unfit.length) lines.push(`${all ? "  " : `${who}: `}not shared: ${row.unfit.join(", ")}. What stands under that name in ${row.hub} is not a folder or file of the usual kind, or leads back to that folder itself.`);
+    if (row.failed.length) lines.push(`${all ? "  " : `${who}: `}could not be linked: ${row.failed.join(", ")} (${row.why}).`);
+    if (row.own.length) lines.push(`${all ? "  " : `${who}: `}its own, not shared: ${row.own.join(", ")}. To share one, move it away from ${row.home} and run: rex-agents account share ${row.account}`);
+    for (const name of row.diverged) {
+      lines.push(
+        `${all ? "  " : `${who}: `}${name} is no longer shared: something wrote a file of its own over the link, and it says something else than the usual one. ` +
+          `Compare ${join(row.home, name.split(" ")[0]!)} with ${join(row.hub, name.split(" ")[0]!)} and decide which one to keep. Put that one in the usual folder as a file of its own (not a link), remove the other only after that, then run: rex-agents account share ${row.account}`,
+      );
+    }
+  }
+  return lines;
+}
+
+/** `rex-agents account ...`: names for sign-ins. Never starts, stops or signs in anything itself. */
+function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
+  const sub = flags.positionals[0] ?? "which";
+  const name = flags.positionals[1];
+  const harnesses = [...(flags.values.get("--harness")?.split(",") ?? []), ...flags.positionals.slice(2)].map((h) => h.trim()).filter(Boolean);
+  const say = (value: unknown, plain: string) => console.log(jsonOut ? JSON.stringify(value, null, 2) : plain);
+  // An option that a command doesn't take is refused. Ignoring one makes a command do more than was asked.
+  const takes: Record<string, readonly string[]> = { which: ["--harness"], list: ["--harness"], ls: ["--harness"], add: ["--harness", "--label", "--usual"], adopt: ["--harness"], env: ["--harness"], share: ["--harness"], options: ["--harness"] };
+  const given = [...["--harness", "--label"].filter((flag) => flags.values.has(flag)), ...(flags.booleans.has("--usual") ? ["--usual"] : [])];
+  const refused = given.find((flag) => !(takes[sub] ?? []).includes(flag));
+  if (refused) throw new Error(`account ${sub} doesn't take ${refused}. Nothing was changed.`);
+  const only = <T extends { harness: string }>(rows: T[]): T[] => (harnesses.length ? rows.filter((row) => harnesses.includes(row.harness)) : rows);
+  if (sub === "which") {
+    const rows = only(whichAccounts());
+    const nothing = rows.every((row) => row.state === "unnamed");
+    const names = [...new Set(listProfiles().map((row) => row.account))];
+    // Which sign-in a named usual folder holds is known from the note, so the hint can name the folder.
+    const usual = new Set(listProfiles().filter((row) => row.usual).map((row) => `${row.harness}:${row.account}`));
+    const advice = accountAdvice(rows.map((row) => ({ ...row, usual: usual.has(`${row.harness}:${row.account}`) })), true);
+    // This answers for the shell it is asked in. Another of the names may not be as recorded: one line says so.
+    const shown = new Set(rows.map((row) => `${row.harness}:${row.account}`));
+    const elsewhere = [...new Set(listProfiles().filter((row) => ["other", "unknown"].includes(row.state) && !shown.has(`${row.harness}:${row.account}`)).map((row) => row.account))];
+    const others = elsewhere.length ? `\n\nNot as recorded: ${elsewhere.map((one) => `"${one}"`).join(", ")}. See: rex-agents account list` : "";
+    // What a peer started from this shell would do, where the lines above don't already say it.
+    const said = new Set(["other", "unknown"]);
+    const starts = rows.flatMap((row) => {
+      const refused = row.peers.pane === "refused" || row.peers.headless === "refused";
+      if (row.peers.headless === "key") {
+        return [
+          `A ${row.harness} peer started from this shell without a pane uses ${row.peers.keys.join(", ")}, not a sign-in.` +
+            (row.peers.pane === "refused" ? " In a pane it is refused: a pane gets nothing from this shell." : ""),
+        ];
+      }
+      return refused && !said.has(row.state) ? [`A ${row.harness} peer started from this shell is refused. ${row.peers.why ?? ""}`.trim()] : [];
+    });
+    if (rows.some((row) => row.peers.pane === "refused" || row.peers.headless === "refused")) process.exitCode = 1;
+    say(
+      { harnesses: rows },
+      accountRows(rows, false) +
+        (nothing && names.length === 0 && noteTrouble().length === 0 ? "\n\nNo accounts are named yet. Name what is signed in now: rex-agents account add company --usual" : "") +
+        (nothing && names.length > 0 ? `\n\nThis shell is on folders without a name. Named: ${names.join(", ")}. See them with: rex-agents account list` : "") +
+        advice +
+        (starts.length ? `\n${advice ? "" : "\n"}${starts.join("\n")}` : "") +
+        others +
+        noteAdvice(),
+    );
+    if (noteTrouble().length > 0) process.exitCode = 1;
+    if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
+    return;
+  }
+  if (sub === "list" || sub === "ls") {
+    const rows = only(listProfiles());
+    const keyed = whichAccounts().filter((row) => row.overriddenBy.length > 0 && rows.some((one) => one.harness === row.harness));
+    const keys = keyed.map((row) => `${row.overriddenBy.join(", ")} is set in this shell. ${row.harness} started by hand here uses that instead of a sign-in. A peer that rex-agents starts on a named account whose sign-in is as recorded leaves it out.`);
+    const trouble = noteAdvice();
+    if (trouble) process.exitCode = 1;
+    // What a folder shares is said here only when it is news: something of its own, or a link written over.
+    const shares = [...new Set(rows.map((row) => row.account))].flatMap((account) => {
+      try {
+        return shareAccount(account, harnesses, { dry: true });
+      } catch {
+        return [];
+      }
+    });
+    const apart = shareLines(shares, false);
+    say({ accounts: rows, shares, notUnderstood: noteTrouble() }, rows.length || trouble ? (rows.length ? accountRows(rows) : "No account in the note could be used.") + accountAdvice(rows) + (apart.length ? `\n\n${apart.join("\n")}` : "") + (keys.length ? `\n${keys.join("\n")}` : "") + trouble : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    if (rows.some((row) => row.state === "other" || row.state === "unknown")) process.exitCode = 1;
+    return;
+  }
+  if (sub === "add") {
+    const rows = addAccount(name, { label: flags.values.get("--label"), harnesses, usual: flags.booleans.has("--usual") });
+    const todo = rows.filter((row) => row.state === "signed_out");
+    // With --usual a harness nobody is signed in to gets no name. Said, so it is not taken for a mistake.
+    if (flags.booleans.has("--usual") && harnesses.length === 0) {
+      for (const harness of ["claude", "codex"].filter((one) => !rows.some((row) => row.harness === one))) {
+        process.stderr.write(`rex-agents: nobody is signed in to ${harness} in its usual folder, so it got no name. To name it anyway: rex-agents account add ${name} --usual --harness ${harness}\n`);
+      }
+    }
+    const along = broughtAlong();
+    let looked: ReturnType<typeof shareAccount> = [];
+    try {
+      looked = flags.booleans.has("--usual") ? [] : shareAccount(name, harnesses, { dry: true }).filter((row) => !row.usual);
+    } catch {
+      // A folder that is not one is said by the table above and by `account list`.
+    }
+    const fresh = looked.filter((row) => row.shared.length > 0);
+    // Only what is linked is called shared, by its name. What was left out is said with the reason.
+    const apart = looked.filter((row) => row.shared.length === 0 && row.proposed.length > 0).map((row) => row.harness);
+    const short = looked.filter((row) => row.shared.length > 0 && row.proposed.length > 0);
+    const came = (fresh.length
+      ? `\n\nShared with the usual folders, so only the sign-in is the account's own:\n${fresh.map((row) => `  ${row.harness}: ${row.shared.join(", ")}`).join("\n")}\nSee: rex-agents account share ${name}` +
+        short.map((row) => `\nNot linked yet on ${row.harness}: ${row.proposed.join(", ")}. Try: rex-agents account share ${name}`).join("") +
+        along.filter((one) => one.seeded).map((one) =>
+          `\nClaude keeps its MCP servers and trusted folders with the sign-in, so those were copied once: ${one.seeded!.servers.length} server${one.seeded!.servers.length === 1 ? "" : "s"}, ${one.seeded!.trusted} trusted folder${one.seeded!.trusted === 1 ? "" : "s"}.` +
+          (one.seeded!.left.length ? ` Left out, because it carries a key of its own: ${one.seeded!.left.join(", ")}.` : "")).join("")
+      : "") +
+      (apart.length ? `\n\nThe ${apart.join(" and ")} folder${apart.length === 1 ? " was" : "s were"} there already with something in ${apart.length === 1 ? "it" : "them"}, so nothing was linked into ${apart.length === 1 ? "it" : "them"}. To share settings, skills and conversations: rex-agents account share ${name}` : "");
+    say({ accounts: rows, shares: fresh, broughtAlong: along }, accountRows(rows) + came + (todo.length
+      ? "\n\nSign in once in each folder, then record it:\n" + todo.map((row) => `  ${signInHint(row.harness, row.usual ? null : row.home)}`).join("\n") + `\n  rex-agents account adopt ${name}`
+      : ""));
+    return;
+  }
+  if (sub === "adopt") {
+    const rows = adoptAccount(name, harnesses);
+    say({ accounts: rows }, accountRows(rows) + accountAdvice(rows));
+    // Nothing to record is not a success: the folders are there and nobody is signed in to them.
+    const empty = rows.filter((row) => row.state === "signed_out");
+    if (rows.length > 0 && empty.length === rows.filter((row) => row.state !== "unchecked").length && empty.length > 0) {
+      process.stderr.write(`rex-agents: nobody is signed in for "${name}", so nothing was recorded. Sign in first: ${signInHint(empty[0]!.harness, empty[0]!.usual ? null : empty[0]!.home)}\n`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (sub === "env") {
+    const lines = accountShellLines(name, harnesses);
+    // Beside the lines and never among them: a shell evaluates what is printed.
+    for (const kept of harnesses.length ? [] : leftBehind(name)) {
+      process.stderr.write(`rex-agents: "${name}" has no ${kept.harness} folder, so ${kept.harness} stays on "${kept.account}" in this shell.\n`);
+    }
+    for (const line of lines.filter((one) => /^unset [A-Z_]+$/.test(one) && !/(CONFIG_DIR|CODEX_HOME|AGENT_DIR)$/.test(one))) {
+      process.stderr.write(`rex-agents: ${line.slice(6)} would be used instead of the account, so it is taken out of this shell.\n`);
+    }
+    say({ lines }, lines.join("\n"));
+    return;
+  }
+  if (sub === "shell") {
+    say({ function: ACCOUNT_SHELL_FUNCTION }, ACCOUNT_SHELL_FUNCTION);
+    return;
+  }
+  if (sub === "options") {
+    const { accounts, unnamed } = accountOptions();
+    const shown = harnesses.length ? accounts.filter((row) => harnesses.includes(row.harness)) : accounts;
+    // The name is what a command takes. What screens call the account is in `account list`, and in --json.
+    const rows = [["harness", "account", "here", "ready", "conversations", "takes over"],
+      ...shown.map((row) => [row.harness, row.account, row.here ? "yes" : "", row.ready ? "yes" : "NO", row.sharesConversations ? "shared" : "its own", row.takesOver ? "yes" : "ask first"])];
+    const width = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
+    const table = rows.map((row) => row.map((cell, column) => cell.padEnd(width[column]!)).join("  ").trimEnd()).join("\n");
+    const why = shown.filter((row) => !row.ready && row.why).map((row) => `${row.harness} ${row.account}: ${row.why}`);
+    // What the note says and this version doesn't understand is said here as in the list: an account may be in it.
+    const trouble = noteAdvice();
+    if (trouble) process.exitCode = 1;
+    const loose = (harnesses.length ? unnamed.filter((row) => harnesses.includes(row.harness)) : unnamed).map((row) =>
+      row.usual
+        ? `Somebody is signed in to ${row.harness} in its usual folder, and that sign-in has no name. Name it: rex-agents account add NAME --usual --harness ${row.harness}`
+        : `Somebody is signed in to ${row.harness} in ${row.folder}, and that sign-in has no name. Name it: rex-agents account add ${basename(row.folder)} --harness ${row.harness}, then: rex-agents account adopt ${basename(row.folder)} ${row.harness}`);
+    say({ accounts: shown, unnamed: harnesses.length ? unnamed.filter((row) => harnesses.includes(row.harness)) : unnamed, notUnderstood: noteTrouble() }, shown.length || loose.length
+      ? [shown.length ? table : "No accounts are named yet.", ...(why.length ? ["", ...why] : []), ...(loose.length ? ["", ...loose] : []),
+        "", "ready: its recorded sign-in is the one in its folder. takes over: you allowed agents to move their own work there without asking."].join("\n") + trouble
+      : trouble ? `No account in the note could be used.${trouble}` : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
+    return;
+  }
+  if (sub === "takeover") {
+    // "on" is asked for at a terminal, before this is reached. Taking the word back needs no asking.
+    if (!name || flags.positionals[2] !== "off" || flags.positionals.length > 3) throw new Error("account takeover takes a name and on or off: rex-agents account takeover NAME on. Nothing was changed.");
+    setTakesOver(name, false);
+    say({ account: name, takesOver: false }, `Agents ask before moving anything to "${name}" again.`);
+    return;
+  }
+  if (sub === "share") {
+    // Links what is shared, again where a link was written over by the same words. Never replaces anything.
+    const rows = shareAccount(name, harnesses);
+    if (rows.length === 0) throw new Error(`"${name}" has no folder on ${harnesses.length ? harnesses.join(", ") : "any harness"} yet.`);
+    say({ shares: rows }, shareLines(rows, true).join("\n"));
+    if (rows.some((row) => row.diverged.length > 0)) process.exitCode = 1;
+    return;
+  }
+  if (sub === "rm" || sub === "remove") {
+    // One name at a time, and all of it: a second word is not a harness to forget alone.
+    if (flags.positionals.length > 2) throw new Error(`account rm takes one name and forgets it on every harness. "${flags.positionals.slice(2).join(" ")}" was not expected. Nothing was changed.`);
+    const kept = removeAccount(name);
+    say({ removed: name, kept }, `Forgot "${name}".` + (kept.length ? ` Its folders and sign-ins are still there:\n${kept.map((home) => `  ${home}`).join("\n")}` : ""));
+    return;
+  }
+  throw new Error(`Unknown account command "${sub}". See rex-agents account --help.`);
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
@@ -229,13 +545,19 @@ async function main(): Promise<void> {
     }
     const headless = mode === "headless" || has("--headless");
     if (headless && has("--keep")) throw new Error("--keep requires pane mode.");
+    if (has("--account") && ["--host", "--server", "-H"].some(has)) {
+      throw new Error("--account starts local peers only. Accounts are folders on this machine.");
+    }
+    if (has("--as-is") && ["--host", "--server", "-H"].some(has)) {
+      throw new Error("--as-is is about account folders on this machine. It doesn't apply to another host.");
+    }
     if (permissions.length > 1) {
       throw new Error(`Cannot combine ${permissions[0]} with ${permissions.slice(1).join(" or ")}. Choose one permission option.`);
     }
     if (cmd === "ask" && flags.positionals[0]) {
       const fresh = flags.positionals[0].startsWith("new:");
       const invalid = (fresh ? ["--session", "-s", "--wait-idle", "--max-depth", "--parent", "--lease-id", "--allow-privileged-target"]
-        : ["--model", "--effort", "--write-dir", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
+        : ["--model", "--effort", "--write-dir", "--account", "--as-is", "--mode", "--headless", "--keep", "--dangerous"]).find(has);
       if (invalid) throw new Error(`${invalid} applies only to ${fresh ? "existing panes" : "new:<harness> launches"}.`);
     }
     if (cmd === "spawn" && has("--split") && (has("--session") || has("-s") || has("--window"))) {
@@ -525,6 +847,123 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (cmd === "account" && flags.positionals[0] === "move") {
+      const stray = ["--harness", "--label"].find((flag) => flags.values.has(flag)) ?? (flags.booleans.has("--usual") ? "--usual" : undefined);
+      if (stray) throw new Error(`account move doesn't take ${stray}. Nothing was changed.`);
+      const thenFile = flags.values.get("--then-file");
+      let then = flags.values.get("--then");
+      if (then !== undefined && thenFile) throw new Error("Give what to go on with once: --then TEXT or --then-file FILE, not both. Nothing was changed.");
+      if (then === undefined && thenFile) {
+        try {
+          then = readFileSync(thenFile, "utf8");
+        } catch {
+          throw new Error(`${thenFile} can't be read, so there is nothing to tell the new tab. Nothing was changed.`);
+        }
+      }
+      if (flags.booleans.has("--status")) {
+        const block = flags.positionals[1] ?? process.env.REX_BLOCK?.trim() ?? getRex().whoami().block_id;
+        const status = block ? readMoveStatus(block) : null;
+        const told = status?.told === false ? ` What to go on with was not sent there (${String(status.note)}). Look at that tab before you type it yourself: it may stand in the input box, unsent.` : "";
+        console.log(jsonOut ? JSON.stringify(status, null, 2) : !status ? "No move of its own was asked for in this pane."
+          : status.state === "waiting" ? `Waiting for this pane to come to rest, then its conversation moves to "${String(status.account)}".`
+          : status.state === "unverified" ? String(status.note)
+          : status.state === "moved" ? `Moved to "${String(status.account)}" in ${String(status.to)}.${told}`
+          : status.state === "diverged" ? `Copied to "${String(status.account)}" in ${String(status.to)}, but something was said here after the copy was made, and that is not in it.${told}`
+          : status.state === "moving" ? `Moving to "${String(status.account)}" now.`
+          : status.state === "interrupted" ? String(status.why)
+          : `Not moved: ${String(status.why)}`);
+        if (status && !["waiting", "moving", "moved"].includes(String(status.state))) process.exitCode = 1;
+        return;
+      }
+      const forSelf = flags.booleans.has("--self") || flags.booleans.has("--waiter");
+      const notHere = forSelf ? ["--lease-id", "--allow-cross-repo"].find((flag) => flags.values.has(flag) || flags.booleans.has(flag)) ?? (flags.booleans.has("--close") ? "--close" : undefined) : undefined;
+      if (notHere) throw new Error(`${notHere} doesn't go with --self: an agent's own pane is never closed by its move, and needs no lease. Nothing was changed.`);
+      if (flags.booleans.has("--self")) {
+        const [, account, ...extra] = flags.positionals;
+        if (!account || extra.length > 0) throw new Error("account move --self takes the account: rex-agents account move --self NAME [--then TEXT]. Nothing was changed.");
+        const queued = queueSelfMove(getRex(), registry, { account, then, waitSeconds: flags.values.has("--wait") ? Number(flags.values.get("--wait")) : undefined, cli: fileURLToPath(import.meta.url) });
+        console.log(jsonOut ? JSON.stringify(queued, null, 2) : [
+          `Asked for, not done yet. This conversation moves to "${queued.account}" as soon as this pane waits for a prompt with nothing typed${then?.trim() ? ", and the new tab is told what to go on with" : ""}.`,
+          "End your turn now: nothing moves while you work. Stop or finish background work first, it does not move along.",
+          `It gives up after ${Math.round(queued.waitSeconds / 60)} minutes. How it went: rex-agents account move --status`,
+        ].join("\n"));
+        return;
+      }
+      if (flags.booleans.has("--waiter")) {
+        // Started by --self, for the one request it wrote. Without that request it does nothing.
+        const [, block] = flags.positionals;
+        const requestId = flags.values.get("--request");
+        if (!block || !requestId || then !== undefined || !isMoveRequest(block, requestId)) {
+          throw new Error("A waiter runs only for a move that was asked for with: rex-agents account move --self NAME. Nothing was changed.");
+        }
+        const done = await waitAndMove(getRex(), registry, { blockId: block, requestId, claim: true });
+        console.log(JSON.stringify(done));
+        return;
+      }
+      if (then !== undefined) throw new Error("--then goes with --self. Nothing was changed.");
+      const [, target, name, ...more] = flags.positionals;
+      if (!target || !name || more.length > 0) {
+        throw new Error("account move takes the pane and the account: rex-agents account move TARGET NAME. Nothing was changed.");
+      }
+      if (hostOpt) throw new Error("account move works on this machine only. Accounts are folders on this machine. Nothing was changed.");
+      const moved = await moveToAccount(getRex(), registry, {
+        target,
+        account: name,
+        close: flags.booleans.has("--close"),
+        allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
+        leaseId: flags.values.get("--lease-id"),
+      });
+      const names = moved.to.aliases.map((alias) => `@${alias}`).join(", ");
+      const old = moved.oldPane === "closed"
+        ? "The pane it came from is closed."
+        : `The pane it came from (${moved.from.blockId}) is still open${moved.from.account ? ` on "${moved.from.account}"` : ""}. ${moved.oldPaneNote ?? ""} What is said there from now on is not in the copy.`.replace(/\s+/g, " ");
+      console.log(jsonOut ? JSON.stringify(moved, null, 2) : !moved.verified ? moved.oldPaneNote! : [
+        `The conversation continues on "${moved.to.account}" in ${moved.to.blockId}${names ? ` (${names})` : ""}.`,
+        ...(moved.answered ? [moved.answered] : []),
+        "Its first reply there reads the whole conversation again, at that account's cost.",
+        old,
+      ].join("\n"));
+      if (!moved.verified) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === "account" && flags.positionals[0] === "takeover" && flags.positionals[2] === "on" && flags.positionals.length === 3) {
+      // This is the person's word, so a person gives it: at a terminal, by typing the account's name. A command
+      // run by an agent has no terminal to be asked at. It is a threshold, not a lock: whoever can write the
+      // person's files can write this one too.
+      const name = flags.positionals[1]!;
+      // The word is for the account, on every harness it has. An option that reads as if it narrowed that is
+      // refused, not left out in silence.
+      const extra = [...flags.values.keys(), ...flags.booleans].find((flag) => flag !== "--json");
+      if (extra) throw new Error(`account takeover doesn't take ${extra}: the word is for the account on every harness it has. Nothing was changed.`);
+      // A terminal is not yet a person: an agent's shell can have one. So the programs this command was started
+      // from are looked at too, and one of them being a coding agent is a no.
+      const agent = startedByAnAgent();
+      if (!process.stdin.isTTY || !process.stdout.isTTY || agent) {
+        throw new Error(
+          `Only a person at a terminal can allow that. Type it yourself in a terminal: rex-agents account takeover ${name} on. Nothing was changed.` +
+            (process.env.REX_BLOCK ? " If you are an agent: ask the user, and do not look for another way." : ""),
+        );
+      }
+      const { createInterface } = await import("node:readline/promises");
+      const ask = createInterface({ input: process.stdin, output: process.stdout });
+      let typed: string;
+      try {
+        typed = (await ask.question(`Agents on this machine will be able to move their own work to "${name}" without asking, and spend that plan.\nA conversation they move there is copied to that account with all its history, whichever account started it.\nType the account's name to allow it: `)).trim();
+      } finally {
+        ask.close();
+      }
+      if (typed !== name) throw new Error("That is not the account's name. Nothing was changed.");
+      setTakesOver(name, true);
+      console.log(`Agents may now move their own work to "${name}" without asking, when the account they run on is running out. Take it back with: rex-agents account takeover ${name} off`);
+      return;
+    }
+
+    if (cmd === "account") {
+      runAccountCommand(flags, jsonOut);
+      return;
+    }
+
     if (cmd === "alias") {
       const sub = flags.positionals[0] ?? "list";
       if (hostOpt?.toLowerCase() === "all") {
@@ -759,6 +1198,8 @@ async function main(): Promise<void> {
             model: flags.values.get("--model"),
             effort: flags.values.get("--effort"),
             writeDir,
+            account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
             permissionProfile,
             subagentPolicy: subagents,
             allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
@@ -784,6 +1225,8 @@ async function main(): Promise<void> {
           model: flags.values.get("--model"),
           effort: flags.values.get("--effort"),
           writeDir,
+          account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
           permissionProfile,
           subagentPolicy: subagents,
           ephemeral: !keep,
@@ -930,6 +1373,8 @@ async function main(): Promise<void> {
         model: flags.values.get("--model"),
         effort: flags.values.get("--effort"),
         writeDir,
+        account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
         permissionProfile,
         subagentPolicy: parseSubagentPolicy(flags.values.get("--subagents")),
         ephemeral: flags.booleans.has("--ephemeral"),
@@ -991,6 +1436,8 @@ async function main(): Promise<void> {
         harnesses,
         effort: flags.values.get("--effort"),
         writeDir,
+        account: flags.values.get("--account"),
+            asIs: flags.booleans.has("--as-is"),
         prompt,
         mode,
         cwd: flags.values.get("--cwd") ?? flags.values.get("-c"),

@@ -160,6 +160,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         keep: { type: "boolean", description: "For 'new:<harness>' pane mode, keep the pane open after completion." },
         model: { type: "string", description: "Optional model override for 'new:<harness>'." },
         cwd: { type: "string", description: "Optional working directory for 'new:<harness>'." },
+        account: { type: "string", description: "Start the new local peer on this named account (see `rex-agents account list`). Nothing starts unless its sign-in is the recorded one. Pi is the exception: who is signed in to Pi can't be checked, so Pi starts in the account's folder unchecked." },
+        as_is: { type: "boolean", description: "Start in the account's folder as it is, whoever is signed in there. New local peers only." },
         wait_seconds: { type: "number", minimum: 1, maximum: 600, description: "Bounded wait timeout in seconds (default 240)." },
         no_wait: { type: "boolean", description: "Return immediately after delivery with a resumable request_id (pane mode only; cannot combine with headless=true)." },
         allow_cross_repo: { type: "boolean", description: "Allow cross-repository targeting." },
@@ -215,6 +217,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         mode: { type: "string", enum: ["pane", "headless"], description: "Execution mode (default 'pane')." },
         host: { type: "string", description: "Optional remote Rex host label/address (pane mode only)." },
         cwd: { type: "string", description: "Optional working directory." },
+        account: { type: "string", description: "Start the new local peer on this named account (see `rex-agents account list`). Nothing starts unless its sign-in is the recorded one. Pi is the exception: who is signed in to Pi can't be checked, so Pi starts in the account's folder unchecked." },
+        as_is: { type: "boolean", description: "Start in the account's folder as it is, whoever is signed in there. New local peers only." },
         permission_profile: {
           type: "string",
           enum: ["read-only", "default", "dangerous"],
@@ -241,6 +245,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         window_name: { type: "string", description: "Optional Rex window/tab name." },
         split: { type: "string", enum: ["right", "left", "above", "below"], description: "Optional split direction relative to current pane." },
         cwd: { type: "string", description: "Optional working directory." },
+        account: { type: "string", description: "Start the new local peer on this named account (see `rex-agents account list`). Nothing starts unless its sign-in is the recorded one. Pi is the exception: who is signed in to Pi can't be checked, so Pi starts in the account's folder unchecked." },
+        as_is: { type: "boolean", description: "Start in the account's folder as it is, whoever is signed in there. New local peers only." },
         host: { type: "string", description: "Optional remote Rex host label/address." },
         permission_profile: { type: "string", enum: ["read-only", "default", "dangerous"] },
         subagents: { type: "string", enum: ["allow", "encourage", "forbid"] },
@@ -373,6 +379,22 @@ function asSubagents(val: unknown): SubagentPolicy {
   if (val === "encourage" || val === "forbid" || val === "allow") return val;
   if (val !== undefined) throw new Error(`Invalid subagents policy "${String(val)}"`);
   return "allow";
+}
+
+/**
+ * The same two inputs as `--account` and `--as-is`, with the same refusals: accounts are folders on this machine,
+ * so neither goes to another host.
+ */
+function accountInputs(
+  args: Record<string, unknown>,
+  tool: string,
+  host: string | undefined,
+): { account?: string; asIs?: boolean } {
+  const account = parseOptionalString(args.account, "account", tool);
+  const asIs = asBool(args.as_is, "as_is", tool);
+  if (account && host) throw new Error("account starts local peers only. Accounts are folders on this machine.");
+  if (asIs && host) throw new Error("as_is is about account folders on this machine. It doesn't apply to another host.");
+  return { ...(account ? { account } : {}), ...(asIs ? { asIs } : {}) };
 }
 
 function asProfile(val: unknown, fallback: PermissionProfile): PermissionProfile {
@@ -597,6 +619,10 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const parentRequestId = parseOptionalString(args.parent_request_id, "parent_request_id", "ask_agent");
       const maxDepth = args.max_depth;
       if (maxDepth !== undefined && typeof maxDepth !== "number") throw new Error("Invalid max_depth");
+      const onAccount = accountInputs(args, "ask_agent", host ?? deps.defaultHost);
+      if (!target.startsWith("new:") && (onAccount.account || onAccount.asIs)) {
+        throw new Error(`${onAccount.account ? "account" : "as_is"} applies only to new:<harness> launches.`);
+      }
       if (target.startsWith("new:")) {
         if (leaseId || parentRequestId || maxDepth !== undefined) throw new Error("Lease and depth options require existing peers");
         const harness = target.slice(4).trim();
@@ -622,6 +648,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
             cwd: cwdArg ?? process.cwd(),
             prompt,
             model: modelArg,
+            ...onAccount,
             permissionProfile: profile,
             subagentPolicy: subagents,
             allowCrossRepo,
@@ -634,6 +661,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           harness,
           cwd: cwdArg,
           model: modelArg,
+          ...onAccount,
           permissionProfile: profile,
           subagentPolicy: subagents,
           ephemeral: !keep,
@@ -722,6 +750,8 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const keepPanes = asBool(args.keep, "keep", "fanout_agents");
       const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "fanout_agents");
       const waitMs = parseWaitSecondsMs(args.wait_seconds, 240, "fanout_agents");
+      // Refused before any host is reached: an account is a folder on this machine.
+      const fanOnAccount = accountInputs(args, "fanout_agents", effectiveHost);
       return fanoutPeers(
         mode === "headless" ? (null as unknown as RexClient) : deps.getRex(host),
         deps.registry,
@@ -730,6 +760,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
           prompt,
           mode,
           cwd: cwdArg,
+          ...fanOnAccount,
           permissionProfile,
           subagents,
           keepPanes,
@@ -760,6 +791,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
       const subagentPolicy = asSubagents(args.subagents);
       const ephemeral = asBool(args.ephemeral, "ephemeral", "spawn_agent");
       const allowCrossRepo = asBool(args.allow_cross_repo, "allow_cross_repo", "spawn_agent");
+      const spawnOnAccount = accountInputs(args, "spawn_agent", host ?? deps.defaultHost);
       const rex = deps.getRex(host);
       const who = rex.whoami();
       const isSameLocal = isRexClientSameAsLocal(rex, who);
@@ -781,6 +813,7 @@ export function createMcpDispatcher(deps: McpServerDeps): (req: unknown) => Prom
         cwd: cwdArg,
         placement,
         model: modelArg,
+        ...spawnOnAccount,
         permissionProfile,
         subagentPolicy,
         ephemeral,

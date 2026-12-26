@@ -1,3 +1,4 @@
+import "./support/own-home.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
@@ -33,6 +34,8 @@ test("DOC-1 recordings are output-only, fit the frame and show the promised resu
   for (const [name, evidence] of [
     ["conversation", "Turn 2 | orbit"], ["resume", "Turn 3 | temoc"],
     ["adapter", "Turn 1 | olleh"], ["fanout", "codex  429"],
+    ["accounts", "claude   personal  Personal  signed in"], ["wrong-sign-in", "Nothing was started."],
+    ["sharing", "on pi shares nothing"], ["takeover", "Only a person at a terminal can allow that."],
   ] as const) {
     const file = "./docs/assets/" + name;
     const cast = readFileSync(file + ".cast", "utf8");

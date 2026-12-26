@@ -42,7 +42,7 @@ A name gives you a stable way to address a pane. It grants no extra permissions.
 
 ## See It in Action
 
-The recordings use the built CLI and `jq` to show selected JSON fields. Commands are scripted and pauses shortened. The first three clips use [a deterministic demo peer](./examples/rex-demo) that reverses the last line and counts turns. The fourth uses two model providers.
+The recordings use the built CLI and `jq` to show selected JSON fields. Commands are scripted and pauses shortened. The first three clips use [a deterministic demo peer](./examples/rex-demo) that reverses the last line and counts turns. The fourth uses two model providers. The last two use two invented accounts in a home folder of their own.
 
 ### 1. Ask the same peer twice
 
@@ -75,6 +75,22 @@ This read-only headless run asks both peers the same question. Check each worker
 ![Claude and Codex each return HTTP status 429 for Too Many Requests](./docs/assets/fanout.gif)
 
 [Replay the fanout](./docs/assets/fanout.cast) · [Recording instructions](./docs/quality/gates.md#readme-recordings)
+
+### 5. See and switch accounts
+
+`rex-agents account` says which account each harness starts on from this shell. After `eval "$(rex-agents account shell)"` in your shell profile, `acct use NAME` moves the shell to another account, and every harness you start from it follows, also the peers `rex-agents` opens in panes. Nothing switches on its own.
+
+![Both harnesses are on the company account, and on the personal one after acct use personal](./docs/assets/accounts.gif)
+
+[Replay the switch](./docs/assets/accounts.cast) · [Set up your accounts](#example-8--company-and-personal-accounts-on-one-machine)
+
+### 6. A wrong sign-in starts nothing
+
+`--account NAME` starts a peer on that account. Here somebody signed the personal account in to the folder that was set up for a client. The request is refused before anything runs, so no work lands on the wrong plan.
+
+![A peer asked to start on the client account is refused because the personal account is signed in there](./docs/assets/wrong-sign-in.gif)
+
+[Replay the refusal](./docs/assets/wrong-sign-in.cast)
 
 Download a linked `.cast` and run `asciinema play FILE.cast` for keyboard playback and pause controls. The [copyable examples](#progressive-examples-in-rex) cover real harnesses, nested requests and remote hosts.
 
@@ -360,6 +376,159 @@ Things to know:
 - **Windows** machines are listed, but looking around needs a Unix shell, such as the one in WSL.
 
 ---
+
+### Example 8 — Company and personal accounts on one machine
+
+Name the sign-ins once. `account` never signs in, switches or deletes anything on its own.
+
+```bash
+rex-agents account add company --usual      # name what is signed in now
+rex-agents account add personal             # makes empty folders and prints how to sign in there
+rex-agents account adopt personal           # after signing in: record who that is
+rex-agents account                          # which account each harness starts on from this shell
+```
+
+Start a peer on another account, or switch the shell you are in:
+
+```bash
+rex-agents ask new:claude --account personal --headless --read-only "Review the tests"
+rex-agents spawn codex --account personal --as @side
+eval "$(rex-agents account shell)"          # once, in your shell profile: defines `acct`
+acct use personal                           # harnesses started from this shell now use it
+acct use company
+```
+
+A folder where somebody other than the recorded account is signed in is refused before anything starts, and a prompt to a
+peer that is already running is held back when its folder changed hands since. `account list` shows every named account
+and says what to do about one that is not as recorded. Labels are what screens show and are never addresses.
+
+Every new peer gets exactly one of these answers, from one place in the code, and only the last one stops it:
+
+| Answer | When | What happens |
+| --- | --- | --- |
+| Not in use | Nothing is named for that harness | The launch is what it always was, whatever the shell has set |
+| Proven | The folder has one name, and the sign-in in it is the recorded one | It starts there, without keys from the shell |
+| Key | The shell is on a named account that is not proven, and a key the harness really reads reaches the peer | It starts with that key. Only without a pane: a pane gets nothing from the shell |
+| No name | Accounts are named, and the shell's folder is certainly none of them | It starts in that folder, and `account` says "no name" |
+| As it is | You passed `--as-is` for an account that is signed out or was never recorded | It starts in that account's folder, and says that nothing was checked |
+| Refused | Everything else: signed out, never recorded, somebody else, two names for one folder, a note or sign-in that can't be read | Nothing starts, and the reason says what to do |
+
+`rex-agents account` shows the answer for the shell you are in before you start anything.
+
+#### What accounts share
+
+An account's own folder shares settings, skills, plugins and conversations with the harness's usual folder. Only the
+sign-in is separate. Each shared name is a link into the usual folder, made by `account add` and topped up at every
+start, so a skill or a setting added on one account is there on the others.
+
+Codex asks once for each folder whether the hooks in it may run. An account's folder has the same hooks file under
+another path, so what you answered for the usual folder is said again for the account's: only for a hook you allowed,
+and only as long as the file is what it was when you allowed it.
+
+```bash
+rex-agents account share personal           # what each folder shares, and links what is missing
+```
+
+![The personal account shares settings, skills and conversations on Claude and Codex](./docs/assets/sharing.gif)
+
+[Replay what is shared](./docs/assets/sharing.cast)
+
+- **Only names this version knows are linked.** A sign-in, an MCP sign-in, a database, a cache, and any file a newer
+  harness adds stay the account's own. Pi shares nothing: who is signed in to Pi can't be checked.
+- **Nothing of yours is replaced.** A file that was already in the account's folder stays and is reported as its own. A
+  link that a program wrote over is reported, and linked again only when both files say the same.
+- **Claude keeps MCP servers and trusted folders in the file that says who is signed in.** A new account's folder gets a
+  copy of those once. A server with anything set for it (`env`, `headers`, a key in its words) is left out and named.
+- **Settings that name another credential reach every account.** `apiKeyHelper`, a key or a base address in `env`, or
+  another Codex model provider or profile hold a named launch back, with the setting named.
+
+#### Move a running session to another account
+
+A harness can't change who it is signed in as while it runs. `account move` continues its conversation on another
+account as a copy in a new tab:
+
+```bash
+rex-agents account options                  # what can be used right now: ready, shares conversations, takes over
+rex-agents account move @billing personal   # @billing's conversation goes on in a new tab on personal
+```
+
+It checks first: the pane waits for a prompt with nothing typed, its conversation is known for certain, and the other
+account's sign-in is the recorded one. Then it opens a tab on that account that resumes a copy of the conversation
+(`claude --resume ID --fork-session`, `codex fork ID`), so the conversation it came from is never written by two
+programs and stays as the way back. Nothing is handed over until the new tab can be shown to hold the conversation, and
+the pane it came from is looked at once more. Only then do its aliases go to the new tab, which is named for the account it
+is on. The pane it came from stays open as the way back until you close it; `--close` closes one that `rex-agents`
+started, and a pane you started is never closed.
+
+How a tab's conversation is known, and how the copy is shown to hold it: Claude keeps a note for each of its running
+programs in the folder with its settings, naming the conversation on its screen, and leaves when it can't find the one
+it was to copy. Codex writes the copy down at once, with the conversation it was copied from. What a screen says counts
+for neither.
+
+Claude asks in the new tab whether a conversation that another account started may be copied to the one signed in
+there, since its history then goes to that account. The move is your yes to that: it answers this one question, only in
+the tab it opened itself, only when the account the question names is the one signed in to the folder you asked for,
+and it says that it did. Any other question stops the move, which then shows what was asked and leaves everything as
+it was.
+
+Codex on Linux shows no other program which conversation runs in a tab that was started without one (plain `codex`),
+so such a tab can't be moved from outside. It does tell the commands it starts itself. In that tab, type
+`!rex-agents account move --self NAME`, or start the conversation again with `codex resume` and its id.
+
+The first reply on the new account reads the whole conversation again, at that account's cost. Whether a provider lets
+a conversation continue under another account is the provider's decision. On 2026-12-26 it was tried between two real
+sign-ins, with Claude Code 2.1 and Codex 0.179, in a tab that was moved and in a tab that moved itself: each copy
+answered with what was said before the move. If the first reply fails, the old tab still has everything.
+
+#### Let agents move themselves
+
+An agent that sees its plan running out can move its own conversation, but only to an account you allowed:
+
+```bash
+rex-agents account takeover personal on     # your word, typed at a terminal: agents may move their own work to personal
+rex-agents account move --self personal --then "Go on with the failing webhook test."   # typed by the agent
+rex-agents account move --status            # how it went
+```
+
+![Both accounts are ready, neither takes over, and allowing it is refused without a person at a terminal](./docs/assets/takeover.gif)
+
+[Replay the refusal](./docs/assets/takeover.cast)
+
+`takeover NAME on` asks you to type the account's name at a terminal, and refuses a command that has none, as every
+command an agent runs. That is a threshold, not a lock: an agent that can write your files could write this one too.
+Signing in to another account under that name takes the word back.
+
+You can use the same from inside a tab of your own: `!rex-agents account move --self personal` in Claude's or Codex's
+shell mode moves the conversation you are looking at, with no name or id to find. What is typed to the shell there is
+not counted as something said to the agent.
+
+`--self` checks at once what can never work, then leaves one waiter behind for that one request. Before it acts the waiter
+asks again whether you still allow it, whether the time is up, and whether the pane still runs the program and the
+conversation the move was asked for. When the pane has rested (quiet twice in a row, with nothing said in between) the
+conversation opens as a copy on the other account and is told what to go on with, unless somebody typed in either tab
+meanwhile. A conversation that was moved this way is not moved on or back by an agent for six hours. `account options --json` is read fresh at every call, so an account that was added, signed out or removed a
+moment ago is as it is now, and a sign-in that has no name yet is named with the command that gives it one. The bundled
+skill tells every harness when to use these.
+
+What it can and can't know:
+
+- **A key in the shell outranks a sign-in.** `rex-agents account` says when one is set. A peer on a proven account is
+  started without it, and `acct use` takes it out of the shell it is typed in. Claude reads `ANTHROPIC_API_KEY` and
+  `ANTHROPIC_AUTH_TOKEN`; Codex reads `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN`, and not `OPENAI_API_KEY`.
+- **A running peer is held to the folder and sign-in it started with.** That is kept in a record of its own for each pane,
+  apart from the lease that runs out. A prompt is held back when the sign-in changed, and when that record can't be read.
+- **The number recorded is the organization's on Claude and the workspace's on Codex.** Two people in one of those look the
+  same, so an account here tells a company plan from a personal one, not two seats of one team.
+- **Some sign-ins say no number**, and so can never be proven: Pi, an API key or access token stored in Codex's folder, and
+  a Codex sign-in kept in the system's keyring. Pi is started in its folder and says that it was not checked. The others
+  need `--as-is`.
+- **`add` never changes what was recorded.** Only `adopt` records a sign-in, and it refuses one that already has another name.
+  `add NAME --usual` names the harnesses somebody is signed in to, and leaves the others alone.
+- **The note is yours.** `accounts.json` can be edited by hand. What `rex-agents` doesn't understand in it is not used and is
+  written back untouched. While something in it about a harness is not understood, `account` and `account list` say where,
+  and `acct use` moves nothing.
+
+Antigravity keeps one sign-in per machine user, so it has no accounts here.
 
 ## Supported Harnesses
 

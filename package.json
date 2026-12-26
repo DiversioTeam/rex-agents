@@ -46,7 +46,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "rm -rf dist && tsc && chmod +x dist/src/cli.js",
-    "test:run": "node --test dist/tests/*.test.js",
+    "test:run": "node --import ./dist/tests/support/own-home.js --test dist/tests/*.test.js",
     "test": "pnpm run build && pnpm run test:run",
     "check": "pnpm run typecheck && pnpm test"
   },

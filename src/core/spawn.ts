@@ -1,5 +1,7 @@
 import { findFolderOnHost, findHarnessOnHost } from "./hosts.js";
 import { requirePrompt } from "./prompt.js";
+import { accountFolderEnv, accountLaunchEnv, paneLaunch, usualFolder } from "./accounts.js";
+import { carryCodexHooks } from "./sharing.js";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -10,6 +12,9 @@ import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, Subagent
 import { CliRexClient, describeExit, isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
+  readAccountBinding,
+  removeAccountBinding,
+  writeAccountBinding,
   createPreSpawnLease,
   getProcessStartSignature,
   isProcessInstanceAlive,
@@ -37,11 +42,22 @@ export interface SpawnOptions {
   model?: string;
   effort?: string;
   writeDir?: string;
+  /** Start on this named account. Local peers only. The sign-in is checked first. */
+  account?: string;
+  /** Start in the account's folder as it is, whoever is signed in there. */
+  asIs?: boolean;
+  /** Start as a copy of this conversation, under a new conversation id. Only what `account move` asks for. */
+  forkOf?: string;
   permissionProfile?: PermissionProfile;
   subagentPolicy?: SubagentPolicy;
   ephemeral?: boolean;
   focus?: boolean;
   bootTimeoutMs?: number;
+  /**
+   * Asked when the new pane stops at a question of its harness, with what is on its screen. `true` says the
+   * question was answered and the start goes on. Only `account move` has an answer, to one question.
+   */
+  answer?: (screen: string) => boolean | Promise<boolean>;
   allowCrossRepo?: boolean;
   initialPrompt?: string;
   /** A question follows, so an editor that can't be read yet is worth waiting for. */
@@ -203,7 +219,7 @@ export async function openPeerPaneInRex(
   registry: AdapterRegistry,
   opts: SpawnOptions,
 ): Promise<OpenedPeerPane> {
-  const env = opts.env ?? process.env;
+  let env = opts.env ?? process.env;
   if (opts.initialPrompt !== undefined) {
     requirePrompt(opts.initialPrompt);
     assertMayAsk(env);
@@ -219,6 +235,10 @@ export async function openPeerPaneInRex(
         .join(", ")}`,
     );
   }
+  // A named account is a folder on this machine. The sign-in is checked before anything opens.
+  if (opts.account && isRemoteServer) {
+    throw new Error("--account starts local peers only. Accounts are folders on this machine.");
+  }
 
   if (!adapter.capabilities.interactiveTui) {
     throw new Error(`${adapter.id} only supports --headless execution`);
@@ -229,6 +249,19 @@ export async function openPeerPaneInRex(
   const who = rex.whoami();
   const isSameLocalInstance = isRexClientSameAsLocal(rex, who);
   const isEffectivelyRemote = isRemoteServer && !isSameLocalInstance;
+  // One decision about accounts for this pane, asked once it is known where the pane really opens: this machine
+  // reached by its own host label is this machine. Another machine has folders of its own and is asked nothing.
+  const pane = isEffectivelyRemote ? { env, prefix: [] as string[], launch: undefined } : paneLaunch(adapter.id, { account: opts.account, asIs: opts.asIs, cwd: opts.cwd || process.cwd() }, env);
+  const accountLaunch = pane.launch;
+  env = pane.env;
+  if (accountLaunch && adapter.id === "codex") {
+    // Codex would ask in the new pane whether its hooks may run, though the person answered that already.
+    try {
+      carryCodexHooks(accountLaunch.folder, usualFolder("codex", env));
+    } catch {
+      // Then Codex asks, and the pane says so.
+    }
+  }
 
   let targetCwd: string;
   if (isEffectivelyRemote) {
@@ -293,11 +326,13 @@ export async function openPeerPaneInRex(
     writeDir,
     permissionProfile,
     subagentPolicy,
+    ...(opts.forkOf ? { forkOf: opts.forkOf } : {}),
     env,
   });
+  // The pane inherits nothing from the caller, so the account's folder goes into the command itself.
   const launchCommand = isEffectivelyRemote
     ? [remoteStart![0]!, ...plan.command.slice(1)]
-    : plan.command;
+    : [...pane.prefix, ...plan.command];
 
   const placement = opts.placement ?? {
     kind: "window",
@@ -317,6 +352,7 @@ export async function openPeerPaneInRex(
       sessionUuid: plan.sessionUuid,
       ownerBlockId: callerBlockId,
       writeDir,
+      account: accountLaunch?.account,
       ephemeral: opts.ephemeral ?? false,
       ownsWindow,
       permissionProfile,
@@ -355,6 +391,35 @@ export async function openPeerPaneInRex(
     throw new Error(`Rex did not return a block_id when spawning ${adapter.id}`);
   }
 
+  // What this pane's peer was started with, before anything is sent to it. A pane whose record can't be written
+  // would be a pane nobody holds to its account: it is closed again, and the launch says why.
+  if (accountLaunch) {
+    try {
+      writeAccountBinding(
+        {
+          blockId,
+          harness: adapter.id,
+          account: accountLaunch.account,
+          folder: accountLaunch.folder,
+          usual: accountLaunch.home === null,
+          identity: accountLaunch.identity,
+          unchecked: !accountLaunch.checked,
+          cwd: targetCwd,
+        },
+        env,
+      );
+    } catch (err) {
+      let left = "";
+      try {
+        rex.closeBlock(blockId);
+      } catch {
+        left = ` The pane ${blockId} could not be closed again: close it yourself.`;
+      }
+      await updateLease(lease.leaseId, { status: "released", blockId }, env).catch(() => undefined);
+      throw new Error(`The account this peer was started on could not be written down (${err instanceof Error ? err.message : String(err)}), so it was not kept.${left}`);
+    }
+  }
+
   lease =
     (await updateLease(
       lease.leaseId,
@@ -387,7 +452,7 @@ export async function waitForOpenedPeerPane(
   opened: OpenedPeerPane,
   opts: SpawnOptions,
 ): Promise<SpawnResult> {
-  const env = opts.env ?? process.env;
+  const env = accountFolderEnv(opened.adapter.id, opts.account, opts.env ?? process.env);
   const {
     blockId,
     windowId,
@@ -404,7 +469,16 @@ export async function waitForOpenedPeerPane(
   let lease = opened.lease;
 
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
-  const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
+  let bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
+  let answers = 0;
+  // A question that whoever opened the pane can answer is not a stop. Twice at most: nothing asks more often.
+  const answered = async (screen: string): Promise<boolean> => {
+    if (!opts.answer || answers >= 2 || !(await opts.answer(screen))) return false;
+    answers++;
+    bootDeadline = Math.max(bootDeadline, Date.now() + Math.min(opts.bootTimeoutMs ?? 45_000, 20_000));
+    return true;
+  };
+  const stopped = (message: string, screen: string): Error => Object.assign(new Error(message), { screen });
   let idleSince: number | undefined;
   let spawnedPid: number | undefined;
   let reachedReady = false;
@@ -458,6 +532,11 @@ export async function waitForOpenedPeerPane(
       if (st.isBlocked) {
         oscBlockedStreak++;
         if (oscBlockedStreak >= OSC_BLOCKED_CONFIRM_TICKS) {
+          const asked = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 6000 }));
+          if (await answered(asked)) {
+            oscBlockedStreak = 0;
+            continue;
+          }
           await updateLease(
             lease.leaseId,
             {
@@ -467,8 +546,9 @@ export async function waitForOpenedPeerPane(
             },
             env,
           );
-          throw new Error(
+          throw stopped(
             `Spawned ${adapter.displayName} pane (${blockId}) stopped on a startup prompt (${st.blockedKind}: ${st.blockedMessage}). Leaving pane open for user inspection.${dialogHint}`,
+            asked,
           );
         }
         continue;
@@ -480,6 +560,10 @@ export async function waitForOpenedPeerPane(
       if (classified.state === "dialog_blocked") {
         screenDialogStreak++;
         if (screenDialogStreak >= SCREEN_DIALOG_CONFIRM_TICKS) {
+          if (await answered(stripTerminalControls(screen))) {
+            screenDialogStreak = 0;
+            continue;
+          }
           await updateLease(
             lease.leaseId,
             {
@@ -489,8 +573,9 @@ export async function waitForOpenedPeerPane(
             },
             env,
           );
-          throw new Error(
+          throw stopped(
             `Spawned ${adapter.displayName} pane (${blockId}) requires human confirmation (${classified.reason ?? "dialog"}). Leaving pane open.${dialogHint}`,
+            stripTerminalControls(screen),
           );
         }
         continue;
@@ -583,6 +668,9 @@ export async function waitForOpenedPeerPane(
       },
       env,
     )) ?? lease;
+  // The record of what this peer was started with now names its program too.
+  const bound = isEffectivelyRemote ? null : readAccountBinding(blockId, env);
+  if (bound?.state === "found") writeAccountBinding({ ...bound.binding, pid: spawnedPid }, env);
 
   if (!isEffectivelyRemote && plan.sessionUuid) {
     registerPaneSession(
@@ -725,11 +813,15 @@ export async function runHeadlessPeer(
     allowCrossRepo?: boolean;
     timeoutMs?: number;
     redact?: boolean;
+    /** Start on this named account. The sign-in is checked first. */
+    account?: string;
+    /** Start in the account's folder as it is, whoever is signed in there. */
+    asIs?: boolean;
     env?: NodeJS.ProcessEnv;
   },
 ): Promise<HeadlessRunResult> {
   requirePrompt(opts.prompt);
-  const env = opts.env ?? process.env;
+  let env = opts.env ?? process.env;
   const curDepth = Number(env.REX_AGENTS_DEPTH ?? 0) || 0;
   const maxDepth = Number(env.REX_AGENTS_MAX_DEPTH ?? 1) || 1;
   if (curDepth >= maxDepth) {
@@ -740,6 +832,7 @@ export async function runHeadlessPeer(
   if (!adapter || !adapter.buildHeadlessExec) {
     throw new Error(`Harness "${opts.harness}" does not support --headless execution`);
   }
+  env = accountLaunchEnv(adapter.id, opts.account, env, opts.asIs, opts.cwd || process.cwd());
 
   const targetCwd = safeRealpath(opts.cwd || process.cwd());
   assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "run headless");
@@ -1120,10 +1213,12 @@ export async function closeLeasedPanes(
       closedBlocks.push(blockId);
       await updateLease(lease.leaseId, { status: "released" }, env);
       await removeAliasesForBlock(blockId, who.instance_id, env);
+      removeAccountBinding(blockId, env);
     } catch (err: unknown) {
       if (isConfirmedBlockMissingError(err)) {
         await updateLease(lease.leaseId, { status: "released" }, env);
         await removeAliasesForBlock(blockId, who.instance_id, env);
+        removeAccountBinding(blockId, env);
         alreadyClosedBlocks.push(blockId);
         skipped.push({
           blockId,

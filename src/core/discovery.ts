@@ -1,3 +1,4 @@
+import { accountFolderEnv, processFolderEnv } from "./accounts.js";
 import { posix as posixPath } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
@@ -9,6 +10,7 @@ import {
   listActiveLeases,
   listPaneAliases,
   normalizeAliasName,
+  readMovedAway,
   readPaneRegistration,
   type PaneAliasRecord,
   type PaneLease,
@@ -22,6 +24,7 @@ import {
   type RepoScopeIdentity,
 } from "../security/policy.js";
 import { redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
+import { onlySuggested } from "./faint.js";
 
 function sanitizeHostError(err: unknown): string {
   let raw = "Unknown error";
@@ -105,6 +108,8 @@ export interface DiscoveredAgentPane {
   activeChildTasks: Array<{ id: string; state: string; title: string }>;
   title: string;
   privilege: PrivilegePosture;
+  /** Its conversation was moved to another account, and its names went with it. It answers to no name any more. */
+  movedTo?: { blockId: string; account: string; aliases: string[] };
   transcript: TranscriptRef;
   lease: PaneLease | null;
   isCaller: boolean;
@@ -272,6 +277,9 @@ export function discoverAgents(
       }
 
       const registration = isForeignHost ? null : readPaneRegistration(blk.block_id, undefined, env);
+      // A peer started on a named account keeps its conversations in that account's folder, not the caller's.
+      const started = isForeignHost ? undefined : leaseByBlock.get(blk.block_id);
+      const paneEnv = accountFolderEnv(started?.harness ?? "", started?.account, env);
 
       // Skip plain idle login shells. Shells executing a script (foreground or ancestor),
       // reporting OSC 7501 app status, or matching a live local pane registration must still
@@ -304,7 +312,7 @@ export function discoverAgents(
         statusRecords,
         resumeRecords,
         registration,
-        env,
+        env: paneEnv,
         isRemoteHost: isForeignHost,
       };
 
@@ -421,7 +429,10 @@ export function discoverAgents(
             evidence: "foreign_rex_host",
           }
         : matchedAdapter.resolveTranscript(snapshot, detected, {
-            env,
+            // Without a lease, the running program itself says which folder it uses, where the system shows that.
+            // The running program says which folder it uses, where the system shows that. A lease's account name
+            // can be forgotten or given to another folder while the peer runs; its process cannot.
+            env: processFolderEnv(matchedAdapter.id, detected.harnessPid, paneEnv),
             captureScreen:
               opts.resolveScreenUuid !== false
                 ? () => rex.captureBlock(blk.block_id, { trim: true, maxChars: 4096 })
@@ -442,7 +453,7 @@ export function discoverAgents(
           matchedAdapter.capabilities.screenWhenNoStatus)) {
         try {
           const ui = matchedAdapter.classifyScreen(rex.captureBlock(blk.block_id, { trim: true, maxChars: 6000 }));
-          screenReady = ui.state === "ready" && !ui.hasUnsentDraft;
+          screenReady = ui.state === "ready" && (!ui.hasUnsentDraft || onlySuggested(rex, blk.block_id));
         } catch {
           // A missing screen is never evidence of readiness.
         }
@@ -494,6 +505,10 @@ export function discoverAgents(
         privilege,
         transcript,
         lease: paneLease,
+        ...(isForeignHost ? {} : (() => {
+          const left = readMovedAway(blk.block_id, env);
+          return left ? { movedTo: left } : {};
+        })()),
         isCaller,
         capabilities: matchedAdapter.capabilities,
         statusTree,
@@ -668,14 +683,24 @@ export function resolveTargetPeer(
     // Fallback (only for unregistered names): exact window label matching `@alias` or `alias`,
     // excluding panes whose lease is still `creating` or `needs_human` (never reached readiness).
     const qLower = query.toLowerCase();
-    const labelHits = peers.filter(
+    const titled = peers.filter(
       (p) =>
         p.lease?.status !== "creating" &&
         p.lease?.status !== "needs_human" &&
         (p.windowLabel.toLowerCase() === qLower || p.windowLabel.toLowerCase() === alias),
     );
+    // A pane whose conversation moved to another account still has its old title. Its name went with the
+    // conversation: it must not come back to the old pane, and with it to the old account, by its title.
+    const left = titled.find((p) => p.movedTo) ?? peers.find((p) => p.movedTo?.aliases.includes(alias));
+    const labelHits = left ? [] : titled;
     if (labelHits.length === 1) return labelHits[0]!;
     if (labelHits.length > 1) throw new AmbiguousTargetError(query, labelHits);
+    if (left) {
+      throw new Error(
+        `"@${alias}" went with its conversation to ${left.movedTo!.blockId} on "${left.movedTo!.account}", and that tab is closed or out of reach. ` +
+          `The pane it came from is ${left.blockId}: address it by that, or give it a name again with \`rex-agents alias set @${alias} ${left.blockId}\`.`,
+      );
+    }
 
     throw new Error(
       `No peer agent matched alias "@${alias}". Run \`rex-agents alias list\` or \`rex-agents list\` to see active aliases and panes.`,
@@ -749,18 +774,36 @@ export function resolveTargetPeer(
     }
   }
 
-  // 5. Window label exact match, then unique case-insensitive substring.
-  const exactWindow = peers.filter((p) => p.windowLabel.toLowerCase() === qLower);
+  // 5. Window label exact match, then unique case-insensitive substring. A name that went with its conversation
+  // to another account is not found again by the title its old tab still has.
+  const gone = peers.find((p) => p.movedTo?.aliases.includes(qLower));
+  if (gone) {
+    throw new Error(
+      `"@${qLower}" went with its conversation to ${gone.movedTo!.blockId} on "${gone.movedTo!.account}", and that tab is closed or out of reach. ` +
+        `The pane it came from is ${gone.blockId}: address it by that, or give it a name again with \`rex-agents alias set @${qLower} ${gone.blockId}\`.`,
+    );
+  }
+  // The same for a title: a tab whose conversation moved away keeps its title, and the conversation is in the
+  // tab that was opened for it, which carries that title with the account's name after it.
+  const stayed = peers.filter((p) => !p.movedTo);
+  const exactWindow = stayed.filter((p) => p.windowLabel.toLowerCase() === qLower);
   if (exactWindow.length === 1) return exactWindow[0]!;
   if (exactWindow.length > 1) throw new AmbiguousTargetError(query, exactWindow);
 
-  const subWindow = peers.filter(
+  const subWindow = stayed.filter(
     (p) =>
       p.windowLabel.toLowerCase().includes(qLower) ||
       p.title.toLowerCase().includes(qLower),
   );
   if (subWindow.length === 1) return subWindow[0]!;
   if (subWindow.length > 1) throw new AmbiguousTargetError(query, subWindow);
+  const leftBehind = peers.find((p) => p.movedTo && (p.windowLabel.toLowerCase().includes(qLower) || p.title.toLowerCase().includes(qLower)));
+  if (leftBehind) {
+    throw new Error(
+      `The conversation of "${query}" moved to ${leftBehind.movedTo!.blockId} on "${leftBehind.movedTo!.account}", and that tab is closed or out of reach. ` +
+        `The pane it came from is ${leftBehind.blockId}: address it by that.`,
+    );
+  }
 
   throw new Error(
     `No peer agent matched "${query}". Run \`rex-agents list\` to see active block IDs, aliases, and window labels.`,

@@ -4,6 +4,45 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Read terminal styles written with colons as one group, so the last number of a colour is never taken for "faint", and make asking for a move of one's own pane one step when two ask at the same moment.
+- Ask the program in the new tab of an `account move` once more what it runs before anything is handed over, and keep a Claude pane's ban on subagents on the copy.
+- Tell agents in the bundled skill what to write when they move themselves: only what the conversation does not show. What they stopped and how to start it again, then the exact next action.
+- Know which conversation a Claude tab runs from the note Claude keeps for each running program, where Claude tells the terminal nothing. Tabs a person started could not be moved, peeked at or asked without it.
+- Answer Claude's question in the new tab of an `account move`, whether a conversation another account started may be copied to this one, and say so. Only that question, only in the tab the move opened, only for the account that was asked for. Any other question stops the move and is shown.
+- Say Codex's answer about hooks again for an account's folder, so a Codex tab on an account no longer stops at "Hooks need review".
+- Tell a suggestion that Claude or Codex draws faintly in its input box from something typed: a pane with a suggestion in it is quiet, and can be asked.
+- Confirm a paste in a Codex session in which nothing was said yet (no rules, drifting dots), after a row that fills the box to its edge, and with the mark of more above right after the text. A question to a new Codex pane was withheld before.
+- Move a Codex tab that was started without a conversation from inside it: `!rex-agents account move --self NAME`. Codex names the conversation to the commands it starts and to nobody else.
+- Don't count what is typed to a harness's shell mode as something said to the agent, so a move asked for there is not called off by its own command.
+- Add `rex-agents account`: name your sign-ins (for example company and personal), see which one Claude, Codex and Pi start on, and start a peer on another with `--account NAME` on `spawn`, `ask new:` and `fanout`. A folder where somebody else is signed in than the recorded account is refused, so work never lands on the wrong plan unnoticed. Nothing switches on its own.
+- Show the account commands in the README with two recordings, made from invented accounts by `node scripts/record-demos.mjs --accounts`. `rex-agents account` no longer prints folders; `account list` and `--json` still do.
+- Start peers on the account the caller's shell is on, in panes as well as headless, with the same sign-in check as `--account`. A pane no longer starts wherever the Rex server was started.
+- Leave a key or token in the shell (`ANTHROPIC_API_KEY`, `CODEX_API_KEY` and the like) out of a peer on a named account, say in `rex-agents account` when one is set, and take it out of the shell on `acct use`.
+- Record a sign-in only with `account adopt`. Running `account add` again keeps what was recorded and the label it has. `account add NAME --usual` names only the harnesses somebody is signed in to.
+- Hold a running peer to the folder and sign-in it was started with, checked again right before a prompt is pasted and before it is sent.
+- Decide every new peer's account in one place, with one of six answers: not in use, proven, key, no name, as it is, or refused. A shell on a named account that is signed out or was never recorded is now refused; `--as-is` on `spawn`, `ask new:` and `fanout` starts it anyway and says that nothing was checked. `rex-agents account` shows the answer for the current shell.
+- Hold a program that was restarted in an account's pane to that pane's record, tell a pane on the usual account whose home folder that is, and let `--as-is` decide before a key in the shell does.
+- Keep what a pane's peer was started with in a record of its own, apart from its lease. A prompt is held back when the sign-in changed, however old the lease, and when that record can't be read.
+- Read Codex's `auth_mode`, so a ChatGPT sign-in that also stores a key counts by its tokens, and count only a Claude sign-in in `.credentials.json`. Stop counting `OPENAI_API_KEY` as a key Codex uses.
+- Refuse a launch from a folder without a name while the note says something about that harness that is not understood, say where in `account` and `account list`, and move nothing with `acct use` meanwhile. Refuse when two names lead to one folder, when a recorded account's folder now holds a key, and in a pane when only a key in the caller's shell would have excused it.
+- Treat a sign-in or record that can't be read as "can't tell who", which refuses, never as "nobody is signed in". Keep a hand-written record that is not a provider's number untouched until `account adopt` replaces it, and refuse to change a note whose shape this version doesn't understand.
+- Recognize an account's folder when it is reached through a link, name Claude's federation variables among what outranks a sign-in, refuse a second word after `account rm NAME`, and let `acct use` take its options in any order.
+- Stop a launch when `accounts.json` is there and can't be understood. Keep what is not understood in it untouched when it is written, and never read a damaged folder entry as the usual folder.
+- Check every harness's sign-in before a fanout starts anyone, and again before a prompt goes to a running peer on a named account.
+- Keep help text and JSON from being run by `acct use`, refuse account options a command doesn't take, keep both changes when two account commands run at once, and write a linked `accounts.json` where it points.
+- Share settings, skills, plugins and conversations between an account's own folder and the harness's usual folder. Each is a link, made by `account add` and topped up at every start; only names this version knows are linked. A sign-in, an MCP sign-in, a database or a cache stays the account's own, and Pi shares nothing. `account share NAME` says what is shared and links what is missing; a file of the account's own is never replaced.
+- Copy Claude's MCP servers and trusted folders into a new account's folder once, because Claude keeps them with the sign-in. A server that carries anything of its own (`env`, `headers`, a key in its words) is left out and named.
+- Hold a named launch back when the settings name another credential (`apiKeyHelper`, a key or base address in `env`, another Codex model provider or profile), also when those settings would only be linked in by that start.
+- Add `account move TARGET NAME`: continue a running Claude or Codex conversation on another account. It opens a new tab, named for that account, that resumes a copy of the conversation, hands nothing over until that tab can be shown to hold it, and leaves the old pane open as the way back (`--close` closes one that `rex-agents` started, never a person's).
+- Add `account move --self NAME [--then TEXT]`: an agent moves its own conversation once its pane rests, only to an account the person marked with `account takeover NAME on`. That word is asked for at a terminal and refused to a command without one. One move of a pane at a time, for the program and conversation it was asked for, and not again for six hours.
+- Hold a prompt to a running peer back when its settings name another credential since it started, and refuse a launch whose settings are there and can't be read.
+- Run the tests with a home of their own for accounts, so they never read the accounts of whoever runs them.
+- Add `account options`: what can be used on this machine right now, read fresh at every call, with sign-ins that have no name yet.
+- Give the MCP tools `ask_agent`, `spawn_agent` and `fanout_agents` the inputs `account` and `as_is`.
+- Remove a pane's account record when the pane is closed. Read a forked Claude pane as its own conversation, not the one it was copied from.
+- Tell agents in the bundled skill when to use `--account`, what to do when their account is running out, and that they never sign in, adopt or allow a take-over on their own.
+- Read a peer's conversation from the folder that peer itself uses, also when the caller's shell is on another account (Linux; leased peers everywhere).
+
 ## 0.6.0 - 2026-12-25
 
 ### Added

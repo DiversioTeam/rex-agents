@@ -1,3 +1,4 @@
+import "./support/own-home.js";
 import { cleanupLiveSession, closeTestLeases, testBlockIds, newAnswer } from "./live-cleanup.js";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";

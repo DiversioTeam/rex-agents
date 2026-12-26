@@ -1,3 +1,4 @@
+import "./support/own-home.js";
 import assert from "node:assert/strict";
 import { promisify } from "node:util";
 import { execFile, spawnSync } from "node:child_process";

@@ -1,3 +1,4 @@
+import "./support/own-home.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -318,6 +319,43 @@ test("PASTE-7 a non-GPT Codex footer must follow a complete chip in the current 
     await assert.rejects(confirmPaste({ ...opts, capture: () => next, recheck: () => next }), /verify/);
   }
   await assert.rejects(confirmPaste({ ...opts, recheck: () => screen + "\n› draft" }), /changed/);
+});
+
+test("PASTE-CODEX-FRESH a Codex session nothing was said in has no rules, drifting dots, and the model's line under its box", async () => {
+  // As it stood on a real screen: dots drift through the cells the box leaves empty.
+  const screen = (typed: string) => ["  >_ OpenAI Codex (v0.179.0)", "     ~/work/demo", "", "⠁             ⠄             ⠈     ⢀", `› ${typed}⡀        ⠈ ⠂    ⠁`, "       ⢀         ⠄  ⠠     ⠄",
+    "  gpt-demo high · ~/work/demo", "  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view"].join("\n");
+  const text = "Go on with the webhook tests.";
+  const opts = { harness: "codex", text, before: screen("Ask Codex to do anything"), capture: () => screen(text), recheck: () => screen(text), timeoutMs: 0 };
+  await confirmPaste(opts);
+  // A word more or less in the box is still seen.
+  for (const other of [`${text} And delete the old ones.`, "Go on with the webhook", `x ${text}`]) {
+    await assert.rejects(confirmPaste({ ...opts, capture: () => screen(other), recheck: () => screen(other) }), /verify/);
+  }
+  // The model's line stands apart from the box by an empty row. Directly under the text it would be a row of the box.
+  const close = screen(text).split("\n").filter((line) => !line.includes("⢀         ⠄")).join("\n");
+  await assert.rejects(confirmPaste({ ...opts, capture: () => close, recheck: () => close }), /verify/);
+});
+
+test("PASTE-CODEX-EDGE a row that fills Codex's box to its edge is followed by an empty one nobody typed, and the mark of more above can touch the text", async () => {
+  const rule = "─".repeat(80);
+  const full = `${"a".repeat(38)} ${"b".repeat(39)}`;
+  assert.equal(full.length, 78);
+  const end = "--- END PEER QUESTION | request_id=0d8f915af89cb3352bf719a5573adfdd ---";
+  const text = `Earlier lines that scrolled away.\n${full}\n\n--- PEER QUESTION ---\nRemember the word.\n${end}`;
+  const tail = [`  ${full}`, "", "", "  --- PEER QUESTION ---", "  Remember the word.", `  ${end}`, rule];
+  const whole = [rule, "› Earlier lines that scrolled away.", ...tail].join("\n");
+  const base = { harness: "codex", text, before: `${rule}\n› \n${rule}`, timeoutMs: 0 };
+  await confirmPaste({ ...base, capture: () => whole, recheck: () => whole });
+  // Scrolled: the first row in view is the full one, and the mark stands in the last column, right after it.
+  const scrolled = [rule, `› ${full.slice(0, 77)}↑`, ...tail.slice(1)].join("\n");
+  const cut = text.replace(full, full.slice(0, 77));
+  await confirmPaste({ ...base, text: cut, capture: () => scrolled, recheck: () => scrolled });
+  // An empty row after a row that does not reach the edge is one somebody put there.
+  const short = whole.replace(`  ${full}\n\n\n`, `  ${full}\n\n\n\n`);
+  await assert.rejects(confirmPaste({ ...base, capture: () => short, recheck: () => short }), /verify/);
+  const narrow = [rule, "› Earlier lines that scrolled away.", "", "  Remember the word.", `  ${end}`, rule].join("\n");
+  await assert.rejects(confirmPaste({ ...base, text: `Earlier lines that scrolled away. Remember the word.\n${end}`, capture: () => narrow, recheck: () => narrow }), /verify/);
 });
 
 test("PASTE-8 every question to Codex is long enough to be folded, and only its own", () => {

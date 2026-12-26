@@ -1,3 +1,4 @@
+import { accountFolderEnv, processFolderEnv, recheckAccount, stillThatPeer } from "./accounts.js";
 import { requirePrompt } from "./prompt.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
@@ -7,6 +8,8 @@ import { describeExit, isConfirmedBlockMissingError, isRexClientSameAsLocal, typ
 import { confirmPaste, readComposer } from "./paste.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
+  readAccountBinding,
+  writeAccountBinding,
   DeliveryQueueTimeout,
   isProcessInstanceAlive,
   getProcessStartSignature,
@@ -39,6 +42,7 @@ import {
   resolveTargetPeer,
   type DiscoveredAgentPane,
 } from "./discovery.js";
+import { onlySuggested } from "./faint.js";
 
 export interface AskOptions {
   target: string;
@@ -456,7 +460,7 @@ function verifySendableNow(
 
   // Even a leased pane can contain a human draft or an earlier partial delivery.
   // After paste, confirmPaste checks the complete editor against our own input.
-  if (!opts.pastedCaptureLimit && classified.hasUnsentDraft) {
+  if (!opts.pastedCaptureLimit && classified.hasUnsentDraft && !onlySuggested(rex, peer.blockId)) {
     return {
       ok: false,
       permanent: true,
@@ -502,7 +506,7 @@ export async function askPeer(
   opts: AskOptions,
 ): Promise<AskOutcome> {
   requirePrompt(opts.prompt);
-  const env = opts.env ?? process.env;
+  let env = opts.env ?? process.env;
   const parent = opts.parentRequestId && /^[a-f0-9]{32}$/.test(opts.parentRequestId)
     ? readRequestRecord(opts.parentRequestId, env) : null;
   if (opts.parentRequestId !== undefined && (!parent?.relay || parent.isRemoteServer || rex.server ||
@@ -553,6 +557,31 @@ export async function askPeer(
     }
   }
   const peer = resolveTargetPeer(discovery, registry, opts.target);
+  // Somebody may have signed in to that account's folder since the peer started. Then nothing is sent. Checked
+  // here, and again right before the paste and before Enter: the wait for a turn can be minutes.
+  const callerEnv = env;
+  // What the peer in this pane was started with is kept in a record of its own, whatever became of its lease.
+  // A record that is there and can't be read is not "no record": then nothing is sent. It counts for the program
+  // it was written for; another program in that pane is not that peer.
+  const bound = readAccountBinding(peer.blockId, callerEnv);
+  if (bound.state === "damaged") {
+    throw new Error(`What the peer in ${peer.blockId} was started with can't be read (${bound.path}), so it can't be told whether its sign-in changed. Nothing was sent. Start a new peer.`);
+  }
+  // Another program in that pane, as after a restart, is still held to the record unless it can be seen to use
+  // another folder.
+  const startedWith =
+    bound.state === "found" && bound.binding.harness === peer.harness && stillThatPeer(peer.harness, bound.binding, peer.harnessPid, callerEnv) ? bound.binding : null;
+  recheckAccount(peer.harness, startedWith, callerEnv);
+  // The record is renewed with every prompt, and names the program that runs in the pane now.
+  if (startedWith && bound.state === "found") {
+    try {
+      writeAccountBinding({ ...bound.binding, ...(peer.harnessPid ? { pid: peer.harnessPid } : {}) }, callerEnv);
+    } catch {
+      // The check was made. Not being able to renew the record is no reason to hold the prompt back.
+    }
+  }
+  // A peer that was started on a named account keeps its conversation in that account's folder.
+  env = accountFolderEnv(peer.harness, peer.lease?.account, env);
   if (pinId && (peer.blockId !== opts.target || peer.lease?.leaseId !== pinId)) {
     throw new Error("Target does not match --lease-id.");
   }
@@ -640,6 +669,11 @@ export async function askPeer(
     let preSendStatus: PeerRequestRecord["preSendStatus"] = null;
     let readyScreen: string;
     const checkPane = (pastedCaptureLimit?: number): ReturnType<typeof verifySendableNow> => {
+      try {
+        recheckAccount(peer.harness, startedWith, callerEnv);
+      } catch (err) {
+        return { ok: false, permanent: true, reason: err instanceof Error ? err.message : String(err) } as const;
+      }
       if (parent) {
         const current = readRequestRecord(parent.requestId, env);
         if (!current || !["delivered", "running"].includes(current.status)) {
@@ -1452,7 +1486,8 @@ async function pollWithStatusWatch(
             },
             detected,
             {
-              env: opts.env,
+              // From the folder the running program itself uses, as discovery does.
+              env: processFolderEnv(adapter.id, detected.harnessPid, opts.env ?? process.env),
               captureScreen: () => {
                 try {
                   return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });

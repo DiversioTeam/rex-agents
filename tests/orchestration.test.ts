@@ -1,3 +1,4 @@
+import "./support/own-home.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -26,7 +27,7 @@ import type {
   RexWindowSummary,
 } from "../src/rex/client.js";
 import type { Osc7501Record } from "../src/rex/osc.js";
-import { createPreSpawnLease, getProcessStartSignature, readPaneRegistration, updateLease } from "../src/rex/state.js";
+import { createPreSpawnLease, getProcessStartSignature, readPaneRegistration, updateLease, writeAccountBinding } from "../src/rex/state.js";
 
 class FakeRexClient implements RexClient {
   readonly binaryPath = "/fake/rex";
@@ -231,8 +232,15 @@ test("Discovery excludes self on target resolution, rejects ambiguity cleanly, a
       { status: "active", blockId: "block:claude-2", spawnedPid: process.pid },
       env,
     );
+    // A pane that was started on an account has a record of that. It goes with the pane: a pane's name is
+    // never used twice, and a record nobody removes would lie in the state folder for two months.
+    const { readAccountBinding: bindingOf, writeAccountBinding: bind } = await import("../src/rex/state.js");
+    bind({ blockId: "block:claude-2", harness: "claude", account: "personal", folder: "/somewhere", usual: false, identity: "org-personal", unchecked: false }, env);
+    bind({ blockId: "block:stays-open", harness: "claude", account: "personal", folder: "/somewhere", usual: false, identity: "org-personal", unchecked: false }, env);
     const leasedClose = await closeLeasedPanes(fake, { blockIds: ["block:claude-2"], env });
     assert.deepEqual(leasedClose.closedBlocks, ["block:claude-2"]);
+    assert.equal(bindingOf("block:claude-2", env).state, "none");
+    assert.equal(bindingOf("block:stays-open", env).state, "found", "a pane that was not closed keeps its record");
 
     // Follow-up read-only asks report `enforced_by_lease` ONLY when the lease explicitly recorded
     // `readOnlyEnforced: true`, never for dangerous leases or legacy leases omitting the field.
@@ -1460,6 +1468,70 @@ test("HIDDEN-7 the instruction itself, wrapped in a narrow pane, is no answer", 
   assert.equal(extractFramedReply(`put\nBEGIN-${id}\n  on a line by itself, then your answer,\n  then\nEND-${id}\non a line`, id), null);
   assert.equal(extractFramedReply(`BEGIN-${id}\n    on a line by itself, then your\n    answer, then\nEND-${id}`, id), null);
   assert.equal(extractFramedReply(`BEGIN-${id}\n  put it on a line by itself, then your answer\nEND-${id}`, id), "put it on a line by itself, then your answer");
+});
+
+test("ACCT-1 no prompt reaches a peer whose sign-in changed since it started, also after its lease ran out", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const home = mkdtempSync(join(tmpdir(), "rex-acct-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const folder = join(home, "personal");
+  mkdirSync(folder);
+  const signIn = (who: string) => writeFileSync(join(folder, "auth.json"), JSON.stringify({ tokens: { account_id: who } }));
+  signIn("acct-personal");
+  const target = "block:acct";
+  add("codex", target, process.cwd());
+  let pastes = 0;
+  fake.onSubmit = () => { pastes += 1; };
+  const callerEnv = { ...env("block:caller"), HOME: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".data") };
+  const opts = { env: callerEnv, target, prompt: "hello", noWait: true };
+  // The peer was started on "personal": its lease keeps the folder and the number that were checked then.
+  const { leaseId } = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false, account: "personal" }, callerEnv);
+  await updateLease(leaseId, { status: "active", blockId: target, spawnedPid: process.pid,
+    spawnedStartSig: getProcessStartSignature(process.pid) }, callerEnv);
+  const started = { blockId: target, harness: "codex", account: "personal", folder, usual: false, identity: "acct-personal", unchecked: false, pid: process.pid };
+  writeAccountBinding(started, callerEnv);
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  assert.equal(pastes, 1);
+
+  // Somebody else signs in to that folder. Nothing is pasted.
+  signIn("acct-somebody");
+  await assert.rejects(askPeer(fake, registry, opts), /signed in as somebody else than when this peer started\. Nothing was sent/);
+  assert.equal(pastes, 1);
+  // Hours later the lease has run out and the same program still runs there. The check has not.
+  await updateLease(leaseId, { expiresAt: new Date(Date.now() - 1000).toISOString() }, callerEnv);
+  await assert.rejects(askPeer(fake, registry, opts), /Nothing was sent/);
+  assert.equal(pastes, 1);
+  // With the right sign-in back, the prompt goes out again.
+  signIn("acct-personal");
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  assert.equal(pastes, 2);
+  // A record that can't be read is not "no record": nothing is sent.
+  const { getStateRoot } = await import("../src/rex/state.js");
+  writeFileSync(join(getStateRoot(callerEnv), "account-bindings", "block_acct.json"), "{half");
+  await assert.rejects(askPeer(fake, registry, opts), /was started with can't be read.*Nothing was sent/);
+  assert.equal(pastes, 2);
+  // A record without the program's number still counts: a start that was interrupted is no way around the check.
+  signIn("acct-somebody");
+  writeAccountBinding({ ...started, pid: undefined }, callerEnv);
+  await assert.rejects(askPeer(fake, registry, opts), /Nothing was sent/);
+  // Another program in that pane that can be seen to use another folder is not that peer. (This test's own
+  // process stands in for it, and it runs with another folder. Where that can't be seen, the record still counts.)
+  writeAccountBinding({ ...started, pid: process.pid + 1 }, callerEnv);
+  if (existsSync(`/proc/${process.pid}/environ`)) assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  else await assert.rejects(askPeer(fake, registry, opts), /Nothing was sent/);
+  // A peer started as it is has nothing to compare with.
+  writeAccountBinding({ ...started, identity: null, unchecked: true }, callerEnv);
+  const before = pastes;
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  assert.equal(pastes, before + 1);
+  // A prompt renews the record and notes the program that runs in the pane now.
+  signIn("acct-personal");
+  writeAccountBinding({ ...started, pid: undefined }, callerEnv);
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
+  const { readAccountBinding } = await import("../src/rex/state.js");
+  const renewed = readAccountBinding(target, callerEnv);
+  assert.equal(renewed.state === "found" ? renewed.binding.pid : null, process.pid);
 });
 
 test("A queued timeout is retrievable and removes only its own edge", async t => {

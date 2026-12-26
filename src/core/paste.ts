@@ -43,9 +43,24 @@ export function readComposer(screen: string, harness: string, footer?: readonly 
       outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
     };
   }
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (glyph.test(lines[i]!)) {
-      const rows = lines.slice(i);
+  // A Codex session in which nothing was said yet has no rules around its input box, and draws drifting dots in
+  // the cells the box leaves empty: blanks and braille marks after the text of a row, and whole rows of them.
+  // Under the box, after an empty row, stand its status lines. Only the ones that stood under the empty box
+  // before count as that: anything else there is a row of the box.
+  const bare = (line: string) => line.replace(/[ \u00a0\u2800-\u28ff]+$/, "");
+  const shown = harness === "codex" ? lines.map(bare) : lines;
+  let end = shown.length;
+  if (harness === "codex") {
+    while (end > 0 && !shown[end - 1]) end--;
+    const gap = shown.lastIndexOf("", end - 1);
+    if (gap > 0 && isFooter(shown.slice(gap + 1, end), footer?.map(bare))) {
+      end = gap;
+      while (end > 0 && !shown[end - 1]) end--;
+    }
+  }
+  for (let i = end - 1; i >= 0; i--) {
+    if (glyph.test(shown[i]!)) {
+      const rows = shown.slice(i, end);
       rows[0] = stripPrompt(rows[0]!);
       return { text: rows.join("\n"), outside: screen };
     }
@@ -106,9 +121,12 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
   // the end so a clipped first row cannot hide edits in the visible suffix.
   const rows = editor.split("\n");
   const agyScroll = harness === "agy" && /^↑ \d+ more lines?$/.test(rows[0]!);
-  const codexScroll = harness === "codex" && / +↑$/.test(rows[0]!);
+  // Codex puts the mark that more stands above in the last column, right after the text when the row is full.
+  const codexScroll = harness === "codex" && / *↑$/.test(rows[0]!);
+  // A row that fills the box to its edge is followed by an empty one that nobody typed.
+  const edge = harness === "codex" ? Math.max(...rows.map((row) => [...row].length)) : 0;
   if (agyScroll) rows.shift();
-  if (codexScroll) rows[0] = rows[0]!.replace(/ +↑$/, "");
+  if (codexScroll) rows[0] = rows[0]!.replace(/ *↑$/, "");
   let end = expected.length;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
@@ -121,6 +139,7 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
     // A real line boundary consumes one newline. A soft wrap breaks a
     // word or consumes one separating space. Never collapse blank rows.
     if (expected[end - 1] === "\n") end--;
+    else if (!content && edge >= 40 && [...rows[i - 1]!].length >= edge - 1) continue;
     else if (!content || !rows[i - 1]) return false;
     else if (expected[end - 1] === " ") end--;
   }
