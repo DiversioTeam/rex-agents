@@ -4,6 +4,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Tell agents in the bundled skill what to write when they move themselves: only what the conversation does not show. What they stopped and how to start it again, then the exact next action.
 - Know which conversation a Claude tab runs from the note Claude keeps for each running program, where Claude tells the terminal nothing. Tabs a person started could not be moved, peeked at or asked without it.
 - Answer Claude's question in the new tab of an `account move`, whether a conversation another account started may be copied to this one, and say so. Only that question, only in the tab the move opened, only for the account that was asked for. Any other question stops the move and is shown.
 - Say Codex's answer about hooks again for an account's folder, so a Codex tab on an account no longer stops at "Hooks need review".
