@@ -1263,6 +1263,26 @@ test("what the third review's second reader found stays found", async (t) => {
       // Each rule is a word of its own, and the list is the last thing said: no word after it is taken for a tool.
       assert.deepEqual(command.slice(command.indexOf("--disallowedTools")), ["--disallowedTools", "Bash(git push *)", "WebFetch"], command.join(" "));
     }
+    // Where the words come from `ps`, as on a Mac, nothing says where one ended: a rule arrives in pieces, and
+    // one of its pieces can look like an option. It is put together again, and what follows it still counts.
+    const { bannedIn } = await import("../src/core/move.js");
+    for (const [words, tools] of [
+      [["claude", "--disallowedTools", "Bash(git", "push", "*)", "WebFetch"], ["Bash(git push *)", "WebFetch"]],
+      [["claude", "--disallowedTools", "Bash(rm", "-rf", "*)", "WebFetch", "--model", "demo"], ["Bash(rm -rf *)", "WebFetch"]],
+      [["claude", "--disallowedTools=Bash(git", "push", "*)", "--model", "demo"], ["Bash(git push *)"]],
+      [["claude", "--disallowedTools=Bash(git", "push", "*),WebFetch", "Edit"], ["Bash(git push *)", "WebFetch"]],
+      [["claude", "--disallowed-tools", "Bash(npm", "run", "a,", "b)", "Edit", "--disallowedTools", "Edit", "Write"], ["Bash(npm run a, b)", "Edit", "Write"]],
+      // A bracket that never closes takes no later option along as a tool.
+      [["claude", "--disallowedTools", "Bash(git", "--model", "demo"], ["Bash(git"]],
+      [["claude", "--model", "demo"], []],
+    ] as const) {
+      assert.deepEqual(bannedIn(words), tools, words.join(" "));
+      if (tools.length === 0 || tools.some((tool) => !tool.includes(")") && tool.includes("("))) continue;
+      const w = await world();
+      await w.move({ wordsOf: () => [...words] });
+      const command = w.fake.opened[0]!.command;
+      assert.deepEqual(command.slice(command.indexOf("--disallowedTools")), ["--disallowedTools", ...tools], command.join(" "));
+    }
     // With what the copy's own permissions take away: those first, in one word, then the person's own.
     const both = await world();
     await both.move({ wordsOf: () => ["claude", "--permission-mode", "plan", "--disallowedTools", "Agent,Task,Edit,Bash(rm *)"] });

@@ -146,6 +146,53 @@ export function toolsIn(word: string): string[] {
   return tools;
 }
 
+/**
+ * The tools a running Claude was started without, read from the words of its command. Where the words come
+ * from `ps` (macOS has nothing better), a rule in brackets arrives in pieces: `Bash(git push *)` as `Bash(git`,
+ * `push` and `*)`, and `Bash(rm -rf *)` with a piece that looks like an option. Pieces are put together again
+ * until the bracket closes. A bracket that never closes takes nothing after it along.
+ */
+export function bannedIn(words: readonly string[]): string[] {
+  const banned = new Set<string>();
+  const open = (word: string, depth: number): number => {
+    for (const sign of word) {
+      if (sign === "(") depth++;
+      else if (sign === ")") depth = Math.max(0, depth - 1);
+    }
+    return depth;
+  };
+  words.forEach((word, at) => {
+    const flag = /^--disallowed-?tools(?:=(.*))?$/i.exec(word);
+    if (!flag) return;
+    const values: string[] = [];
+    let depth = 0;
+    let part = "";
+    const take = (piece: string): void => {
+      part = part ? `${part} ${piece}` : piece;
+      depth = open(piece, depth);
+      if (depth === 0) {
+        values.push(part);
+        part = "";
+      }
+    };
+    if (flag[1] !== undefined) take(flag[1]);
+    for (let i = at + 1; i < words.length; i++) {
+      const next = words[i]!;
+      if (depth > 0) {
+        if (!words.slice(i).some((later) => later.includes(")"))) break;
+        take(next);
+      } else if (flag[1] !== undefined || next.startsWith("-")) {
+        break;
+      } else {
+        take(next);
+      }
+    }
+    if (part) values.push(part);
+    for (const value of values) for (const one of toolsIn(value)) banned.add(one);
+  });
+  return [...banned];
+}
+
 /** Who is signed in to that Claude folder, as the folder's own note says it. */
 function claudeMail(folder: string, usual: boolean): string | null {
   for (const file of usual ? [join(dirname(folder), ".claude.json"), join(folder, ".claude.json")] : [join(folder, ".claude.json")]) {
@@ -542,14 +589,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
   const profile: PermissionProfile = readOnly ? "read-only" : (lease?.permissionProfile ?? "default");
   // A Claude that was started without some of its tools keeps that on the other account: without the right to
   // start subagents, and without whatever else its person took away.
-  const banned = new Set<string>();
-  (started ?? []).forEach((word, at) => {
-    const flag = /^--disallowed-?tools(?:=(.*))?$/i.exec(word);
-    if (!flag) return;
-    const values = flag[1] !== undefined ? [flag[1]] : [];
-    for (let i = at + 1; flag[1] === undefined && i < started!.length && !started![i]!.startsWith("-"); i++) values.push(started![i]!);
-    for (const value of values) for (const one of toolsIn(value)) banned.add(one);
-  });
+  const banned = new Set(bannedIn(started ?? []));
   const noSubagents = harness === "claude" && banned.has("Agent") && banned.has("Task");
   const alsoBanned = harness === "claude" ? [...banned].filter((tool) => !noSubagents || (tool !== "Agent" && tool !== "Task")) : [];
   const opened = await openPeerPaneInRex(rex, registry, {
