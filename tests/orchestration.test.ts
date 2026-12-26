@@ -1432,6 +1432,27 @@ test("HIDDEN-3 the first question waits until the editor is drawn", async t => {
   assert.equal(initialAskOutcome?.status, "delivered", initialAskOutcome?.error);
 });
 
+test("HIDDEN-3b a harness that goes back to work before its editor is drawn is waited for again", async t => {
+  const { spawnPeerInRex } = await import("../src/core/spawn.js");
+  const { fake, registry, add, env } = mockConversation(t);
+  const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+  add("codex", "block:new1", process.cwd());
+  const editor = fake.screens.get("block:new1")!;
+  // Idle with half an editor, back to work, idle again, and only then the whole editor.
+  fake.screens.set("block:new1", editor.split("\n")[0]!);
+  const idle = fake.statuses.get("block:new1")!;
+  const start = Date.now();
+  setTimeout(() => fake.statuses.set("block:new1", [{ state: "working", app: "codex", owner: { pid: process.pid } }]), 1_200);
+  setTimeout(() => fake.statuses.set("block:new1", idle), 3_600);
+  setTimeout(() => fake.screens.set("block:new1", editor), 5_000);
+  let sentAfter = 0;
+  fake.onSubmit = () => void (sentAfter = Date.now() - start);
+  const { initialAskOutcome } = await spawnPeerInRex(fake, binary, { harness: "codex", initialPrompt: "hello", noWait: true, env: env("block:caller") });
+  // Three seconds of patience had passed since the first idle report when the second one came.
+  assert.equal(initialAskOutcome?.status, "delivered", initialAskOutcome?.error);
+  assert.ok(sentAfter >= 5_000, `sent after ${sentAfter} ms, before the editor was there`);
+});
+
 test("HIDDEN-4 a group's first question arrives too, and a launch that may not ask opens nothing", async t => {
   const { spawnPeerInRex } = await import("../src/core/spawn.js");
   const { fanoutPeers } = await import("../src/core/fanout.js");
@@ -1455,6 +1476,72 @@ test("HIDDEN-4 a group's first question arrives too, and a launch that may not a
   };
   const { results } = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 5_000, env: e });
   assert.deepEqual([opened, results[0]?.status, results[0]?.error, results[0]?.replyMarkdown], [1, "completed", undefined, "fine"]);
+});
+
+test("ASK-NEXT a new pane's next question is given as a command that works from where it was opened", async t => {
+  const { askNextCommand, spawnPeerInRex } = await import("../src/core/spawn.js");
+  const lease = { leaseId: "0123456789ab", cwd: process.cwd() };
+  const pane = { blockId: "block:new1", lease };
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer" }, false), 'rex-agents ask @reviewer "your question"');
+  assert.equal(askNextCommand(pane, false), 'rex-agents ask block:new1 "your question"');
+  // Opened for another repository, it is out of scope for a plain question from here.
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer", lease: { ...lease, cwd: tmpdir() } }, false), 'rex-agents ask @reviewer --allow-cross-repo "your question"');
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer" }, false, tmpdir()), 'rex-agents ask @reviewer --allow-cross-repo "your question"');
+  // This machine reached by its own name is this machine.
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer", server: "me" }, false), 'rex-agents ask @reviewer "your question"');
+  // Another machine: the ID and the lease, and a name with a space is one word.
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer", server: "my box", lease: { ...lease, cwd: "/srv/project" } }, true),
+    `rex-agents ask block:new1 --host 'my box' --lease-id 0123456789ab "your question"`);
+
+  // And what it says is true: the command it gives reaches the pane, here and there.
+  for (const server of [undefined, "box"]) {
+    const { fake, registry, add, env } = mockConversation(t);
+    if (server) Object.assign(fake, { server, who: { ...fake.who, block_id: undefined } });
+    const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+    const e = { ...env("block:caller"), REX_AGENTS_REMOTE_BIN_CODEX: "/opt/bin/codex" };
+    add("codex", "block:new1", undefined);
+    const opened = await spawnPeerInRex(fake, binary, { harness: "codex", alias: "reviewer", env: e, ...(server ? { cwd: "/srv/project" } : {}) });
+    const words = askNextCommand(opened, Boolean(server)).split(" ");
+    assert.deepEqual(words.slice(0, 2), ["rex-agents", "ask"]);
+    const flag = (name: string) => words.includes(name) ? words[words.indexOf(name) + 1] : undefined;
+    assert.equal(flag("--host"), server);
+    const asked = await askPeer(fake, binary, { target: words[2]!, prompt: "hello", noWait: true, env: e,
+      ...(flag("--lease-id") ? { leaseId: flag("--lease-id") } : {}), allowCrossRepo: words.includes("--allow-cross-repo") });
+    assert.equal(asked.status, "delivered", server ?? "this machine");
+  }
+});
+
+test("HIDDEN-4b a question in a group that does not finish says how to close the pane it left open", async t => {
+  const { fanoutPeers } = await import("../src/core/fanout.js");
+  for (const server of [undefined, "my box"]) {
+    const { fake, registry, add, env } = mockConversation(t);
+    if (server) Object.assign(fake, { server, who: { ...fake.who, block_id: undefined } });
+    const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+    const e = { ...env("block:caller"), REX_AGENTS_REMOTE_BIN_CODEX: "/opt/bin/codex" };
+    add("codex", "block:new1", undefined);
+    const where = server ? { cwd: "/srv/project" } : {};
+    const close = `rex-agents close block:new1 --include-needs-human${server ? " --host 'my box'" : ""}`;
+    // The question is taken and never answered.
+    const late = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 600, env: e, ...where });
+    assert.deepEqual([late.results[0]?.ok, late.keptPanes, late.results[0]?.closeCommand], [false, ["block:new1"], close], JSON.stringify(late.results[0]));
+    if (server) continue;
+    // The pane takes no question at all: the reason is followed by the command, once.
+    fake.onSubmit = () => { throw new Error("The pane went away."); };
+    const failed = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 600, env: e, ...where });
+    const [one] = failed.results;
+    assert.equal(one?.ok, false);
+    assert.equal(one?.closeCommand, close);
+    assert.equal(one?.error?.split("rex-agents close ").length, 2, one?.error);
+    assert.ok(one?.error?.endsWith(`Its pane is still open. To close it, run ${close}.`), one?.error);
+    // One that answered is closed, and has nothing to close.
+    const editor = fake.screens.get("block:new1")!;
+    fake.onSubmit = (block, text) => {
+      const id = text.match(/request_id=(\w+)/)![1]!;
+      fake.screens.set(block, `${text}\n\nBEGIN-${id}\nfine\nEND-${id}\n\n${editor}`);
+    };
+    const fine = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 5_000, env: e, ...where });
+    assert.deepEqual([fine.results[0]?.ok, fine.results[0]?.closeCommand, fine.results[0]?.error], [true, undefined, undefined]);
+  }
 });
 
 test("HIDDEN-5 a launch's first question goes to no other process, also when its folder can be seen", async t => {

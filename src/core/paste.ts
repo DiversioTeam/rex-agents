@@ -84,13 +84,20 @@ const SHORTCUTS = /^\s+(?:← for agents(?: · \? for shortcuts)?|\? for shortcu
 export const CODEX_EMPTY = /^\s*›\s*Ask Codex to do anything\s*$/i;
 export const withoutDots = (line: string): string => line.replace(/[\u2800-\u28ff]/g, " ");
 
-/** The same lines in the same order. Codex takes the shortcuts out of the last one, or that line away, once there is text. */
+/**
+ * The same lines in the same order. Codex takes the shortcuts out of the last one, or that line away, once there
+ * is text. What is gone from the last one must be the shortcuts and nothing else: a row that lost its model or
+ * its warnings is another row.
+ */
 function isFooter(rows: readonly string[], known: readonly string[] = []): boolean {
   const last = known.at(-1);
   if (last === undefined) return false;
   if (rows.length === known.length - 1) return SHORTCUTS.test(last) && rows.every((row, i) => row === known[i]);
-  return rows.length === known.length && rows.every((row, i) => row === known[i] ||
-    (i === rows.length - 1 && row.length === last.length && last.endsWith(row.trimStart())));
+  const withoutShortcuts = (row: string): boolean => {
+    const kept = row.trimStart();
+    return kept.length > 0 && row.length === last.length && last.endsWith(kept) && SHORTCUTS.test(last.slice(0, last.length - kept.length));
+  };
+  return rows.length === known.length && rows.every((row, i) => row === known[i] || (i === rows.length - 1 && withoutShortcuts(row)));
 }
 
 function matchesPaste(editor: string, text: string, harness: string, piScroll?: string): boolean {

@@ -566,6 +566,27 @@ test("HOSTS-25 a folder on another machine is found where it really is, and a mi
   assert.ok(!w.calls().some((call) => call.includes("window")), "no pane was opened");
 });
 
+test("HOSTS-25b a group on another machine looks its folder up once, and a missing one is refused once", (t) => {
+  const w = world(t, [{ label: "tower", tool: says(REPORT) }]);
+  const real = realpathSync(w.home);
+  const looks = () => w.calls().filter((call) => call.some((word) => word.includes("if cd -- "))).length;
+  const refused = w.run("fanout", "--harnesses", "codex,pi", "--host", "tower", "--cwd", join(real, "missing"), "hello", "--json");
+  assert.equal(refused.status, 1);
+  const said = refused.stdout + refused.stderr;
+  assert.equal(said.match(/There is no folder/g)?.length, 1, said);
+  assert.match(said, /There is no folder .*missing.* on .*tower.* Nothing was started/);
+  assert.equal(looks(), 1);
+  assert.ok(!w.calls().some((call) => call.includes("window")), "no pane was opened");
+
+  // A folder that is there is looked up once too, and both panes are asked for in the place it really is.
+  mkdirSync(join(real, "project"));
+  symlinkSync(join(real, "project"), join(real, "link"));
+  w.run("fanout", "--harnesses", "codex,pi", "--host", "tower", "--cwd", join(real, "link"), "hello", "--json");
+  assert.equal(looks(), 2);
+  const opened = w.calls().filter((call) => call.includes("window") && call.includes("new")).at(-1)!;
+  assert.ok(opened.includes(join(real, "project")) && !opened.includes(join(real, "link")), JSON.stringify(opened));
+});
+
 test("HOSTS-26 the way a program ended is said in words", () => {
   assert.deepEqual([describeExit(1), describeExit({ exit_code: 3, error: "exit status 3" }), describeExit({ exit_code: -1, error: "signal: killed" }), describeExit({}), describeExit({ exit_code: -1, error: 5 } as never)],
     ["exited with status 1", "exited with status 3", "ended (signal: killed)", "ended (no status given)", "ended (no status given)"]);
