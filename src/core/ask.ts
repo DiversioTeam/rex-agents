@@ -897,8 +897,19 @@ export async function waitForPeerRequest(
     waitMs: opts?.waitMs ?? 180_000,
     readOnlyMode: savedReadOnlyMode,
     redact: opts?.redact,
-    env,
+    // Where `ask` read: a peer that was started on a named account keeps its conversation in that account's
+    // folder, and where its own surroundings are hidden nothing else says so.
+    env: accountFolderEnv(record.targetHarness, startedOnAccount(record, env), env),
   });
+}
+
+/** The account a pane on this machine was started on: by its lease, or once that has run out by its record. */
+function startedOnAccount(record: PeerRequestRecord, env: NodeJS.ProcessEnv): string | undefined {
+  if (record.isRemoteServer) return undefined;
+  const lease = listActiveLeases({ blockId: record.targetBlockId }, env).find((l) => l.harness === record.targetHarness);
+  if (lease?.account) return lease.account;
+  const bound = readAccountBinding(record.targetBlockId, env);
+  return bound.state === "found" && bound.binding.harness === record.targetHarness ? bound.binding.account : undefined;
 }
 
 function formatStoredOutcome(
