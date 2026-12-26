@@ -498,3 +498,23 @@ Left open after it:
 - For Codex there is still nothing that ties a copy's file to the program in the new tab. One move at a time removes the case of two moves; a person who forks the same conversation by hand in the same seconds can still be taken for it.
 - Rolling back a failed `add` or `share` is not a journal of every single change: a failure in the middle of filling a folder on a full disk can leave an empty folder in the usual folder behind.
 - The skill's hand-over to another harness is refused by `ask` for an agent that was itself started by another agent; the skill now says to answer the caller instead.
+
+### Fifth hard review, second reader (Carbon at high; "would not merge")
+
+Twelve findings on the code before the X fixes; four were answered by those. Fixed after it, each with a test under "what the fifth review's second reader found stays found":
+
+| # | Was | Found | Fixed |
+| --- | --- | --- | --- |
+| Y01 | Breaking | What to go on with, read from a file, ends in a line break; with that it could never be seen to be all in the input box, and Enter was withheld. What was not told was lost. | Typed as it was meant: one kind of line end, nothing after the last word. What could not be told is kept, and the status says where. |
+| Y02 | Breaking | A tab asked for by its title after a move was the old tab on the old account, also while the new one was open. | A title finds the tab the conversation is in. With that tab closed, the answer says where it went. |
+| Y03 | Breaking | The plain `account` screen did not look at the project it was asked from; what is set for the whole machine was only asked about the keyring. A folder in no project had its home folder's settings counted as its project's. | All three as they are. |
+| Y04 | Hurts | `takeover NAME on --harness claude` allowed it for every harness and said nothing; `--then` with `--then-file` dropped one. | Refused, in words. |
+| Y05 | Hurts | A person at a terminal inside an editor that has an agent built in was taken for the agent. Options between Codex's `resume` and the id hid the id. | An editor is not an agent; the id is found. |
+
+One finding was tried and is not so: started through a shortcut to a folder, Claude keeps the conversation under the folder's real place (tried on 2026-12-26), which is where the move looks.
+
+Left open after it:
+
+- `acct use NAME` moves a shell, which is in no project until something is started from it: a project's settings are asked when a peer is started, not when the shell is moved.
+- A machine that hides other users' programs from `ps` can't show what started a command: `takeover on` and `--self` are refused there.
+- A lease runs out after four hours; a pane started with wider permissions than usual gets a copy with the usual ones after that.

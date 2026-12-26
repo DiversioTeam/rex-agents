@@ -692,17 +692,27 @@ export function resolveTargetPeer(
         `The pane it came from is ${gone.blockId}: address it by that, or give it a name again with \`rex-agents alias set @${qLower} ${gone.blockId}\`.`,
     );
   }
-  const exactWindow = peers.filter((p) => p.windowLabel.toLowerCase() === qLower);
+  // The same for a title: a tab whose conversation moved away keeps its title, and the conversation is in the
+  // tab that was opened for it, which carries that title with the account's name after it.
+  const stayed = peers.filter((p) => !p.movedTo);
+  const exactWindow = stayed.filter((p) => p.windowLabel.toLowerCase() === qLower);
   if (exactWindow.length === 1) return exactWindow[0]!;
   if (exactWindow.length > 1) throw new AmbiguousTargetError(query, exactWindow);
 
-  const subWindow = peers.filter(
+  const subWindow = stayed.filter(
     (p) =>
       p.windowLabel.toLowerCase().includes(qLower) ||
       p.title.toLowerCase().includes(qLower),
   );
   if (subWindow.length === 1) return subWindow[0]!;
   if (subWindow.length > 1) throw new AmbiguousTargetError(query, subWindow);
+  const leftBehind = peers.find((p) => p.movedTo && (p.windowLabel.toLowerCase().includes(qLower) || p.title.toLowerCase().includes(qLower)));
+  if (leftBehind) {
+    throw new Error(
+      `The conversation of "${query}" moved to ${leftBehind.movedTo!.blockId} on "${leftBehind.movedTo!.account}", and that tab is closed or out of reach. ` +
+        `The pane it came from is ${leftBehind.blockId}: address it by that.`,
+    );
+  }
 
   throw new Error(
     `No peer agent matched "${query}". Run \`rex-agents list\` to see active block IDs, aliases, and window labels.`,

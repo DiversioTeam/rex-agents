@@ -713,7 +713,7 @@ export function listProfiles(env: NodeJS.ProcessEnv = process.env): ProfileRow[]
 }
 
 /** The account a harness would start on in this environment. */
-export function whichAccounts(env: NodeJS.ProcessEnv = process.env): WhichRow[] {
+export function whichAccounts(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): WhichRow[] {
   const note = readAccounts(env);
   return Object.entries(ACCOUNT_HARNESSES).map(([harness, known]) => {
     const told = env[known.variable]?.trim();
@@ -722,7 +722,8 @@ export function whichAccounts(env: NodeJS.ProcessEnv = process.env): WhichRow[] 
     // than the usual account, also when the variable names the usual folder.
     const at = findProfile(harness, note, env);
     const overriddenBy = accountOverrides(harness, env);
-    const [pane, headless] = [decideLaunch(harness, { how: "pane" }, env), decideLaunch(harness, { how: "headless" }, env)];
+    // For the folder this is asked from: a project's own settings there decide what a peer started here does.
+    const [pane, headless] = [decideLaunch(harness, { how: "pane", cwd }, env), decideLaunch(harness, { how: "headless", cwd }, env)];
     const peers = {
       pane: pane.kind,
       headless: headless.kind,

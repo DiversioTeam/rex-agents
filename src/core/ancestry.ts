@@ -24,9 +24,10 @@ export function ancestorsOf(pid: number, limit = 32): Ancestor[] | null {
   return out;
 }
 
-const AGENT = /^(claude|codex|agy|antigravity|pi|opencode|aider|gemini)$/;
+// The programs that are agents themselves. An editor that has one built in is where a person types.
+const AGENT = /^(claude|codex|agy|pi|opencode|aider|gemini)$/;
 const RUNS_A_SCRIPT = /^(node|bun|deno|python[0-9.]*|sh|bash|zsh|env)$/;
-const AGENT_PACKAGE = /@openai\/codex|@anthropic-ai\/|claude-code|pi-coding-agent|antigravity|opencode|aider/;
+const AGENT_PACKAGE = /@openai\/codex|@anthropic-ai\/|claude-code|pi-coding-agent|opencode|aider/;
 
 /**
  * Whether a program is a coding agent, by what it is and not by what it was handed: the program itself, or the

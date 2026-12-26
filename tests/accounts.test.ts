@@ -2690,3 +2690,43 @@ test("what the fifth review found in sharing stays found", () => {
     assert.equal(kind(), refused ? "refused" : "proven", JSON.stringify(config));
   }
 });
+
+test("what the fifth review's second reader found in sharing stays found", async (t) => {
+  await t.test("the plain account screen asks for the folder it is asked from", () => {
+    const env = { ...process.env, ...home() };
+    delete env.ANTHROPIC_API_KEY;
+    lived(env);
+    rmSync(join(env.HOME!, ".claude", ".credentials.json"));
+    addAccount("company", { usual: true, harnesses: ["claude"] }, env);
+    const project = tempDir("rex-agents-project-");
+    assert.equal(whichAccounts(env, project).find((row) => row.harness === "claude")!.peers.pane, "proven");
+    mkdirSync(join(project, ".claude"));
+    writeFileSync(join(project, ".claude", "settings.local.json"), JSON.stringify({ env: { ANTHROPIC_API_KEY: "invented" } }));
+    const here = whichAccounts(env, project).find((row) => row.harness === "claude")!.peers;
+    assert.equal(here.pane, "refused");
+    assert.match(here.why!, /The project's own claude settings/);
+  });
+
+  await t.test("a folder that lies in no project is one by itself: what stands above it is not its project", () => {
+    const env = { ...process.env, ...home() };
+    delete env.ANTHROPIC_API_KEY;
+    const usual = lived(env);
+    // Somebody's home folder has settings that are fine for the usual account, and an account with settings of its own.
+    writeFileSync(join(usual.claude, "settings.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/company-key" }));
+    const work = join(env.HOME!, "notes", "today");
+    mkdirSync(work, { recursive: true });
+    assert.deepEqual(projectSignInSettings("claude", work, []), []);
+    // Inside a project the folders up to its top count, and the home folder above it still does not.
+    mkdirSync(join(env.HOME!, "notes", ".git"));
+    assert.deepEqual(projectSignInSettings("claude", work, []), []);
+    mkdirSync(join(env.HOME!, "notes", ".claude"));
+    writeFileSync(join(env.HOME!, "notes", ".claude", "settings.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/other-key" }));
+    assert.deepEqual(projectSignInSettings("claude", work, []), ["apiKeyHelper"]);
+  });
+
+  await t.test("what is set for the whole machine about Codex counts by the same rules as an account's settings", () => {
+    const dir = tempDir("rex-agents-machine-");
+    writeFileSync(join(dir, "managed_config.toml"), 'forced_login_method = "api"\nopenai_base_url = "https://elsewhere.example"\napproval_policy = "never"\n');
+    assert.deepEqual(codexMachineSettings(dir), [`forced_login_method in ${join(dir, "managed_config.toml")}`, `openai_base_url in ${join(dir, "managed_config.toml")}`]);
+  });
+});

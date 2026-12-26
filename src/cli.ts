@@ -815,6 +815,7 @@ async function main(): Promise<void> {
       if (stray) throw new Error(`account move doesn't take ${stray}. Nothing was changed.`);
       const thenFile = flags.values.get("--then-file");
       let then = flags.values.get("--then");
+      if (then !== undefined && thenFile) throw new Error("Give what to go on with once: --then TEXT or --then-file FILE, not both. Nothing was changed.");
       if (then === undefined && thenFile) {
         try {
           then = readFileSync(thenFile, "utf8");
@@ -893,6 +894,10 @@ async function main(): Promise<void> {
       // run by an agent has no terminal to be asked at. It is a threshold, not a lock: whoever can write the
       // person's files can write this one too.
       const name = flags.positionals[1]!;
+      // The word is for the account, on every harness it has. An option that reads as if it narrowed that is
+      // refused, not left out in silence.
+      const extra = [...flags.values.keys(), ...flags.booleans].find((flag) => flag !== "--json");
+      if (extra) throw new Error(`account takeover doesn't take ${extra}: the word is for the account on every harness it has. Nothing was changed.`);
       // A terminal is not yet a person: an agent's shell can have one. So the programs this command was started
       // from are looked at too, and one of them being a coding agent is a no.
       const agent = startedByAnAgent();

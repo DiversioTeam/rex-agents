@@ -228,8 +228,9 @@ function reportsAnother(rex: RexClient, peer: DiscoveredAgentPane, conversation:
     .map((one) => {
       if (peer.harness === "claude") return extractResumeUuidFromCommand(one.command) ?? null;
       const words = one.command ?? [];
+      // The conversation's id is the first one after the word, whatever options stand between.
       const at = words.indexOf("resume");
-      return at >= 0 && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(words[at + 1] ?? "") ? words[at + 1]! : null;
+      return at < 0 ? null : (words.slice(at + 1).find((word) => /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(word)) ?? null);
     })
     .filter((one): one is string => Boolean(one));
   return told.some((one) => one !== conversation);
@@ -884,7 +885,9 @@ export function queueSelfMove(
     throw new Error("A move of this pane was asked for at this very moment. How it goes: rex-agents account move --status. Nothing was changed.");
   }
   try {
-    if (request.then) writeFileSync(thenPath(blockId, request.id, env), opts.then!, { mode: 0o600, flag: "wx" });
+    // As it is to be typed: one kind of line end, and nothing after the last word. A file ends in a line break,
+    // and a text with one more line than the input box shows is a text that can't be seen to be all there.
+    if (request.then) writeFileSync(thenPath(blockId, request.id, env), opts.then!.replace(/\r\n?/g, "\n").trim(), { mode: 0o600, flag: "wx" });
     // The waiter is nobody's pane: it must not take this pane for its caller, and it outlives this command.
     const waiterEnv = { ...env };
     for (const name of ["REX_BLOCK", "REX_WINDOW", "REX_AGENTS_DEPTH", "REX_AGENTS_CHAIN"]) delete waiterEnv[name];
@@ -1028,6 +1031,13 @@ export async function waitAndMove(
         } catch (err) {
           moved.told = false;
           moved.toldNote = err instanceof Error ? err.message.split("\n")[0] : String(err);
+          try {
+            const kept = join(movesDir(env), `${safe(mine.blockId)}.${mine.id}.untold.txt`);
+            writeFileSync(kept, then, { mode: 0o600 });
+            moved.toldNote += `. The text is kept in ${kept}`;
+          } catch {
+            // It is still in the conversation of the agent that wrote it.
+          }
         }
       } else if (then?.trim()) {
         moved.told = false;

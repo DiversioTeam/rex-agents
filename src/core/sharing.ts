@@ -795,22 +795,24 @@ export function signInSettings(harness: string, folder: string, keys: readonly s
     if (text === null) return found;
     const toml = text === undefined ? null : readToml(text);
     if (!toml) return [UNREADABLE];
-    for (const entry of toml) {
-      const whole = [...entry.table, ...entry.key];
-      // Anything said about the provider Codex signs in to changes where that sign-in goes: in a table of its
-      // own, with dots, or in braces.
-      if (whole[0] === "model_providers" && whole[1] === "openai") {
-        found.push("model_providers.openai");
-      }
-      if (entry.table.length > 0 || entry.key.length !== 1) continue;
-      const key = entry.key[0]!;
-      if (key === "model_provider" && meant(entry.value) !== "openai") found.push(key);
-      if (CODEX_ELSEWHERE.has(key)) found.push(key);
-      // Kept in the system's keyring, the sign-in is not the one in this folder.
-      if (key === "cli_auth_credentials_store" && meant(entry.value) !== "file") found.push(key);
-    }
+    for (const entry of toml) found.push(...codexElsewhere(entry));
   }
   return [...new Set(found)];
+}
+
+/** What one setting of Codex says about where its sign-in comes from or goes to. Empty: nothing. */
+function codexElsewhere(entry: TomlEntry): string[] {
+  const whole = [...entry.table, ...entry.key];
+  // Anything said about the provider Codex signs in to changes where that sign-in goes: in a table of its own,
+  // with dots, or in braces.
+  if (whole[0] === "model_providers" && whole[1] === "openai") return ["model_providers.openai"];
+  if (entry.table.length > 0 || entry.key.length !== 1) return [];
+  const key = entry.key[0]!;
+  if (key === "model_provider" && meant(entry.value) !== "openai") return [key];
+  if (CODEX_ELSEWHERE.has(key)) return [key];
+  // Kept in the system's keyring, the sign-in is not the one in this folder.
+  if (key === "cli_auth_credentials_store" && meant(entry.value) !== "file") return [key];
+  return [];
 }
 
 /** Whether an account's folder reaches the usual folder's conversations: what a move to that account resumes. */
@@ -850,14 +852,21 @@ export function projectSignInSettings(harness: string, cwd: string, keys: readon
   if (harness !== "claude") return [];
   const found: string[] = [];
   // Where the folder really is: a shortcut to it lies somewhere else, with other folders above it.
-  let folder = real(resolve(cwd));
-  for (let up = 0; up < 24; up++) {
-    for (const file of ["settings.json", "settings.local.json"]) found.push(...signInSettings(harness, join(folder, ".claude"), keys, file));
-    // The top of the project is where its own history is kept. Above that it is not the project's.
-    if (kind(join(folder, ".git")) !== "none") break;
+  const start = real(resolve(cwd));
+  // The top of the project is where its own history is kept. A folder that lies in no project is one by itself:
+  // what stands above it, as somebody's home folder, is not its project.
+  const folders = [start];
+  for (let folder = start, up = 0; up < 24 && kind(join(folder, ".git")) === "none"; up++) {
     const above = dirname(folder);
-    if (above === folder) break;
+    if (above === folder) {
+      folders.length = 1;
+      break;
+    }
+    folders.push(above);
     folder = above;
+  }
+  for (const folder of folders) {
+    for (const file of ["settings.json", "settings.local.json"]) found.push(...signInSettings(harness, join(folder, ".claude"), keys, file));
   }
   return [...new Set(found)];
 }
@@ -877,11 +886,7 @@ export function codexMachineSettings(dir = "/etc/codex"): string[] {
       found.push(UNREADABLE);
       continue;
     }
-    for (const entry of toml) {
-      if (entry.table.length === 0 && entry.key.length === 1 && entry.key[0] === "cli_auth_credentials_store" && meant(entry.value) !== "file") {
-        found.push(`cli_auth_credentials_store in ${join(dir, file)}`);
-      }
-    }
+    for (const entry of toml) for (const what of codexElsewhere(entry)) found.push(`${what} in ${join(dir, file)}`);
   }
   return found;
 }

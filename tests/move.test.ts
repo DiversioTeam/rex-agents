@@ -1366,3 +1366,74 @@ test("what the fifth review found stays found", async (t) => {
     assert.deepEqual(command.slice(command.indexOf("-s"), command.indexOf("-s") + 2), ["-s", "read-only"], command.join(" "));
   });
 });
+
+test("what the fifth review's second reader found stays found", async (t) => {
+  await t.test("what to go on with is typed as it was meant: one kind of line end, and nothing after the last word", async () => {
+    const w = await world();
+    w.env.REX_BLOCK = "block:work";
+    setTakesOver("personal", true, w.env);
+    const waiter = join(w.env.HOME!, "waiter.mjs");
+    writeFileSync(waiter, "setTimeout(() => {}, 1200);");
+    // As a file has it: a line break after the last word, in the other kind of line end.
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", then: "  Go on with the webhook tests.\r\n", cli: waiter, env: w.env });
+    delete w.env.REX_BLOCK;
+    const moved = await waitAndMove(w.rex, w.registry, { blockId: "block:work", requestId: queued.id, pollMs: 60, settleMs: 20, bootTimeoutMs: 8000, env: w.env });
+    assert.equal(moved.told, true, moved.toldNote);
+    assert.deepEqual(w.fake.typed, [{ block: "block:new1", text: "Go on with the webhook tests." }]);
+  });
+
+  await t.test("what could not be told is kept, and the status says where", async () => {
+    const w = await world();
+    w.env.REX_BLOCK = "block:work";
+    setTakesOver("personal", true, w.env);
+    const waiter = join(w.env.HOME!, "waiter.mjs");
+    writeFileSync(waiter, "setTimeout(() => {}, 1200);");
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", then: "Go on with the webhook tests.", cli: waiter, env: w.env });
+    delete w.env.REX_BLOCK;
+    const up = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      up(block, command);
+      w.fake.screens.set(block, "● Done.\n❯ wait, I am typing here\n");
+    };
+    const moved = await waitAndMove(w.rex, w.registry, { blockId: "block:work", requestId: queued.id, pollMs: 60, settleMs: 20, bootTimeoutMs: 8000, env: w.env });
+    assert.equal(moved.told, false);
+    const kept = /The text is kept in (\S+)$/.exec(moved.toldNote!)?.[1];
+    assert.ok(kept, moved.toldNote);
+    assert.equal(readFileSync(kept!, "utf8"), "Go on with the webhook tests.");
+    assert.match(String(readMoveStatus("block:work", w.env)!.note), /The text is kept in /);
+  });
+
+  await t.test("a tab asked for by its title after a move is the tab the conversation is in", async () => {
+    const w = await world();
+    await w.move();
+    const { discoverAgents, resolveTargetPeer } = await import("../src/core/discovery.js");
+    const look = () => discoverAgents(w.rex, w.registry, { sessionId: "all", allowCrossRepo: true, includeSelf: true, env: w.env });
+    // The new tab is titled "Billing fix (personal)". The old one still says "Billing fix".
+    w.fake.windows.push({ window_id: "window:new1", label: "Billing fix (personal)" } as RexWindowSummary);
+    assert.equal(resolveTargetPeer(look(), w.registry, "Billing fix").blockId, "block:new1");
+    const { closeLeasedPanes } = await import("../src/core/spawn.js");
+    await closeLeasedPanes(w.rex, { blockIds: ["block:new1"], registry: w.registry, env: w.env });
+    assert.throws(() => resolveTargetPeer(look(), w.registry, "Billing fix"), /The conversation of "Billing fix" moved to block:new1 on "personal", and that tab is closed or out of reach\. The pane it came from is block:work/);
+  });
+
+  await t.test("the conversation Codex resumed is found whatever options stand before its id", async () => {
+    const w = await codexWorld();
+    w.fake.resumes.set("block:work", [{ program: "codex", rule: "codex", command: ["codex", "resume", "-m", "astra", "99999999-2222-4333-8444-555555555555"], owner: { pid: process.pid } }] as RexResumeRecord[]);
+    await assert.rejects(w.move(), /reports another now/);
+  });
+
+  await t.test("an editor with an agent built in is where a person types, and the commands take only what they know", async () => {
+    const { isAgent } = await import("../src/core/ancestry.js");
+    assert.equal(isAgent(["antigravity", "--type=ptyHost"]), false);
+    assert.equal(isAgent(["node", "/opt/antigravity/resources/app/out/bootstrap-fork.js"]), false);
+    assert.equal(isAgent(["agy", "--model", "x"]), true);
+    const dir = mkdtempSync(join(tmpdir(), "rex-agents-move-cli3-"));
+    made.push(dir);
+    const env = { PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: join(dir, ".config"), XDG_DATA_HOME: join(dir, ".data"), REX_AGENTS_STATE_DIR: join(dir, "state") };
+    const cli = join(process.cwd(), "dist", "src", "cli.js");
+    const run = (args: string[]) => spawnSync(process.execPath, [cli, "account", ...args], { encoding: "utf8", env });
+    // The word is for the account on every harness: an option that reads as if it narrowed that is refused.
+    assert.match(run(["takeover", "personal", "on", "--harness", "claude"]).stderr, /account takeover doesn't take --harness: the word is for the account on every harness it has\. Nothing was changed/);
+    assert.match(run(["move", "--self", "personal", "--then", "x", "--then-file", "/nonexistent"]).stderr, /Give what to go on with once: --then TEXT or --then-file FILE, not both/);
+  });
+});
