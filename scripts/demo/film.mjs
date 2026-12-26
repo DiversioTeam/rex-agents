@@ -12,7 +12,10 @@ const LATER = ESC + "[38;2;110;124;148m";
 const RESET = ESC + "[0m";
 
 /** IDs that rex-agents and Rex print. They are drawn as dots: there, and unread. */
-export const IDS = [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i, /\b[0-9a-f]{12,}\b/i];
+export const IDS = [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i, /\b[0-9a-f]{12,}\b/i,
+  // An address, wherever a tool prints one ("Copied to …" after a move). The check below still stops a take
+  // for one that was not drawn as dots whole.
+  /[\w.+-]+@[\w-]+\.[a-z]{2,}/i];
 
 /** What a clip may never show, whatever machine it is recorded on. The stage adds that machine's own words. */
 export const NEVER = [/[\w.+-]+@(?!example\.com\b)[\w-]+\.[a-z]{2,}/i, /\/(home|Users)\/[^\s/]+/, /\b(sk|pk|ghp|gho|xox[a-z])[-_][A-Za-z0-9_-]{12,}/];

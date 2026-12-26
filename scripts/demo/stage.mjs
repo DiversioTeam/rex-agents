@@ -52,7 +52,7 @@ const ANSWERED = { hasCompletedOnboarding: true, theme: "dark", hasSeenAutoDefau
 
 const HERE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src", "cli.js"), second = {} }) {
+async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src", "cli.js"), first = {}, second = {} }) {
   const real = homedir();
   const home = base;
   const bin = join(base, ".bin");
@@ -78,7 +78,11 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
     chmodSync(to, 0o600);
     signIns.push({ from, to });
   };
-  signIn(join(real, ".claude", ".credentials.json"), join(home, ".claude", ".credentials.json"), (held) => (held.claudeAiOauth?.expiresAt ?? 0) - Date.now());
+  // Claude Code's usual sign-in: the person's own, or the one the recording was given (`first.claude`, a
+  // folder with `.credentials.json` and `.claude.json`) when a clip needs a particular account to start on.
+  const usual = first.claude ? { held: join(first.claude, ".credentials.json"), account: join(first.claude, ".claude.json") }
+    : { held: join(real, ".claude", ".credentials.json"), account: join(real, ".claude.json") };
+  signIn(usual.held, join(home, ".claude", ".credentials.json"), (held) => (held.claudeAiOauth?.expiresAt ?? 0) - Date.now());
   signIn(join(real, ".codex", "auth.json"), join(home, ".codex", "auth.json"), () => null);
   // Who an account is: its names, its address and its numbers. Not its role or its kind of plan.
   const who = (file, what) => {
@@ -91,7 +95,7 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
       return undefined;
     }
   };
-  const mine = who(join(real, ".claude.json"), "the Claude account");
+  const mine = who(usual.account, "the Claude account");
 
   cpSync(join(root, "examples", fixture), repo, { recursive: true });
   const git = (...args) => execFileSync("git", ["-c", "user.name=demo", "-c", "user.email=demo@example.com", ...args], { cwd: repo, stdio: "ignore" });
@@ -240,7 +244,14 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
       for (const { from, to } of signIns) {
         if (existsSync(to) && readFileSync(to, "utf8") !== readFileSync(from, "utf8")) kept.push(`the sign-in copied from ${from.replace(real, "~")} changed while recording: sign in to that tool again if it asks`);
       }
+      // A move leaves a waiter behind that writes how it went when it ends, which can be after its pane is
+      // gone. The folder is taken away again until nothing brings it back.
+      const moved = existsSync(join(state, "moves"));
       rmSync(base, { recursive: true, force: true });
+      for (let i = 0; moved && i < 12; i++) {
+        execFileSync("sleep", ["0.5"]);
+        if (existsSync(base)) rmSync(base, { recursive: true, force: true });
+      }
       return kept;
     },
   };

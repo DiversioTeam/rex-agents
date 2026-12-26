@@ -1,34 +1,35 @@
 // Clip 4: one account is nearly used up. The person says so, Claude Code moves its own conversation to the
-// other account, and it goes on there in a new tab. Two real sign-ins, one real conversation.
+// other account, and it goes on there in a new tab. Two real sign-ins, one real conversation. Record it
+// starting on the account that has little left (--first-claude), so what the tools say fits the story.
 import { setTimeout as delay } from "node:timers/promises";
 import { Film } from "../film.mjs";
 
 export const name = "move";
 export const fixture = "payments-api";
-export const says = "This account is nearly used up. Move us to my work account and remind me there where we were.";
+export const says = "This account is nearly used up. Move us to my personal account and remind me there where we were.";
 
-const COPIED = /(?<=Copied to )\S+/;
+// How much of a plan is used is the account's own business. Claude Code says it when little is left.
+const USED = /(?<=You've used )\d+(?=%)/;
 
 export async function record(stage) {
   // Before the camera runs, as a person set their machine up once: two named accounts, and their word, typed
   // at a terminal, that agents may move their own work to the second.
-  stage.rexAgents("account", "add", "personal", "--usual", "--label", "Personal");
-  stage.account("work", "Work");
+  stage.rexAgents("account", "add", "work", "--usual", "--label", "Work");
+  stage.account("personal", "Personal");
   const terminal = stage.shell();
   await delay(800);
-  stage.send(terminal.block, "rex-agents account takeover work on");
+  stage.send(terminal.block, "rex-agents account takeover personal on");
   stage.key(terminal.block, "enter");
   await stage.until(terminal.block, (text) => /Type the account's name/.test(text), { what: "the question about taking over" });
-  stage.send(terminal.block, "work");
+  stage.send(terminal.block, "personal");
   stage.key(terminal.block, "enter");
   await stage.until(terminal.block, (text) => /may now move their own work/.test(text), { what: "take-over to be allowed" });
 
   const dev = await stage.agent("claude", "@dev", ["--model", "sonnet"]);
   const film = new Film(stage, {
-    panes: [{ block: dev.block, title: "Claude Code", note: "personal account" }, { title: "Claude Code", note: "work account" }],
-    steps: ["you ask", "Claude moves itself", "a new tab, on work", "it goes on there"],
-    // Claude Code says in the new tab whose account the conversation was copied to. The address is dots.
-    dots: [COPIED],
+    panes: [{ block: dev.block, title: "Claude Code", note: "work account" }, { title: "Claude Code", note: "personal account" }],
+    steps: ["you ask", "Claude moves itself", "a new tab, on personal", "it goes on there"],
+    dots: [USED],
   });
   await stage.said(dev.block, "Show me the retry loop in src/charge.js, nothing else.");
   await stage.said(dev.block, "Run the tests and tell me in two lines what fails.");
@@ -63,7 +64,7 @@ export async function record(stage) {
       const shown = stage.capture(other.blockId, "text").split("\n").slice(-film.panes[1].rows).join("\n");
       // Not its greeting, and not the question Claude Code asks about a conversation from another account,
       // which names the account and which rex-agents answers ("copy and continue").
-      if (shown.trim() && !/Claude Code v\d|Welcome back|belongs to another account|Logged in as/.test(shown) && stage.struck(shown.replace(new RegExp(COPIED.source, "g"), "")) === shown.replace(new RegExp(COPIED.source, "g"), "")) moved = other.blockId;
+      if (shown.trim() && !/Claude Code v\d|Welcome back|belongs to another account|Logged in as/.test(shown) && stage.struck(shown.replace(/Copied to\s+\S+/g, "")) === shown.replace(/Copied to\s+\S+/g, "")) moved = other.blockId;
     }
     film.show(1, moved);
     film.at(3, 1);

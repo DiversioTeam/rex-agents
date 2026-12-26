@@ -1,6 +1,7 @@
-// node scripts/demo/record.mjs CLIP [--out DIR] [--cli FILE] [--second-claude FOLDER]: records one clip with
-// real agents. FOLDER holds a second Claude sign-in (`.credentials.json`, `.claude.json`) for the clip that
-// moves a conversation to another account.
+// node scripts/demo/record.mjs CLIP [--out DIR] [--cli FILE] [--first-claude FOLDER] [--second-claude FOLDER]
+// records one clip with real agents. A FOLDER holds a Claude sign-in (`.credentials.json`, `.claude.json`):
+// the second is for the clip that moves a conversation to another account, the first for starting on another
+// sign-in than your usual one.
 // Run `pnpm build` first. Needs Rex, agg and DejaVu Sans Mono, and Claude Code and Codex signed in.
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
@@ -13,8 +14,8 @@ const clip = await import(`./clips/${args[0]}.mjs`);
 const out = resolve(option("--out", "docs/assets"));
 mkdirSync(out, { recursive: true });
 
-const second = option("--second-claude");
-const stage = await openStage({ fixture: clip.fixture, cli: resolve(option("--cli", "dist/src/cli.js")), second: second ? { claude: resolve(second) } : {} });
+const folder = (flag) => (option(flag) ? { claude: resolve(option(flag)) } : {});
+const stage = await openStage({ fixture: clip.fixture, cli: resolve(option("--cli", "dist/src/cli.js")), first: folder("--first-claude"), second: folder("--second-claude") });
 let film;
 let failed;
 try {
@@ -22,6 +23,36 @@ try {
 } catch (error) {
   failed = error;
 } finally {
+  if (process.env.DEMO_KEEP) {
+    // For finding out why a take went as it did: the commands the agents ran and how each ended. Never the
+    // conversations themselves, and nothing is kept unless this is asked for.
+    const { readdirSync, readFileSync, writeFileSync } = await import("node:fs");
+    const ran = [];
+    const walk = (dir) => {
+      for (const one of readdirSync(dir, { withFileTypes: true })) {
+        if (one.isDirectory()) walk(join(dir, one.name));
+        else if (one.name.endsWith(".jsonl")) {
+          for (const line of readFileSync(join(dir, one.name), "utf8").split("\n").filter(Boolean)) {
+            try {
+              const row = JSON.parse(line);
+              for (const part of [row.message?.content].flat().filter((x) => x && typeof x === "object")) {
+                if (part.type === "tool_use" && part.name === "Bash") ran.push(`$ ${part.input?.command}`);
+                if (part.type === "tool_result") ran.push(`${part.is_error ? "FAILED" : "ok"}: ${stage.struck(JSON.stringify(part.content)).slice(0, 600)}`);
+              }
+            } catch {
+              // Not a row of a conversation.
+            }
+          }
+        }
+      }
+    };
+    try {
+      walk(join(stage.home, ".claude", "projects"));
+    } catch {
+      // No conversation was written.
+    }
+    writeFileSync(join(process.env.DEMO_KEEP, "ran.txt"), ran.join("\n") + "\n");
+  }
   for (const note of stage.close()) console.error(`Note: ${note}.`);
 }
 if (failed) {
