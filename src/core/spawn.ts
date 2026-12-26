@@ -29,12 +29,14 @@ import {
   type PaneLease,
 } from "../rex/state.js";
 import { isWithinRepoScope, resolveRepoScope, safeRealpath } from "../security/policy.js";
-import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
+import { frameUntrustedPeerOutput, redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
 import { askPeer, assertMayAsk, type AskOutcome } from "./ask.js";
 
 export interface SpawnOptions {
   harness: string;
   cwd?: string;
+  /** The folder on another machine was looked up already, by a caller that opens several panes there. */
+  cwdLookedUp?: boolean;
   alias?: string;
   placement?:
     | { kind: "window"; name?: string; sessionId?: string }
@@ -188,12 +190,49 @@ async function getRemoteStart(
   if (preferredName.startsWith("/") && !hasDisallowedControlChar(preferredName)) {
     return [preferredName];
   }
-  const found = rex instanceof CliRexClient ? await findHarnessOnHost(server, hostId, adapter.id, rex.binaryPath, env) : undefined;
-  if (found) return found;
-  throw new Error(
-    `${adapter.displayName} wasn't found on "${server}", or looking took too long. Nothing was started. ` +
-      `See \`rex-agents hosts ${server}\`. If it is installed there, set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
-  );
+  const found = rex instanceof CliRexClient ? await findHarnessOnHost(server, hostId, adapter.id, rex.binaryPath, env) : { problem: "nothing here can look there" };
+  if (found.start) return found.start;
+  const where = `set ${envKey}=/abs/path/to/${basename(preferredName)}`;
+  // Not installed and not seen are two things to do: install it, or try again.
+  throw new Error(found.notInstalled
+    ? `${adapter.displayName} isn't installed on "${server}", where programs are looked for. Nothing was started. ` +
+      `See \`rex-agents hosts ${server}\`. If it is somewhere else there, ${where}.`
+    : `${adapter.displayName} could not be looked for on "${server}": ${sanitizeSingleLine(found.problem ?? "it took too long to look around", 160)}. Nothing was started. ` +
+      `Try again, or see \`rex-agents hosts ${server}\`. If you know where it is there, ${where}.`);
+}
+
+/**
+ * Where a folder on another machine really is. A link would look like another folder than the one the harness
+ * reports, and a missing one makes Rex start it elsewhere: that is refused. When nothing there could look, the
+ * folder stays as it was asked for.
+ */
+export async function folderOnHost(rex: RexClient, folder: string, env: NodeJS.ProcessEnv): Promise<string> {
+  if (folder === "." || !(rex instanceof CliRexClient)) return folder;
+  const found = await findFolderOnHost(rex.server!, folder, rex.binaryPath, env);
+  if (found === null) throw new Error(`There is no folder "${folder}" on "${rex.server}" that can be opened. Nothing was started.`);
+  return found ?? folder;
+}
+
+const shellWord = (arg: string) => /^[a-zA-Z0-9:_.@-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'";
+
+/** The command that closes a pane this caller opened, also one that waits for a person. */
+export function closeCommandFor(blockId: string, server?: string): string {
+  return "rex-agents close " + shellWord(blockId) + " --include-needs-human" + (server ? " --host " + shellWord(server) : "");
+}
+
+/**
+ * The command that asks a pane that was just opened its next question. On this machine its name is enough, or
+ * its ID when it has none; from another repository that takes --allow-cross-repo. On another machine the pane
+ * is named by its ID and the lease it was opened with, because folders there can't be compared with this one.
+ */
+export function askNextCommand(opened: { blockId: string; alias?: string; server?: string; lease: { leaseId: string; cwd: string } },
+  onAnotherMachine: boolean, here = process.cwd()): string {
+  const question = ' "your question"';
+  if (onAnotherMachine) {
+    return "rex-agents ask " + shellWord(opened.blockId) + " --host " + shellWord(opened.server ?? "") + " --lease-id " + shellWord(opened.lease.leaseId) + question;
+  }
+  const outside = !isWithinRepoScope(resolveRepoScope(here), resolveRepoScope(opened.lease.cwd), { allowCrossRepo: false, allowSiblingWorktrees: false });
+  return "rex-agents ask " + shellWord(opened.alias ? `@${opened.alias}` : opened.blockId) + (outside ? " --allow-cross-repo" : "") + question;
 }
 
 export interface OpenedPeerPane {
@@ -274,12 +313,7 @@ export async function openPeerPaneInRex(
       );
     }
     targetCwd = rawRemoteCwd || ".";
-    if (targetCwd !== "." && rex instanceof CliRexClient) {
-      // A link would look like another folder than the one the harness reports, and a missing one makes Rex start it elsewhere.
-      const folder = await findFolderOnHost(rex.server!, targetCwd, rex.binaryPath, env);
-      if (folder === null) throw new Error(`There is no folder "${targetCwd}" on "${rex.server}" that can be opened. Nothing was started.`);
-      targetCwd = folder ?? targetCwd;
-    }
+    if (!opts.cwdLookedUp) targetCwd = await folderOnHost(rex, targetCwd, env);
   } else {
     targetCwd = safeRealpath(opts.cwd || process.cwd());
     assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
@@ -496,9 +530,7 @@ export async function waitForOpenedPeerPane(
   const SCREEN_DIALOG_CONFIRM_TICKS = 2;
   const DROPPED_TO_SHELL_CONFIRM_TICKS = 4;
 
-  const quote = (arg: string) => /^[a-zA-Z0-9:_.-]+$/.test(arg) ? arg : "'" + arg.replaceAll("'", "'\\''") + "'";
-  const host = rex.server ? " --host " + quote(rex.server) : "";
-  const cleanup = " To close this lease, run rex-agents close " + quote(blockId) + " --include-needs-human" + host + ".";
+  const cleanup = " To close this lease, run " + closeCommandFor(blockId, rex.server) + ".";
   const dialogHint = cleanup + (adapter.buildHeadlessExec && !isEffectivelyRemote
     ? " For a separate unattended read-only question, try rex-agents ask new:" + adapter.id +
       " --headless --read-only 'Summarize the project structure'."
@@ -589,8 +621,10 @@ export async function waitForOpenedPeerPane(
       const readyByScreen =
         (adapter.capabilities.osc7501Support === "none" ||
           (adapter.capabilities.screenWhenNoStatus === true && !statusRecords.length)) && classified.state === "ready";
-      // A harness can report idle a moment before it draws its editor.
+      // A harness can report idle a moment before it draws its editor. One that goes back to work in between
+      // has not begun to draw: the wait starts again at its next idle report.
       if (readyByOsc) idleSince ??= Date.now();
+      else idleSince = undefined;
       const patience = classified.state === "unknown" ? (opts.willAsk || opts.initialPrompt ? 20_000 : 3_000) : adapter.editorDrawn?.(screen) === false ? 3_000 : 0;
       const notDrawnYet = idleSince !== undefined && Date.now() < Math.min(idleSince + patience, bootDeadline - 1_000);
       if ((readyByOsc || readyByScreen) && !notDrawnYet) {

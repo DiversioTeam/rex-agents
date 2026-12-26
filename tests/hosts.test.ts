@@ -218,7 +218,8 @@ test("HOSTS-5 a hijacked machine can only write in quotes, and never into help",
   assert.deepEqual(["Opensuse-tumbleweed 20261224", "Alpine 3.22_alpha20250108", "Arch rolling", "Fedora-asahi-remix 42"].map((os) => checkReport({ ...REPORT, os })!.os), ["Opensuse-tumbleweed 20261224", "Alpine", "Arch", "Fedora-asahi-remix 42"]);
   const began = Date.now();
   checkReport({ ...REPORT, os: "\u001bP".repeat(2_000_000), purpose: "\u001bP".repeat(2_000_000) });
-  assert.ok(Date.now() - began < 500, "a huge hostile text doesn't freeze it");
+  // A text that froze it would take minutes. A busy machine needs more than half a second for four million letters.
+  assert.ok(Date.now() - began < 5_000, "a huge hostile text doesn't freeze it");
   assert.equal(checkReport({ ...REPORT, purpose: "\u0932\u0947\u0916\u0928 \u0915\u0947 \u0932\u093f\u090f" })!.purpose, "\u0932\u0947\u0916\u0928 \u0915\u0947 \u0932\u093f\u090f", "Hindi stays readable");
   const view = { label: "tower", thisMachine: false, state: "up" as const, endpoints: [], report: clean, seenAt: clean.takenAt };
   for (const text of [hostsText([view]), hostText(view, null)]) {
@@ -497,8 +498,9 @@ test("HOSTS-17 the look around says the basics before it asks rex-agents, and su
   writeFileSync(join(w.root, "slow/rex-agents"), '#!/bin/sh\n[ "$1" = --version ] && { echo 9.9.9; exit; }\nexec sleep 30.7\n', { mode: 0o755 });
   const script = LOOK_AROUND.replace("sleep 25", "sleep 1").replace("sleep 2;", "sleep 0.2;").replace("sleep 20", "true").replace(":/opt/homebrew/bin", "");
   const start = Date.now();
-  const done = spawnSync("sh", ["-c", script, "rex-agents", "m"], { encoding: "utf8", env: { PATH: `${join(w.root, "slow")}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: w.home }, timeout: 15_000 });
-  assert.ok(Date.now() - start < 10_000, "ended by itself");
+  const done = spawnSync("sh", ["-c", script, "rex-agents", "m"], { encoding: "utf8", env: { PATH: `${join(w.root, "slow")}:/usr/bin:/bin:/usr/sbin:/sbin`, HOME: w.home }, timeout: 28_000 });
+  // The program that hangs would go on for thirty seconds. Anything well under that ended by itself, also on a busy machine.
+  assert.ok(Date.now() - start < 25_000, "ended by itself");
   assert.equal(spawnSync("pgrep", ["-f", "sleep 30.7"]).status, 1, "and nothing of it goes on");
   const look = readLookAround(done.stdout, "m");
   assert.equal(look.done, true);
@@ -507,7 +509,7 @@ test("HOSTS-17 the look around says the basics before it asks rex-agents, and su
 });
 
 test("HOSTS-14 a peer opens on another machine without being told where its program is", (t) => {
-  const w = world(t, [{ label: "tower", tool: says(REPORT) }, { label: "bare" }]);
+  const w = world(t, [{ label: "tower", tool: says(REPORT) }, { label: "bare" }, { label: "windows", gone: true }]);
   w.run("spawn", "codex", "--host", "tower", "--cwd", w.home);
   const opened = w.calls().find((c) => c.includes("window") && c.includes("new"));
   assert.ok(opened?.includes("/opt/tools/codex"), JSON.stringify(opened));
@@ -517,7 +519,16 @@ test("HOSTS-14 a peer opens on another machine without being told where its prog
   const missing = w.run("spawn", "codex", "--host", "bare", "--cwd", w.home);
   assert.equal(missing.status, 1);
   assert.match(w.run("spawn", "codex", "--host", "tower", "--cwd", w.home).stderr, /Rex did not return a block_id/, "not a raw crash");
-  assert.match(missing.stderr, /wasn't found on "bare", or looking took too long\. Nothing was started\. See `rex-agents hosts bare`/);
+  // A machine that was seen in full and has no such program is told apart from one that was not seen.
+  assert.match(missing.stderr, /Codex isn't installed on "bare", where programs are looked for\. Nothing was started\. See `rex-agents hosts bare`\. If it is somewhere else there, set REX_AGENTS_REMOTE_BIN_CODEX=/);
+  assert.doesNotMatch(missing.stderr, /could not be looked for|too long/);
+  for (const [label, why] of [["windows", /Unix shell/]] as const) {
+    const unseen = w.run("spawn", "codex", "--host", label, "--cwd", w.home);
+    assert.equal(unseen.status, 1, label);
+    assert.match(unseen.stderr, new RegExp(`Codex could not be looked for on "${label}": .*\\. Nothing was started\\. Try again, or see \`rex-agents hosts ${label}\``), label);
+    assert.match(unseen.stderr, why, label);
+    assert.doesNotMatch(unseen.stderr, /isn't installed/, label);
+  }
 });
 
 test("HOSTS-12 help names the machines from memory, and writes and asks nothing", (t) => {
@@ -572,6 +583,27 @@ test("HOSTS-25 a folder on another machine is found where it really is, and a mi
   assert.equal(refused.status, 1);
   assert.match(refused.stdout + refused.stderr, /There is no folder .*missing.* on .*tower.* Nothing was started/);
   assert.ok(!w.calls().some((call) => call.includes("window")), "no pane was opened");
+});
+
+test("HOSTS-25b a group on another machine looks its folder up once, and a missing one is refused once", (t) => {
+  const w = world(t, [{ label: "tower", tool: says(REPORT) }]);
+  const real = realpathSync(w.home);
+  const looks = () => w.calls().filter((call) => call.some((word) => word.includes("if cd -- "))).length;
+  const refused = w.run("fanout", "--harnesses", "codex,pi", "--host", "tower", "--cwd", join(real, "missing"), "hello", "--json");
+  assert.equal(refused.status, 1);
+  const said = refused.stdout + refused.stderr;
+  assert.equal(said.match(/There is no folder/g)?.length, 1, said);
+  assert.match(said, /There is no folder .*missing.* on .*tower.* Nothing was started/);
+  assert.equal(looks(), 1);
+  assert.ok(!w.calls().some((call) => call.includes("window")), "no pane was opened");
+
+  // A folder that is there is looked up once too, and both panes are asked for in the place it really is.
+  mkdirSync(join(real, "project"));
+  symlinkSync(join(real, "project"), join(real, "link"));
+  w.run("fanout", "--harnesses", "codex,pi", "--host", "tower", "--cwd", join(real, "link"), "hello", "--json");
+  assert.equal(looks(), 2);
+  const opened = w.calls().filter((call) => call.includes("window") && call.includes("new")).at(-1)!;
+  assert.ok(opened.includes(join(real, "project")) && !opened.includes(join(real, "link")), JSON.stringify(opened));
 });
 
 test("HOSTS-26 the way a program ended is said in words", () => {

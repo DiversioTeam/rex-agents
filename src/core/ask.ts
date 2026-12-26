@@ -540,6 +540,9 @@ export async function askPeer(
     siblingAlias: parent ? undefined : alias,
     namedBlock: opts.target,
     pinnedLease: pinId ? { blockId: opts.target, leaseId: pinId } : undefined,
+    // A second question to a pane rex-agents opened here, where this machine hides its folder, needs no lease typed.
+    // Not for a follow-up inside somebody else's request: that stays inside what the request was given.
+    ownNamedLease: !pinId && !parent && !opts.allowCrossRepo,
     includeSelf: true,
     resolveScreenUuid: true,
     env,
@@ -686,7 +689,9 @@ export async function askPeer(
         isForeignHost: isEffectivelyRemote,
         cwdFilter: opts.cwdFilter,
         allowCrossRepo: opts.allowCrossRepo,
-        pin: pinId ? { leaseId: pinId, instanceId: discovery.serverInstanceId, onlyIfHidden: !opts.leaseId } : undefined,
+        pin: pinId ? { leaseId: pinId, instanceId: discovery.serverInstanceId, onlyIfHidden: !opts.leaseId }
+          // The lease that stood in for a pin is checked as one that was typed: the program, its start and the folder.
+          : peer.ownLeasePin ? { leaseId: peer.ownLeasePin, instanceId: discovery.serverInstanceId, onlyIfHidden: false } : undefined,
         sibling: !parent && !opts.allowCrossRepo && !isEffectivelyRemote && !peer.withinCallerRepo && peer.withinCallerWorktrees
           ? { alias, instanceId: discovery.serverInstanceId } : undefined,
         callerRepo: parentRepo ?? discovery.callerRepo,
@@ -1129,6 +1134,9 @@ async function pollWithStatusWatch(
   const sentAt = Date.now();
   let sawWorkingTransition = false;
   let sawRequestInTranscript = false;
+  // One look for the conversation that does not wait its turn, before an answer is taken from the screen.
+  let lookNow = false;
+  let lookedAtTheEnd = false;
   let restingStreak = 0;
 
   // Give the target PTY 350ms to ingest the paste and transition OSC 7501 to `working`.
@@ -1488,6 +1496,8 @@ async function pollWithStatusWatch(
             {
               // From the folder the running program itself uses, as discovery does.
               env: processFolderEnv(adapter.id, detected.harnessPid, opts.env ?? process.env),
+              // When it was made, not when this wait began: a wait can be picked up long after the answer.
+              request: { id: record.requestId, sentAtMs: Date.parse(record.createdAt) || sentAt, atOnce: lookNow },
               captureScreen: () => {
                 try {
                   return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });
@@ -1526,12 +1536,16 @@ async function pollWithStatusWatch(
       if (txState.matchedRequestTurnSeen) {
         sawRequestInTranscript = true;
         // Request nonce match promotes transcript confidence to `exact` and self-registers this pane!
-        if (txConfidence !== "exact" && proc.foreground?.pid) {
+        // The harness itself is registered, not what it happens to run in front: a tool it started is gone in a
+        // moment, and a registration under its number with it. Once is enough: the record keeps what was found.
+        const harnessPid = record.targetPid || proc.foreground?.pid;
+        if (txConfidence !== "exact" && harnessPid) {
           txConfidence = "exact";
+          record = await saveRequestRecordAtomic({ ...record, transcriptConfidence: "exact" }, opts.env);
           registerPaneSession(
             {
               blockId: record.targetBlockId,
-              pid: proc.foreground.pid,
+              pid: harnessPid,
               harness: record.targetHarness,
               sessionId: record.transcriptSessionId ?? txPath,
               transcriptPath: txPath,
@@ -1576,6 +1590,15 @@ async function pollWithStatusWatch(
 
     const framed = !sawRequestInTranscript && recoverLocalScreenReply(rex, proc, record);
     if (framed && framed.kind === "completed") {
+      // The answer is on the screen. A quick one can be there before the conversation was looked for a second
+      // time: look once more, now, before the screen is taken for it. With the conversation found, the answer
+      // is read from there, and the pane is known for the next `peek`.
+      // Not with the wait all but over: then the answer on the screen is the one there is time for.
+      if (!lookedAtTheEnd && deadline - Date.now() > 1000 && adapter.capabilities.structuredTranscript !== "none" && (!txPath || !existsSync(txPath))) {
+        lookedAtTheEnd = true;
+        lookNow = true;
+        continue;
+      }
       record = await saveRequestRecordAtomic({
         ...record, status: "completed", fidelity: framed.fidelity, replyMarkdown: framed.replyMarkdown,
       }, opts.env);

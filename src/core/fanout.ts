@@ -10,8 +10,10 @@ import { askPeer, assertMayAsk } from "./ask.js";
 import {
   assertWithinLaunchScope,
   checkedWriteDir,
+  closeCommandFor,
   closeLeasedPanes,
   firstQuestionScope,
+  folderOnHost,
   formatSanitizedError,
   openPeerPaneInRex,
   runHeadlessPeer,
@@ -59,6 +61,8 @@ export interface FanoutPeerOutcome {
   replyMarkdown: string;
   framedReply: string;
   error?: string;
+  /** For a peer that did not finish and whose pane was left open: the command that closes it. */
+  closeCommand?: string;
 }
 
 export interface FanoutResult {
@@ -243,6 +247,8 @@ export async function fanoutPeers(
   }
 
   assertMayAsk(env);
+  // One look for all of them: every pane opens in the same folder there, and a missing one is refused once.
+  if (isEffectivelyRemote) targetCwd = await folderOnHost(rex, targetCwd, env);
   const launchAdvisory = permissionProfile === "default" && opts.harnesses.length >= 2
     ? "Interactive write-capable fanout may pause on a permission prompt. Inspect the panes for pending requests."
     : undefined;
@@ -313,6 +319,7 @@ export async function fanoutPeers(
         focus: false,
         allowCrossRepo: opts.allowCrossRepo,
         willAsk: true,
+        cwdLookedUp: isEffectivelyRemote,
         env,
       };
       const opened = await openPeerPaneInRex(rex, registry, spawnOpts);
@@ -479,6 +486,14 @@ export async function fanoutPeers(
         cleanupWarning = `Cleanup failed (panes retained): ${formatWorkerError(err, opts.redact !== false)}`;
       }
     }
+  }
+
+  // A pane that is left open after a question that did not finish is closed by its owner. Say with what.
+  const left = new Set(keptPanes);
+  for (const r of results) {
+    if (r.ok || !r.blockId || !left.has(r.blockId)) continue;
+    r.closeCommand = closeCommandFor(r.blockId, rex.server);
+    if (r.error && !r.error.includes("rex-agents close ")) r.error = `${r.error.replace(/\s+$/, "")} Its pane is still open. To close it, run ${r.closeCommand}.`;
   }
 
   const hadStartupDialogFailure = results.some(

@@ -37,7 +37,7 @@ import { forAgents, readHosts, UnknownHostError } from "./core/hosts.js";
 import { currentProject, describeMachine, localAgents, readThisMachine, readThisMachineApart } from "./core/machine.js";
 import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
-import { closeLeasedPanes, formatSanitizedError, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
+import { askNextCommand, closeLeasedPanes, formatSanitizedError, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
 import { buildMcpClientConfigSnippet, runMcpStdioServer } from "./mcp/server.js";
 import { CliRexClient, isRexClientSameAsLocal, RexSandboxError } from "./rex/client.js";
 import {
@@ -1109,7 +1109,8 @@ async function main(): Promise<void> {
         }
         if (res.hiddenDirectory?.length) {
           const names = res.hiddenDirectory.map((p) => `${p.harness}${"host" in p && p.host ? ` on ${sanitizeSingleLine(String(p.host), 60)}` : ""}${p.leaseId ? ` (yours, ${p.blockId})` : ""}`);
-          console.error(`Left out, because the folder can't be seen: ${names.join(", ")}. To see them, ${flags.booleans.has("--allow-cross-repo") ? "leave out --cwd" : "pass --allow-cross-repo and no --cwd"}.`);
+          const reachable = res.hiddenDirectory.some((p) => "byName" in p && p.byName) ? " One that is yours can be asked or read by its ID or its name as it is." : "";
+          console.error(`Left out, because the folder can't be seen: ${names.join(", ")}. To see them, ${flags.booleans.has("--allow-cross-repo") ? "leave out --cwd" : "pass --allow-cross-repo and no --cwd"}.${reachable}`);
         }
         if ("hostWarnings" in res) for (const { host, warning } of res.hostWarnings) console.error(`Warning: ${host}: ${warning}`);
         if ("hostErrors" in res && res.hostErrors.length > 0) {
@@ -1384,8 +1385,10 @@ async function main(): Promise<void> {
         waitReplyMs: parseSecondsToMs(flags.values.get("--wait"), 240_000),
       });
 
+      // How to ask it again, unless this launch already failed to ask it.
+      const askNext = askNextCommand(res, Boolean(res.server) && !isSameLocal);
       if (jsonOut) {
-        console.log(JSON.stringify(res, null, 2));
+        console.log(JSON.stringify({ ...res, askNext }, null, 2));
       } else {
         const aliasInfo = res.alias ? `, alias=@${res.alias}` : "";
         const hostInfo = res.server ? `, host=${res.server}` : "";
@@ -1398,6 +1401,7 @@ async function main(): Promise<void> {
         if (res.initialAskOutcome?.framedReply) {
           console.log(res.initialAskOutcome.framedReply);
         }
+        console.log(`Ask it next: ${askNext}`);
       }
       const initial = res.initialAskOutcome;
       if (initial && ["failed", "blocked", "timed_out"].includes(initial.status)) {
@@ -1467,6 +1471,7 @@ async function main(): Promise<void> {
             console.log(r.framedReply);
           } else {
             console.log(`ERROR: ${r.error ?? "failed"}${sessionHint(r.sessionId)}`);
+            if (r.closeCommand && !r.error?.includes(r.closeCommand)) console.log(`Its pane is still open. To close it, run ${r.closeCommand}.`);
           }
         }
       }
