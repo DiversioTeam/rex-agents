@@ -89,6 +89,62 @@ export function findRolloutByThreadId(threadId: string, env?: NodeJS.ProcessEnv)
   return undefined;
 }
 
+const lastRequestScan = new Map<string, number>();
+
+/**
+ * The conversation that holds this request, where nothing else says which one a pane writes: on Linux Codex
+ * hides its open files, takes no conversation id on its command line and prints none. The request's own id is
+ * long and random, and only a file changed since it was sent is read. Two files that hold it name nothing.
+ */
+export function findRolloutByRequest(requestId: string, sinceMs: number, env?: NodeJS.ProcessEnv, now = Date.now()): string | undefined {
+  const root = getCodexSessionsDir(env);
+  if (!requestId || !existsSync(root)) return undefined;
+  // A long wait asks many times a second. The folder is walked at most once a second for one request.
+  const last = lastRequestScan.get(requestId);
+  if (last !== undefined && now - last < 1000) return undefined;
+  if (lastRequestScan.size > 200) lastRequestScan.clear();
+  lastRequestScan.set(requestId, now);
+  const found: string[] = [];
+  const walk = (dir: string, depth: number): void => {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const full = join(dir, name);
+      const st = statSync(full, { throwIfNoEntry: false });
+      if (!st) continue;
+      if (st.isDirectory()) {
+        if (depth < 3) walk(full, depth + 1);
+      } else if (name.startsWith("rollout-") && name.endsWith(".jsonl") && st.mtimeMs >= sinceMs - 2000) {
+        if (!isRootRolloutFile(full).isRoot) continue;
+        let text: string;
+        try {
+          text = readFileSync(full, "utf8");
+        } catch {
+          continue;
+        }
+        if (!text.includes(requestId)) continue;
+        const holds = text.split(/\r?\n/).some((line) => {
+          if (!line.includes(requestId)) return false;
+          try {
+            const rec = JSON.parse(line) as { type?: string; payload?: { type?: string; role?: string; content?: unknown } };
+            return rec.type === "response_item" && rec.payload?.type === "message" && rec.payload.role === "user" &&
+              matchesPeerRequestTurn(extractCodexMessageText(rec.payload.content), requestId);
+          } catch {
+            return false;
+          }
+        });
+        if (holds) found.push(full);
+      }
+    }
+  };
+  walk(root, 0);
+  return found.length === 1 ? found[0] : undefined;
+}
+
 function extractResumeUuidFromCommand(cmd?: readonly string[]): string | undefined {
   if (!cmd) return undefined;
   for (let i = 0; i < cmd.length; i++) {
@@ -280,6 +336,22 @@ export const codexAdapter: HarnessAdapter = {
         }
       } catch {
         // Ignore capture failure during passive discovery.
+      }
+    }
+
+    // 5. The one conversation that holds the request just sent to this pane. It is a finding, not a proof,
+    // until whoever asked reads the request back out of it.
+    if (opts?.request) {
+      const held = findRolloutByRequest(opts.request.id, opts.request.sentAtMs, opts.env);
+      if (held) {
+        return {
+          adapterId: "codex",
+          status: "ready",
+          confidence: "inferred",
+          evidence: "request_in_rollout",
+          sessionId: isRootRolloutFile(held).threadId,
+          path: held,
+        };
       }
     }
 

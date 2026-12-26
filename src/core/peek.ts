@@ -43,6 +43,8 @@ export function peekPeer(
 ): PeekResult {
   const discovery = discoverAgents(rex, registry, {
     namedBlock: opts.target,
+    // A pane this caller opened can be read where its machine hides its folder: the lease says where it was opened.
+    ownNamedLease: !opts.allowCrossRepo,
     sessionId: opts.sessionId ?? "all",
     cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,

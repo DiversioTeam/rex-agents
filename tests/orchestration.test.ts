@@ -1245,7 +1245,7 @@ test("Parent consultation binds recipient process, scope, depth and request line
   assert.equal(result.fidelity, "screen_advisory");
 });
 
-test("Hidden cwd requires an explicit local pin matching the exact lease and live process", async t => {
+test("A hidden folder is reached by the pane's own ID while its lease holds, and by a typed lease that matches", async t => {
   const { fake, registry, add, env } = mockConversation(t);
   const target = "block:hidden";
   add("codex", target, undefined);
@@ -1254,15 +1254,85 @@ test("Hidden cwd requires an explicit local pin matching the exact lease and liv
     sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: true }, opts.env);
   await updateLease(leaseId, { status: "active", blockId: target, spawnedPid: process.pid,
     spawnedStartSig: getProcessStartSignature(process.pid) }, opts.env);
-  await assert.rejects(askPeer(fake, registry, opts), /doesn't show the folder/);
+  const asked: string[] = [];
+  fake.onSubmit = (_block, text) => void asked.push(text);
+  // Its ID is enough: the lease says which folder it was opened in. A wrong lease, typed, is still wrong.
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
   await assert.rejects(askPeer(fake, registry, { ...opts, leaseId: "wrong" }), /doesn't show the folder/);
   await assert.rejects(askPeer(fake, registry, { ...opts, leaseId, allowCrossRepo: true }), /exact block/);
+  // Its kind is not its name: that could be any pane of that kind.
+  await assert.rejects(askPeer(fake, registry, { ...opts, target: "codex" }), /doesn't show the folder.*by that ID or by its name/);
   const pinned = { ...opts, leaseId };
   assert.equal((await askPeer(fake, registry, pinned)).status, "delivered");
+  assert.equal(asked.length, 2);
   fake.screens.set(target, "unrecognized editor");
   assert.equal((await askPeer(fake, registry, pinned)).status, "failed");
+  assert.equal((await askPeer(fake, registry, opts)).status, "failed");
   await updateLease(leaseId, { spawnedStartSig: "stale" }, opts.env);
   await assert.rejects(askPeer(fake, registry, pinned), /doesn't show the folder/);
+  await assert.rejects(askPeer(fake, registry, opts), /doesn't show the folder/);
+  assert.equal(asked.length, 2);
+});
+
+test("HIDDEN-9 a pane opened here is asked and read by its name where its folder is hidden, and only then", async t => {
+  const { setPaneAlias } = await import("../src/rex/state.js");
+  const { fake, registry, add, env } = mockConversation(t);
+  const e = env("block:caller");
+  const target = "block:mine";
+  add("codex", target, undefined);
+  const asked: string[] = [];
+  fake.onSubmit = (_block, text) => void asked.push(text);
+  const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false }, e);
+  const hold = { status: "active" as const, blockId: target, spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) };
+  await updateLease(lease.leaseId, hold, e);
+  await setPaneAlias({ alias: "reviewer", blockId: target, serverInstanceId: fake.who.instance_id, hostId: fake.who.host_id, harness: "codex" }, e);
+  const ask = (more = {}) => askPeer(fake, registry, { target: "@reviewer", prompt: "hello", noWait: true, env: e, ...more });
+
+  assert.equal((await ask()).status, "delivered", "by its name");
+  assert.equal((await ask({ target })).status, "delivered", "by its ID");
+  assert.equal(asked.length, 2);
+  // Reading it gets as far as the conversation: the folder no longer stands in the way.
+  const read = peekPeer(fake, registry, { target: "@reviewer", allowScreenFallback: true, env: e });
+  assert.deepEqual([read.blockId, read.cwd, read.fidelity], [target, process.cwd(), "screen_advisory"]);
+  assert.throws(() => peekPeer(fake, registry, { target: "@reviewer", env: e }), /Structured transcript is unavailable/);
+
+  // What the lease says about the folder is what scope is measured with.
+  const found = (opts = {}) => discoverAgents(fake, registry, { env: e, namedBlock: "@reviewer", ownNamedLease: true, ...opts });
+  assert.deepEqual(found().agents.map((a) => [a.blockId, a.cwd, a.ownLeasePin]), [[target, process.cwd(), lease.leaseId]]);
+  assert.deepEqual(found({ ownNamedLease: false }).agents, [], "only who asks for it by name");
+  assert.deepEqual(found({ namedBlock: undefined }).agents, [], "a list names nothing");
+  await updateLease(lease.leaseId, { cwd: tmpdir() }, e);
+  await assert.rejects(ask(), /@reviewer|doesn't show the folder|scope/, "opened for another folder");
+  assert.throws(() => peekPeer(fake, registry, { target, allowScreenFallback: true, env: e }));
+  await updateLease(lease.leaseId, { cwd: process.cwd() }, e);
+
+  // Another program in the pane, or a pane that is no longer leased, ends it.
+  await updateLease(lease.leaseId, { spawnedStartSig: "stale" }, e);
+  await assert.rejects(ask({ target }), /doesn't show the folder/);
+  await updateLease(lease.leaseId, hold, e);
+  assert.equal((await ask({ target })).status, "delivered");
+  await updateLease(lease.leaseId, { status: "released" }, e);
+  await assert.rejects(ask({ target }), /doesn't show the folder/);
+  await updateLease(lease.leaseId, hold, e);
+
+  // A folder that can be seen is believed before the lease, as it always was.
+  fake.processes.get(target)!.foreground!.cwd = process.cwd();
+  assert.equal(found().agents[0]?.ownLeasePin, undefined);
+  fake.processes.get(target)!.foreground!.cwd = tmpdir();
+  await assert.rejects(ask({ target }));
+  fake.processes.get(target)!.foreground!.cwd = undefined;
+
+  // Another machine keeps its own rule.
+  const far = mockConversation(t);
+  Object.assign(far.fake, { server: "box", who: { ...far.fake.who, block_id: undefined } });
+  const fe = far.env("block:caller");
+  far.add("codex", target, undefined);
+  const theirs = await createPreSpawnLease({ hostId: far.fake.who.host_id, serverInstanceId: far.fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: "/srv/project", ephemeral: false }, fe);
+  await updateLease(theirs.leaseId, hold, fe);
+  await assert.rejects(askPeer(far.fake, far.registry, { target, prompt: "hello", noWait: true, env: fe }), /doesn't show the folder.*--lease-id/);
+  assert.equal(asked.length, 3);
 });
 
 test("HIDDEN-1 a new agent whose directory the system hides still gets its first question, here and on another machine", async t => {
@@ -1281,11 +1351,16 @@ test("HIDDEN-1 a new agent whose directory the system hides still gets its first
     assert.equal(initialAskOutcome?.status, "delivered", server ?? "this machine");
     assert.equal(asked.length, 1);
 
-    // Nobody else's word is taken for that directory, and the refusal says what to do.
+    // Nobody else's word is taken for that directory, and the refusal says what to do. On this machine the
+    // pane's own ID says which lease is meant; on another one the lease is typed.
     const again = { target: "block:new1", prompt: "again", noWait: true, env: e, ...(server ? { cwdFilter: "/srv/project" } : {}) };
-    await assert.rejects(askPeer(fake, binary, again), new RegExp("doesn't show the folder.*--lease-id " + lease.leaseId));
+    if (server) await assert.rejects(askPeer(fake, binary, again), new RegExp("doesn't show the folder.*--lease-id " + lease.leaseId));
+    else {
+      assert.equal((await askPeer(fake, binary, again)).status, "delivered");
+      assert.equal(asked.pop()?.includes("again"), true);
+    }
     await assert.rejects(askPeer(fake, binary, { ...again, target: "codex" }), /doesn't show the folder/);
-    assert.deepEqual(discoverAgents(fake, binary, { env: e }).hiddenDirectory, [{ blockId: "block:new1", harness: "codex", leaseId: lease.leaseId }]);
+    assert.deepEqual(discoverAgents(fake, binary, { env: e }).hiddenDirectory, [{ blockId: "block:new1", harness: "codex", leaseId: lease.leaseId, ...(server ? {} : { byName: true }) }]);
     assert.equal(discoverAgents(fake, binary, { env: e, allowCrossRepo: true }).hiddenDirectory, undefined);
 
     // Exactly the pane this caller opened, by its lease.
@@ -1446,7 +1521,7 @@ test("HIDDEN-6 the note about agents left out says no more than scope allows", a
   await updateLease(lease.leaseId, hold, e);
   assert.equal(hidden(), undefined, "opened for another folder: not a word");
   await updateLease(lease.leaseId, { cwd: process.cwd() }, e);
-  assert.deepEqual(hidden(), [{ harness: "codex", blockId: "block:theirs", leaseId: lease.leaseId }]);
+  assert.deepEqual(hidden(), [{ harness: "codex", blockId: "block:theirs", leaseId: lease.leaseId, byName: true }]);
   await updateLease(lease.leaseId, { spawnedStartSig: "stale" }, e);
   assert.deepEqual(hidden(), [{ harness: "codex" }], "a lease that no longer holds gives no advice that fails");
 

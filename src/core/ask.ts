@@ -540,6 +540,9 @@ export async function askPeer(
     siblingAlias: parent ? undefined : alias,
     namedBlock: opts.target,
     pinnedLease: pinId ? { blockId: opts.target, leaseId: pinId } : undefined,
+    // A second question to a pane this caller opened, where its machine hides its folder, needs no lease typed.
+    // Not for a follow-up inside somebody else's request: that stays inside what the request was given.
+    ownNamedLease: !pinId && !parent && !opts.allowCrossRepo,
     includeSelf: true,
     resolveScreenUuid: true,
     env,
@@ -686,7 +689,9 @@ export async function askPeer(
         isForeignHost: isEffectivelyRemote,
         cwdFilter: opts.cwdFilter,
         allowCrossRepo: opts.allowCrossRepo,
-        pin: pinId ? { leaseId: pinId, instanceId: discovery.serverInstanceId, onlyIfHidden: !opts.leaseId } : undefined,
+        pin: pinId ? { leaseId: pinId, instanceId: discovery.serverInstanceId, onlyIfHidden: !opts.leaseId }
+          // The lease that stood in for a pin is checked as one that was typed: the program, its start and the folder.
+          : peer.ownLeasePin ? { leaseId: peer.ownLeasePin, instanceId: discovery.serverInstanceId, onlyIfHidden: false } : undefined,
         sibling: !parent && !opts.allowCrossRepo && !isEffectivelyRemote && !peer.withinCallerRepo && peer.withinCallerWorktrees
           ? { alias, instanceId: discovery.serverInstanceId } : undefined,
         callerRepo: parentRepo ?? discovery.callerRepo,
@@ -1488,6 +1493,8 @@ async function pollWithStatusWatch(
             {
               // From the folder the running program itself uses, as discovery does.
               env: processFolderEnv(adapter.id, detected.harnessPid, opts.env ?? process.env),
+              // When it was made, not when this wait began: a wait can be picked up long after the answer.
+              request: { id: record.requestId, sentAtMs: Date.parse(record.createdAt) || sentAt },
               captureScreen: () => {
                 try {
                   return rex.captureBlock(record.targetBlockId, { trim: true, maxChars: 4096 });
