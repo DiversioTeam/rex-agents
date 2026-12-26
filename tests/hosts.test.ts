@@ -397,7 +397,10 @@ test("HOSTS-19 a program asked about its plan ends together with the one that as
   writeFileSync(slow, `#!/bin/sh\n: > "$FAKE_ROOT/started"\nexec sleep ${nap}\n`, { mode: 0o755 });
   const asker = spawn(process.execPath, [resolve("dist/src/cli.js"), "hosts", "--here", "--full", "--json"], { stdio: "ignore", env: { ...w.env, CODEX_CLI_PATH: slow } });
   const ended = new Promise((done) => asker.on("exit", (_code, signal) => done(signal)));
-  for (let i = 0; i < 100 && !existsSync(join(w.root, "started")); i++) await new Promise((done) => setTimeout(done, 50));
+  // Looked for every millisecond: the asker is told to end in the moment its program has started, which is
+  // when it used to leave it running.
+  for (let i = 0; i < 5000 && !existsSync(join(w.root, "started")); i++) await new Promise((done) => setTimeout(done, 1));
+  assert.ok(existsSync(join(w.root, "started")), "the program was never started");
   asker.kill("SIGTERM");
   assert.equal(await ended, "SIGTERM");
   // The signal reaches the program a moment after the asker is gone, so it is looked for over a second.

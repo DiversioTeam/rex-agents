@@ -28,6 +28,7 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Read Codex's conversation from the account's folder also in `wait`, for a pane that was started on a named account, where Linux hides what Codex was started with.
 - Take the bare `>` between two paragraphs of a quote above Aider's named editor for history, not for something typed and not sent.
 - Send what an agent wants done after it moved its own conversation (`account move --self NAME --then TEXT`) also when the text is longer than one row of Claude Code's box. It was typed into the new tab and left there unsent. It is sent only when the text, drawn as Claude Code wraps it, ends in exactly the rows the box shows with exactly as many above them as the box says. A draft with more rows than the box shows now counts as a draft.
+- End Codex with `hosts --full` also when `hosts` is told to end in the moment it has started Codex to ask about the plan. It was left running then.
 
 ## 0.7.0 - 2026-12-26
 

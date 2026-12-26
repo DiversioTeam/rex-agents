@@ -66,7 +66,6 @@ function percentLeft(used: unknown): number | null {
 /** Codex answers about its own login and limits over its app server, without a model request. */
 export function askCodex(binary: ResolvedBinary, salt: string, env: NodeJS.ProcessEnv): Promise<{ signIn?: SignIn; usage: PlanUsage[] }> {
   return new Promise((done) => {
-    const child = spawn(binary.executable, [...binary.prefixArgs, "app-server"], { env, stdio: ["pipe", "pipe", "ignore"], detached: true });
     const answers = new Map<number, Record<string, unknown>>();
     let text = "";
     let over = false;
@@ -107,12 +106,14 @@ export function askCodex(binary: ResolvedBinary, salt: string, env: NodeJS.Proce
       });
     };
     const limit = setTimeout(finish, ASK_MS);
-    // It runs in a group of its own, so it wouldn't end together with this process.
+    // It runs in a group of its own, so it wouldn't end together with this process. This is in place before
+    // it is started: a signal that came in the moment between the two ended this process and left it running.
     const ended = (signal: NodeJS.Signals) => {
       finish();
       process.kill(process.pid, signal);
     };
     for (const signal of ENDINGS) process.once(signal, ended);
+    const child = spawn(binary.executable, [...binary.prefixArgs, "app-server"], { env, stdio: ["pipe", "pipe", "ignore"], detached: true });
     child.on("error", finish);
     child.on("exit", finish);
     child.stdin.on("error", () => {});
