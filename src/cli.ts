@@ -29,6 +29,7 @@ import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
 import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
 import { moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "./core/move.js";
+import { startedByAnAgent } from "./core/ancestry.js";
 import { fanoutPeers } from "./core/fanout.js";
 import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
@@ -283,6 +284,8 @@ function shareLines(rows: ReturnType<typeof shareAccount>, all: boolean): string
     }
     if (all) lines.push(`${who} shares with ${row.hub}: ${row.shared.join(", ") || "nothing yet"}.`);
     if (row.mended.length) lines.push(`  linked again: ${row.mended.join(", ")}.`);
+    // What a mend set aside and could not put back is said: somebody's save is in it.
+    for (const kept of row.differs.filter((one) => one.includes(" kept as "))) lines.push(`${all ? "  " : `${who}: `}${kept}. Something saved there while it was being linked again: look at both.`);
     if (row.unfit.length) lines.push(`${all ? "  " : `${who}: `}not shared: ${row.unfit.join(", ")}. What stands under that name in ${row.hub} is not a folder or file of the usual kind, or leads back to that folder itself.`);
     if (row.failed.length) lines.push(`${all ? "  " : `${who}: `}could not be linked: ${row.failed.join(", ")} (${row.why}).`);
     if (row.own.length) lines.push(`${all ? "  " : `${who}: `}its own, not shared: ${row.own.join(", ")}. To share one, move it away from ${row.home} and run: rex-agents account share ${row.account}`);
@@ -294,23 +297,6 @@ function shareLines(rows: ReturnType<typeof shareAccount>, all: boolean): string
     }
   }
   return lines;
-}
-
-/** Whether one of the programs this command was started from is a coding agent. `false` where that can't be seen. */
-function startedByAnAgent(): string | null {
-  const agents = /^(claude|codex|agy|antigravity|pi|opencode|aider|gemini)$/;
-  let pid = process.ppid;
-  for (let hop = 0; hop < 24 && pid > 1; hop++) {
-    const out = spawnSync("ps", ["-o", "ppid=,args=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
-    const line = (out.stdout ?? "").trim();
-    const match = /^(\d+)\s+(.*)$/.exec(line);
-    if (!match) return null;
-    const words = match[2]!.split(/\s+/).slice(0, 3).map((word) => basename(word));
-    const found = words.find((word) => agents.test(word));
-    if (found) return found;
-    pid = Number(match[1]);
-  }
-  return null;
 }
 
 /** `rex-agents account ...`: names for sign-ins. Never starts, stops or signs in anything itself. */
@@ -839,8 +825,10 @@ async function main(): Promise<void> {
           : status.state === "unverified" ? String(status.note)
           : status.state === "moved" ? `Moved to "${String(status.account)}" in ${String(status.to)}.${told}`
           : status.state === "diverged" ? `Copied to "${String(status.account)}" in ${String(status.to)}, but something was said here after the copy was made, and that is not in it.${told}`
+          : status.state === "moving" ? `Moving to "${String(status.account)}" now.`
+          : status.state === "interrupted" ? String(status.why)
           : `Not moved: ${String(status.why)}`);
-        if (status && !["waiting", "moved"].includes(String(status.state))) process.exitCode = 1;
+        if (status && !["waiting", "moving", "moved"].includes(String(status.state))) process.exitCode = 1;
         return;
       }
       const forSelf = flags.booleans.has("--self") || flags.booleans.has("--waiter");
@@ -864,7 +852,7 @@ async function main(): Promise<void> {
         if (!block || !requestId || then !== undefined) {
           throw new Error("A waiter runs only for a move that was asked for with: rex-agents account move --self NAME. Nothing was changed.");
         }
-        const done = await waitAndMove(getRex(), registry, { blockId: block, requestId });
+        const done = await waitAndMove(getRex(), registry, { blockId: block, requestId, claim: true });
         console.log(JSON.stringify(done));
         return;
       }

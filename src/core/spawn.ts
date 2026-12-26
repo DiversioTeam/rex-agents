@@ -367,6 +367,7 @@ export async function openPeerPaneInRex(
           usual: accountLaunch.home === null,
           identity: accountLaunch.identity,
           unchecked: !accountLaunch.checked,
+          cwd: targetCwd,
         },
         env,
       );

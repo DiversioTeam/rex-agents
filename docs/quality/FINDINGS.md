@@ -424,3 +424,31 @@ Astra at extra high, Carbon at high and Claude at high each got a copy of the to
 They found nothing in: odd names and labels, links in the account's folder, files of the account's own, a damaged note, twelve and sixteen commands at once, a second sign-in in a folder, one sign-in in two folders, every `move` refusal, huge settings files, the copy of MCP servers, quotes and spaces in the home path.
 
 Seen and left: a command without a Rex server waits half a minute before it says so (all commands do); `--harness` given twice keeps the last; a profile nobody chose and a provider nobody selected are not counted.
+
+### Third hard review (Astra at extra high, Carbon at high; both "would not merge")
+
+Twenty and seventeen findings, about half the same. Fixed, each with a test under "what the third review … found stays found":
+
+| # | Was | Found | Fixed |
+| --- | --- | --- | --- |
+| V01 | Breaking | A Codex copy was proven by the first matching file: another move's copy, an older copy somebody just wrote to, or one an undone try left behind. | Only a copy begun after this try began, and only when there is exactly one. Looked for a few times, since Codex may write it a moment late. |
+| V02 | Breaking | `--self` took the pane from `REX_BLOCK`, so an agent could name another pane, with the reach of its own. | The command has to be started from the agent in that pane. |
+| V03 | Breaking | The waiter read a request before asking whether it may, took the place of what to tell from the request, and could be any program that knew the id. A second request could take a first one's place while its waiter was being started. | The request is read only in the form this tool writes; the person's word is asked first; the text's place follows from the id; only the waiter that was started for it acts; a request being set up stands. |
+| V04 | Breaking | The word taken back while the new tab came up, or another conversation in the pane between the waiter's look and the move, did not stop it. The text went to whatever program ran in the new tab by then. | Asked again right before the names go and before the text; the move is held to the program and conversation it was asked for; the text goes only to the program that was shown to hold the copy. |
+| V05 | Breaking | Aliases moved one by one, and could be left half moved. | One write under the aliases' lock: all or none. |
+| V06 | Breaking | A project's settings were read only in the folder a peer starts in, not up to the project's top, and not again at later prompts. Codex's project settings were counted though Codex takes no provider or sign-in from them; what is set for the whole machine was not. | Read up to the project's top, at start and at every prompt; Codex's project settings left out; `/etc/codex` counted. |
+| V07 | Breaking | A read-only pane that a person started got a writable copy; the test that was to show otherwise could not fail. | The words the program was started with are asked; the test fails without it. |
+| V08 | Breaking | A sign-in on a harness that had none when the word was given kept the word. | Any newly recorded sign-in under the name takes it back. |
+| V09 | Breaking | A failed `add` left links in a folder that was there before; a file that a harness keeps open was swapped under it by a mend; a paused holder lost the record's lock. | Only what the command put there is taken away; `history.jsonl` is never mended; the lock is never taken from a holder, and never waited for without end. |
+| V10 | Hurts | `--wait` over, waiter still at work: "nothing was moved". A waiter that died in the middle: the same. | `moving` and `interrupted` are said as what they are. |
+| V11 | Hurts | Escapes in TOML names were refused (a folder on Windows, a quote in a folder's name); tables under a list of tables, braces over lines and a day with a time after a space too. A wrong escape, a name twice in braces and a zero before a number were let through. | All read as TOML has them. |
+| V12 | Hurts | An agent started through an interpreter was not seen; an editor opened on a folder named like an agent was. | The program itself or the script an interpreter runs, and what an agent's shell carries. Not seeing is a no. |
+| V13 | Hurts | A server with an empty `env` was left out; an address that is its own key inside one word was copied; a file that a mend set aside was never named. | Each fixed. |
+| V14 | Small | The six-hour rule was about a tab, not a conversation; a first line over 256 KB hid a conversation's folder; a pane already on that sign-in under another name was moved to it. | Each fixed. |
+
+Left open after it, with the reasons:
+
+- What to go on with is typed after everything about the new tab was looked at, but not through the queue that `ask` uses: a prompt that another caller sends to the new tab in that very moment can meet it.
+- A copy of a Claude conversation has no file of its own until something is said in it, so `peek` shows nothing there until then, and moving it on says "nothing has been said yet".
+- A project's Codex settings can't name a provider or a sign-in, by Codex's own word; that was read in its documentation, not tried.
+- The skill lets an agent hand over to another harness only on an account that takes over. Whether that is too strict for what the owner wants is theirs to say.

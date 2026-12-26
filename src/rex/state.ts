@@ -456,6 +456,8 @@ export interface AccountBinding {
   unchecked: boolean;
   /** The program the pane was started with, once it is known. Another program in that pane is not this peer. */
   pid?: number;
+  /** The folder it was started in. */
+  cwd?: string;
   at: string;
 }
 
@@ -770,6 +772,32 @@ export async function setPaneAlias(
     }
     writePrivateJson(storePath, raw);
     return record;
+  });
+}
+
+/**
+ * Gives every name of one pane to another pane, in one write: all of them or none. Returns the names.
+ */
+export async function movePaneAliases(
+  input: { fromBlockId: string; toBlockId: string; serverInstanceId: string; harness?: string },
+  env?: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const root = getStateRoot(env);
+  const lockPath = join(root, "aliases.lock");
+  const storePath = join(root, "aliases.json");
+  const now = new Date().toISOString();
+  return withFileMutex(lockPath, () => {
+    const raw = readJsonIfExists<AliasStoreFile>(storePath) ?? { aliases: [] };
+    const moved: string[] = [];
+    for (const record of raw.aliases) {
+      if (record.blockId !== input.fromBlockId || record.serverInstanceId !== input.serverInstanceId) continue;
+      record.blockId = input.toBlockId;
+      if (input.harness) record.harness = input.harness;
+      record.updatedAt = now;
+      moved.push(record.alias);
+    }
+    if (moved.length > 0) writePrivateJson(storePath, raw);
+    return moved;
   });
 }
 

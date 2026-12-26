@@ -40,7 +40,7 @@ import {
   whichAccounts,
 } from "../src/core/accounts.js";
 import { createPreSpawnLease, getStateRoot, listActiveLeases, readAccountBinding, updateLease, writeAccountBinding } from "../src/rex/state.js";
-import { SHARED, seedClaudeNote, shareFolder, signInSettings } from "../src/core/sharing.js";
+import { SHARED, UNREADABLE, codexMachineSettings, projectSignInSettings, seedClaudeNote, shareFolder, signInSettings } from "../src/core/sharing.js";
 import { accountOptions, setTakesOver, shareAccount } from "../src/core/accounts.js";
 import { readdirSync, readlinkSync } from "node:fs";
 import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server.js";
@@ -2261,9 +2261,6 @@ test("what three testers found by using it stays found", async (t) => {
     // In another folder the same account starts.
     assert.equal(at("claude", tempDir("rex-agents-project-")).kind, "proven");
     assert.throws(() => paneLaunch("claude", { account: "personal", cwd: project }, env), /The project's own claude settings/);
-    mkdirSync(join(project, ".codex"));
-    writeFileSync(join(project, ".codex", "config.toml"), 'model_provider = "elsewhere"\n');
-    assert.equal(at("codex", project).kind, "refused");
   });
 
   await t.test("add makes all of an account or none of it, and says what it shared by name", () => {
@@ -2418,5 +2415,203 @@ test("what three testers found by using it stays found", async (t) => {
     const { env } = two();
     assert.ok(accountOverrides("codex", { ...env, OPENAI_BASE_URL: "https://elsewhere.example" }).includes("OPENAI_BASE_URL"));
     assert.ok(accountCommandPrefix(resolveAccountLaunch("codex", "personal", env)).join(" ").includes("-u OPENAI_BASE_URL"));
+  });
+});
+
+test("what the third review of sharing found stays found", async (t) => {
+  await t.test("Codex's settings: escapes are read, not refused, and damage is still damage", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    addAccount("company", { usual: true, harnesses: ["codex"] }, env);
+    const kind = () => decideLaunch("codex", { account: "company", how: "pane" }, env).kind;
+    const cases: [string, boolean][] = [
+      // A folder on Windows, as Codex writes it when a project is trusted.
+      ['[projects."C:\\\\work\\\\shop app"]\ntrust_level = "trusted"\n', false],
+      // The same provider, spelled with an escape: it means what it means.
+      ['model_provider = "open\\u0061i"\n', false],
+      ['model_provider = "open\\u0062i"\n', true],
+      ['"model\\u005fprovider" = "elsewhere"\n', true],
+      ['notes = """\nfirst \\\n   second"""\nmodel = "astra"\n', false],
+      // Not TOML: an escape there is none of, a name twice in braces, a number with a zero before it.
+      ['model = "bad\\q"\n', true],
+      ['limits = { a = 1, a = 2 }\n', true],
+      ['limit = 012\n', true],
+      ['limit = 0\nratio = 0.5\nbig = 1_000\n', false],
+    ];
+    for (const [config, refused] of cases) {
+      writeFileSync(join(usual.codex, "config.toml"), config);
+      assert.equal(kind(), refused ? "refused" : "proven", JSON.stringify(config));
+    }
+  });
+
+  await t.test("what is set for the whole machine about where Codex keeps its sign-in counts", () => {
+    const dir = tempDir("rex-agents-machine-");
+    assert.deepEqual(codexMachineSettings(dir), []);
+    writeFileSync(join(dir, "requirements.toml"), 'cli_auth_credentials_store = "keyring"\n');
+    assert.deepEqual(codexMachineSettings(dir), [`cli_auth_credentials_store in ${join(dir, "requirements.toml")}`]);
+    writeFileSync(join(dir, "requirements.toml"), 'cli_auth_credentials_store = "file"\n');
+    writeFileSync(join(dir, "managed_config.toml"), "not toml at all\n");
+    assert.deepEqual(codexMachineSettings(dir), [UNREADABLE]);
+  });
+
+  await t.test("Claude's project settings are read up to the project's top, and no further", () => {
+    const env = { ...process.env, ...home() };
+    delete env.ANTHROPIC_API_KEY;
+    lived(env);
+    rmSync(join(env.HOME!, ".claude", ".credentials.json"));
+    addAccount("company", { usual: true, harnesses: ["claude"] }, env);
+    const above = tempDir("rex-agents-above-");
+    const top = join(above, "shop-api");
+    const deep = join(top, "services", "billing");
+    mkdirSync(deep, { recursive: true });
+    mkdirSync(join(top, ".git"));
+    const at = (cwd: string) => decideLaunch("claude", { account: "company", how: "pane", cwd }, env).kind;
+    assert.equal(at(deep), "proven");
+    // A helper at the project's top reaches a peer that starts three folders below it.
+    mkdirSync(join(top, ".claude"));
+    writeFileSync(join(top, ".claude", "settings.local.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/company-key" }));
+    assert.equal(at(deep), "refused");
+    assert.equal(at(top), "refused");
+    rmSync(join(top, ".claude"), { recursive: true });
+    // What lies above the project's top is not the project's.
+    mkdirSync(join(above, ".claude"));
+    writeFileSync(join(above, ".claude", "settings.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/company-key" }));
+    assert.equal(at(deep), "proven");
+    // Codex takes neither a provider nor a sign-in from a project's settings.
+    mkdirSync(join(top, ".codex"));
+    writeFileSync(join(top, ".codex", "config.toml"), 'model_provider = "elsewhere"\n');
+    assert.deepEqual(projectSignInSettings("codex", deep, []), []);
+  });
+
+  await t.test("a failed add takes away what it put into a folder that was there, and nothing else", () => {
+    const env = { ...process.env, ...home() };
+    lived(env);
+    addAccount("company", { usual: true }, env);
+    const claude = getAccountHome("claude", "personal", env);
+    mkdirSync(claude, { recursive: true });
+    const path = getAccountsPath(env);
+    spawnSync("chmod", ["444", path]);
+    try {
+      if (process.getuid?.() === 0) return;
+      assert.throws(() => addAccount("personal", {}, env), /may not be written\. Nothing was changed/);
+    } finally {
+      spawnSync("chmod", ["600", path]);
+    }
+    // The folder that was there is there, and as empty as it was. The ones this command made are gone.
+    assert.deepEqual(readdirSync(claude), []);
+    assert.equal(existsSync(getAccountHome("codex", "personal", env)), false);
+  });
+
+  await t.test("a file that programs keep open and add to is never swapped under them", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    writeFileSync(join(usual.claude, "history.jsonl"), "{}\n");
+    addAccount("personal", { harnesses: ["claude"] }, env);
+    const claude = getAccountHome("claude", "personal", env);
+    rmSync(join(claude, "history.jsonl"));
+    writeFileSync(join(claude, "history.jsonl"), "{}\n");
+    const [row] = shareAccount("personal", ["claude"], {}, env);
+    assert.deepEqual(row!.mended, []);
+    assert.ok(row!.differs.includes("history.jsonl"));
+    assert.equal(lstatSync(join(claude, "history.jsonl")).isFile(), true);
+  });
+
+  await t.test("something else under the name of the record's lock stops nothing and is left alone", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    const claude = getAccountHome("claude", "personal", env);
+    mkdirSync(claude, { recursive: true });
+    symlinkSync(join(claude, "nowhere"), join(claude, ".rex-agents-shared.json.lock"));
+    const started = Date.now();
+    const report = shareFolder("claude", usual.claude, claude);
+    assert.ok(Date.now() - started < 3000, "it waited for a lock that is none");
+    assert.ok(report.shared.includes("settings.json"));
+    assert.equal(lstatSync(join(claude, ".rex-agents-shared.json.lock")).isSymbolicLink(), true);
+  });
+
+  await t.test("a sign-in on a harness that had none when the word was given is not part of it", () => {
+    const env = { ...process.env, ...home() };
+    lived(env);
+    addAccount("personal", { harnesses: ["claude"] }, env);
+    signIn(env, "claude", "personal", "org-personal");
+    adoptAccount("personal", ["claude"], env);
+    setTakesOver("personal", true, env);
+    addAccount("personal", { harnesses: ["codex"] }, env);
+    assert.equal(readAccounts(env).accounts.personal!.takesOver, true, "a folder nobody is signed in to changes nothing");
+    signIn(env, "codex", "personal", "acct-personal");
+    adoptAccount("personal", ["codex"], env);
+    assert.equal(readAccounts(env).accounts.personal!.takesOver, undefined);
+  });
+
+  await t.test("the tests' own home is whole", () => {
+    for (const name of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR"]) assert.equal(process.env[name], undefined, name);
+    assert.ok(process.env.REX_AGENTS_STATE_DIR!.startsWith(tmpdir()));
+  });
+});
+
+test("what the third review's second reader found in sharing stays found", async (t) => {
+  await t.test("Codex's settings as Codex writes them read as fine", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    addAccount("company", { usual: true, harnesses: ["codex"] }, env);
+    const kind = () => decideLaunch("codex", { account: "company", how: "pane" }, env).kind;
+    for (const config of [
+      // Two entries of a list of tables, each with a table of its own under it.
+      '[[hooks.stop]]\ncommand = ["a"]\n[hooks.stop.env]\nA = "1"\n\n[[hooks.stop]]\ncommand = ["b"]\n[hooks.stop.env]\nA = "2"\n',
+      // A table in braces over lines, with a comma after the last entry.
+      '[mcp_servers.browser]\ncommand = "npx"\nenv = {\n  DISPLAY = ":1",\n  LANG = "C", # a note\n}\n',
+      // A folder with a quote in its name.
+      '[projects."/work/my \\"app\\""]\ntrust_level = "trusted"\n',
+      'seen = 2026-01-01 10:00:00Z\n',
+    ]) {
+      writeFileSync(join(usual.codex, "config.toml"), config);
+      assert.equal(kind(), "proven", JSON.stringify(config));
+    }
+    // And the same table twice outside a list is still not TOML.
+    writeFileSync(join(usual.codex, "config.toml"), '[tui]\na = 1\n[tui]\nb = 2\n');
+    assert.equal(kind(), "refused");
+  });
+
+  await t.test("an address that is its own key inside one word is left out, and a server with nothing set comes along", () => {
+    const env = home();
+    lived(env);
+    writeFileSync(join(env.HOME!, ".claude.json"), JSON.stringify({
+      oauthAccount: { organizationUuid: "org-company" },
+      mcpServers: {
+        plain: { type: "stdio", command: "npx", args: ["browser-mcp"], env: {} },
+        remote: { type: "http", url: "https://docs.example/mcp", headers: {} },
+        hooked: { command: "npx", args: ["mcp-remote", "--url=https://hooks.example/services/T0123ABCD4567/B0123ABCD4567/abcDEF0123456789abcDEF01"] },
+      },
+    }));
+    addAccount("personal", { harnesses: ["claude"] }, env);
+    const note = JSON.parse(readFileSync(join(getAccountHome("claude", "personal", env), ".claude.json"), "utf8"));
+    assert.deepEqual(Object.keys(note.mcpServers).sort(), ["plain", "remote"]);
+  });
+
+  await t.test("a running peer is held to the settings of the project it was started in", () => {
+    const env = { ...process.env, ...home() };
+    delete env.ANTHROPIC_API_KEY;
+    lived(env);
+    rmSync(join(env.HOME!, ".claude", ".credentials.json"));
+    addAccount("company", { usual: true, harnesses: ["claude"] }, env);
+    const project = tempDir("rex-agents-project-");
+    const started = { account: "company", folder: join(env.HOME!, ".claude"), usual: true, identity: "org-company", unchecked: false, cwd: project };
+    recheckAccount("claude", started, env);
+    mkdirSync(join(project, ".claude"));
+    writeFileSync(join(project, ".claude", "settings.local.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/other-key" }));
+    assert.throws(() => recheckAccount("claude", started, env), /name another credential now \(apiKeyHelper\).*Nothing was sent/);
+    // The same peer, started somewhere else, is not held to that project.
+    recheckAccount("claude", { ...started, cwd: tempDir("rex-agents-project-") }, env);
+  });
+
+  await t.test("Claude told to use its usual folder is on another sign-in than Claude told nothing", (t2) => {
+    if (!existsSync(`/proc/${process.pid}/environ`)) return;
+    const env = { ...process.env, ...home() };
+    const folder = join(env.HOME!, ".claude");
+    const child = spawn("sleep", ["30"], { stdio: "ignore", env: { PATH: process.env.PATH, HOME: env.HOME, CLAUDE_CONFIG_DIR: folder } });
+    t2.after(() => child.kill());
+    // The record is about a program that was told nothing. The one that runs there now was told the folder.
+    assert.equal(stillThatPeer("claude", { folder, pid: 1, usual: true }, child.pid, env), false);
+    assert.equal(stillThatPeer("claude", { folder, pid: 1, usual: false }, child.pid, env), true);
   });
 });

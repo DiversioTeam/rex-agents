@@ -9,7 +9,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
 
@@ -90,6 +90,8 @@ export interface ShareReport {
 }
 
 const RECORD = ".rex-agents-shared.json";
+/** Shared files that a running harness holds open and adds lines to. */
+const KEPT_OPEN = new Set(["history.jsonl"]);
 
 function recorded(home: string): string[] {
   try {
@@ -100,40 +102,44 @@ function recorded(home: string): string[] {
   }
 }
 
-/** One writer of the record at a time: two starts at once each add their names to what the other wrote. */
-function locked<T>(home: string, work: () => T): T {
+/**
+ * One writer of the record at a time: two starts at once each add their names to what the other wrote. Where the
+ * lock can't be had in a few seconds, nothing is recorded this time: the links are what matters, and they are made.
+ */
+function locked(home: string, work: () => void): void {
   const lock = join(home, `${RECORD}.lock`);
-  const until = Date.now() + 3000;
+  const until = Date.now() + 4000;
   for (;;) {
     try {
       mkdirSync(lock, { mode: 0o700 });
       break;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      let age = 0;
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || Date.now() > until) return;
+      let held;
       try {
-        age = Date.now() - statSync(lock).mtimeMs;
+        held = lstatSync(lock);
       } catch {
         continue;
       }
-      // A lock nobody let go of for half a minute was left by a program that is gone.
-      if (age > 30_000 || Date.now() > until) {
+      // Something of that name that is not a lock of this tool's is left alone.
+      if (!held.isDirectory()) return;
+      // A lock nobody let go of for half a minute was left by a program that is gone. Only an empty one is taken away.
+      if (Date.now() - held.mtimeMs > 30_000) {
         try {
-          rmSync(lock, { recursive: true });
+          rmdirSync(lock);
         } catch {
-          // Somebody else took it away first.
+          return;
         }
-        if (Date.now() > until + 3000) throw new Error(`${lock} is held by another command.`);
         continue;
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
     }
   }
   try {
-    return work();
+    work();
   } finally {
     try {
-      rmSync(lock, { recursive: true });
+      rmdirSync(lock);
     } catch {
       // Gone already.
     }
@@ -310,6 +316,12 @@ export function mendShare(harness: string, hub: string, home: string): { mended:
   for (const name of shareFolder(harness, hub, home, { dry: true }).diverged) {
     const mine = join(home, name);
     const theirs = join(hub, name);
+    // A file that programs keep open and add to is never swapped under them: what they add after that would
+    // go to a file nobody sees any more.
+    if (KEPT_OPEN.has(name)) {
+      out.differs.push(name);
+      continue;
+    }
     const same = (path: string): boolean => {
       try {
         return statSync(path).isFile() && statSync(theirs).isFile() && readFileSync(path).equals(readFileSync(theirs));
@@ -331,7 +343,14 @@ export function mendShare(harness: string, hub: string, home: string): { mended:
     // there at any moment. What was set aside goes back only into an empty place, and is kept otherwise.
     const putBack = (): void => {
       if (kind(mine) === "link" && leadsTo(mine, theirs)) rmSync(mine);
-      if (kind(mine) === "none") renameSync(aside, mine);
+      try {
+        // Put back under its name only into an empty place, in one step: where something stands by now, it stays
+        // and what was set aside is kept beside it.
+        linkSync(aside, mine);
+        rmSync(aside);
+      } catch {
+        // Kept as it is, and named to the person.
+      }
     };
     renameSync(mine, aside);
     try {
@@ -373,11 +392,14 @@ function carriesKey(server: Record<string, unknown>): boolean {
     if (typeof word !== "string") return true;
     if (SECRET_NAME.test(word) || SHAPED_LIKE_A_KEY.test(word) || redactSecrets(word) !== word) return true;
     // An address can be its own key: a long piece of it that mixes letters and digits is taken for one.
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(word) && word.split(/[/?#&=]/).slice(3).some((piece) => piece.length >= 16 && /[A-Za-z]/.test(piece) && /[0-9]/.test(piece))) return true;
+    for (const address of word.match(/[a-z][a-z0-9+.-]*:\/\/[^\s"']+/gi) ?? []) {
+      if (address.split(/[/?#&=]/).slice(3).some((piece) => piece.length >= 16 && /[A-Za-z]/.test(piece) && /[0-9]/.test(piece))) return true;
+    }
     if (/[a-z][a-z0-9+.-]*:\/\/[^/\s]*@/i.test(word) || (/[a-z][a-z0-9+.-]*:\/\//i.test(word) && word.includes("?"))) return true;
   }
   // Anything else a server says about itself that this version doesn't know may be a way to sign in.
-  return Object.keys(server).some((key) => !["type", "command", "args", "url"].includes(key));
+  // (`env` and `headers` are known, and were seen to be empty above.)
+  return Object.keys(server).some((key) => !["type", "command", "args", "url", "env", "headers"].includes(key));
 }
 
 export interface Seeded {
@@ -455,11 +477,12 @@ function settingsText(path: string): string | null | undefined {
   }
 }
 
-/** A text value as it is meant, whichever quotes it is written in. */
+/** A text value as it is meant, whichever quotes it is written in and however its letters are spelled. */
 function meant(value: string): string {
-  for (const quote of [THREE_DOUBLE, THREE_SINGLE, '"', "'"]) {
-    if (value.startsWith(quote) && value.endsWith(quote) && value.length >= 2 * quote.length) return value.slice(quote.length, -quote.length);
-  }
+  if (value.startsWith(THREE_DOUBLE) && value.endsWith(THREE_DOUBLE) && value.length >= 6) return decodeBasic(value.slice(3, -3).replace(/^\n/, ""), true) ?? value;
+  if (value.startsWith(THREE_SINGLE) && value.endsWith(THREE_SINGLE) && value.length >= 6) return value.slice(3, -3).replace(/^\n/, "");
+  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) return decodeBasic(value.slice(1, -1)) ?? value;
+  if (value.startsWith("'") && value.endsWith("'") && value.length >= 2) return value.slice(1, -1);
   return value;
 }
 
@@ -471,9 +494,39 @@ interface TomlEntry {
   value: string;
 }
 
-const BARE_VALUE = /^(true|false|[+-]?(inf|nan)|[+-]?\d[\d_]*(\.[\d_]+)?([eE][+-]?[\d_]+)?|0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|\d{4}-\d{2}-\d{2}([Tt]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}(:\d{2}(\.\d+)?)?)$/;
+const BARE_VALUE = /^(true|false|[+-]?(inf|nan)|[+-]?(0|[1-9](_?\d)*)(\.\d(_?\d)*)?([eE][+-]?\d(_?\d)*)?|0x[0-9a-fA-F](_?[0-9a-fA-F])*|0o[0-7](_?[0-7])*|0b[01](_?[01])*|\d{4}-\d{2}-\d{2}([Tt]\d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}(:\d{2}(\.\d+)?)?)$/;
 const THREE_DOUBLE = '"'.repeat(3);
 const THREE_SINGLE = "'".repeat(3);
+
+/** A text in double quotes as it is meant. `null`: an escape that TOML doesn't have. */
+function decodeBasic(raw: string, lines = false): string | null {
+  let out = "";
+  for (let j = 0; j < raw.length; j++) {
+    const c = raw[j]!;
+    if (c !== "\\") {
+      out += c;
+      continue;
+    }
+    const next = raw[++j];
+    const plain: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+    if (next !== undefined && next in plain) out += plain[next];
+    else if (next === "u" || next === "U") {
+      const size = next === "u" ? 4 : 8;
+      const hex = raw.slice(j + 1, j + 1 + size);
+      if (!new RegExp(`^[0-9a-fA-F]{${size}}$`).test(hex)) return null;
+      const point = Number.parseInt(hex, 16);
+      if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return null;
+      out += String.fromCodePoint(point);
+      j += size;
+    } else if (lines && next !== undefined && /[ \t\n]/.test(next)) {
+      // A backslash at the end of a line takes the line break and what is blank after it away.
+      const rest = /^[ \t]*\n\s*/.exec(raw.slice(j));
+      if (!rest) return null;
+      j += rest[0].length - 1;
+    } else return null;
+  }
+  return out;
+}
 
 /**
  * Codex's settings, read for their shape: every table and every `key = value`, with texts, lists and tables in
@@ -526,9 +579,9 @@ function readToml(input: string): TomlEntry[] | null {
       if (s[i] === '"') {
         const j = closing(i + 1);
         if (j < 0) return null;
-        part = s.slice(i + 1, j);
-        // A name written with an escape in it can spell any setting.
-        if (part.includes("\\")) return null;
+        const said = decodeBasic(s.slice(i + 1, j));
+        if (said === null) return null;
+        part = said;
         i = j + 1;
       } else if (s[i] === "'") {
         const j = s.indexOf("'", i + 1);
@@ -559,8 +612,10 @@ function readToml(input: string): TomlEntry[] | null {
           j = k + 1;
           continue;
         }
-        i = k + 3;
-        while (s[i] === '"') i++;
+        let end = k + 3;
+        while (s[end] === '"' && end < k + 5) end++;
+        if (decodeBasic(s.slice(i + 3, end - 3), true) === null) return false;
+        i = end;
         return true;
       }
     }
@@ -573,7 +628,7 @@ function readToml(input: string): TomlEntry[] | null {
     }
     if (s[i] === '"') {
       const j = closing(i + 1);
-      if (j < 0) return false;
+      if (j < 0 || decodeBasic(s.slice(i + 1, j)) === null) return false;
       i = j + 1;
       return true;
     }
@@ -601,17 +656,23 @@ function readToml(input: string): TomlEntry[] | null {
     if (s[i] === "{") {
       if (++depth > 64) return false;
       i++;
-      blank();
+      // Newer TOML lets a table in braces run over lines and end in a comma. Codex's reader takes that.
+      anything();
       if (s[i] !== "}") {
+        const inside = new Set<string>();
         for (;;) {
-          if (!key()) return false;
+          const name = key();
+          if (!name || inside.has(name.join("\0"))) return false;
+          inside.add(name.join("\0"));
           if (s[i] !== "=") return false;
           i++;
           blank();
           if (!value()) return false;
-          blank();
+          anything();
           if (s[i] === ",") {
             i++;
+            anything();
+            if (s[i] === "}") break;
             continue;
           }
           if (s[i] !== "}") return false;
@@ -625,6 +686,9 @@ function readToml(input: string): TomlEntry[] | null {
     const bare = /^[A-Za-z0-9_+\-.:]+/.exec(s.slice(i, i + 128));
     if (!bare || !BARE_VALUE.test(bare[0])) return false;
     i += bare[0].length;
+    // A day and a time may be written with a space between them.
+    const time = /^\d{4}-\d{2}-\d{2}$/.test(bare[0]) ? /^ \d{2}:\d{2}(:\d{2}(\.\d+)?)?([Zz]|[+-]\d{2}:\d{2})?/.exec(s.slice(i, i + 40)) : null;
+    if (time) i += time[0].length;
     return true;
   };
   let elements = 0;
@@ -640,7 +704,10 @@ function readToml(input: string): TomlEntry[] | null {
       if (!restOfLine()) return null;
       table = path;
       // The same table twice is not TOML. A list of tables may have many of one name.
-      scope = many ? `${path.join("\0")}\0#${elements++}` : path.join("\0");
+      // Each entry of a list of tables has tables and names of its own: what stood under an earlier one is not
+      // "the same table twice".
+      if (many) elements++;
+      scope = `${elements}\0${path.join("\0")}`;
       if (!many) {
         if (tables.has(scope)) return null;
         tables.add(scope);
@@ -704,8 +771,9 @@ export function signInSettings(harness: string, folder: string, keys: readonly s
     }
   }
   if (harness === "codex") {
+    if (!file) found.push(...codexMachineSettings());
     const text = settingsText(join(folder, file ?? "config.toml"));
-    if (text === null) return [];
+    if (text === null) return found;
     const toml = text === undefined ? null : readToml(text);
     if (!toml) return [UNREADABLE];
     for (const entry of toml) {
@@ -753,11 +821,45 @@ export function signInSettingsFor(harness: string, home: string, hub: string, ke
 
 /**
  * The same in the folder a peer starts in: a project can carry settings of its own, and a key or a helper set
- * there is used whatever account was named.
+ * there is used whatever account was named. Claude reads them from the folder it starts in and from the folders
+ * above it, up to the project's top. Codex takes neither a provider nor a sign-in from a project's settings, so
+ * there is nothing to look for.
  */
 export function projectSignInSettings(harness: string, cwd: string, keys: readonly string[]): string[] {
+  if (harness !== "claude") return [];
   const found: string[] = [];
-  const files = harness === "claude" ? [[".claude", "settings.json"], [".claude", "settings.local.json"]] : harness === "codex" ? [[".codex", "config.toml"]] : [];
-  for (const [folder, file] of files) found.push(...signInSettings(harness, join(cwd, folder!), keys, file));
+  let folder = resolve(cwd);
+  for (let up = 0; up < 24; up++) {
+    for (const file of ["settings.json", "settings.local.json"]) found.push(...signInSettings(harness, join(folder, ".claude"), keys, file));
+    // The top of the project is where its own history is kept. Above that it is not the project's.
+    if (kind(join(folder, ".git")) !== "none") break;
+    const above = dirname(folder);
+    if (above === folder) break;
+    folder = above;
+  }
   return [...new Set(found)];
+}
+
+/**
+ * What is set for the whole machine about where Codex keeps its sign-in. Somebody who runs the machine can make
+ * that the system's keyring, whatever an account's own settings say: then the sign-in in its folder is not the
+ * one that is used.
+ */
+export function codexMachineSettings(dir = "/etc/codex"): string[] {
+  const found: string[] = [];
+  for (const file of ["requirements.toml", "managed_config.toml"]) {
+    const text = settingsText(join(dir, file));
+    if (text === null) continue;
+    const toml = text === undefined ? null : readToml(text);
+    if (!toml) {
+      found.push(UNREADABLE);
+      continue;
+    }
+    for (const entry of toml) {
+      if (entry.table.length === 0 && entry.key.length === 1 && entry.key[0] === "cli_auth_credentials_store" && meant(entry.value) !== "file") {
+        found.push(`cli_auth_credentials_store in ${join(dir, file)}`);
+      }
+    }
+  }
+  return found;
 }

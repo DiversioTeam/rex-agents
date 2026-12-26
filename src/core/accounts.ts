@@ -753,6 +753,7 @@ export interface AddAccountOptions {
  * in the usual folders. Otherwise it makes empty folders, and somebody signs in there once.
  */
 export function addAccount(nameIn: string | undefined, opts: AddAccountOptions = {}, env: NodeJS.ProcessEnv = process.env): ProfileRow[] {
+  begun.delete(env);
   return changing(env, () => addAccountNow(nameIn, opts, env));
 }
 
@@ -793,6 +794,8 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
   // All of it or none of it: a folder made for one harness is taken away again when the next one can't be made.
   const created: string[] = [];
   const hubMade: string[] = [];
+  const begunIn: string[] = [];
+  const seededIn = new Set<string>();
   try {
     for (const harness of harnesses) {
       const profiles = (note.profiles[harness] ??= bare());
@@ -835,7 +838,12 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
         if (fresh) made.push(harness);
         // A new folder starts with the usual one's settings, skills and conversations. So does one that was
         // there and is empty. A folder with something in it is somebody's: `account share` links it when they ask.
-        if (fresh || readdirSync(home).length === 0) hubMade.push(...begin(harness, home, env));
+        if (fresh || readdirSync(home).length === 0) {
+          begunIn.push(home);
+          const had = existsSync(join(home, ".claude.json"));
+          hubMade.push(...begin(harness, home, env));
+          if (!had && existsSync(join(home, ".claude.json"))) seededIn.add(home);
+        }
       }
     }
     if (opts.usual && !opts.harnesses?.length && !note.accounts[name] && !made.some((harness) => ACCOUNT_HARNESSES[harness]!.checks)) {
@@ -846,7 +854,25 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
     recordIdentities(note, name, opts.usual ? made : [], env);
     writeAccounts(note, env);
   } catch (err) {
-    for (const dir of created.reverse()) rmSync(dir, { recursive: true, force: true });
+    // Only what this command put there is taken away: links, its record, the note it copied. Anything else that
+    // is in a folder by now is somebody's, and the folder stays with it.
+    for (const dir of begunIn.reverse()) {
+      try {
+        for (const entry of readdirSync(dir)) {
+          const path = join(dir, entry);
+          if (lstatSync(path).isSymbolicLink() || entry.startsWith(".rex-agents-shared.json") || (entry === ".claude.json" && seededIn.has(dir))) rmSync(path, { recursive: true, force: true });
+        }
+      } catch {
+        // Gone already.
+      }
+    }
+    for (const dir of created.reverse()) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        // Something is in it by now.
+      }
+    }
     // Folders made in the usual folder for the links to lead to: taken away again where they are still empty.
     for (const dir of hubMade.reverse()) {
       try {
@@ -1051,7 +1077,8 @@ function recordIdentities(note: AccountsNote, name: string, harnesses: readonly 
     }
     // The person allowed a take-over by the sign-in that was there then. Another one under this name has to be
     // allowed again.
-    if (profile.identity && profile.identity !== now && note.accounts[name]) delete note.accounts[name]!.takesOver;
+    // The same for a sign-in on a harness that had none when the word was given: it was not part of it.
+    if (profile.identity !== now && note.accounts[name]) delete note.accounts[name]!.takesOver;
     profile.identity = now;
     unusable.delete(profile);
   }
@@ -1311,6 +1338,8 @@ export function resolveAccountLaunch(
 
 /** What a running peer was started with, as it is kept beside its pane. */
 export interface StartedWith {
+  /** The folder the peer was started in. A project's own settings there count at every prompt. */
+  cwd?: string;
   account: string;
   /** The folder as a whole path, also when it was the usual one. */
   folder: string;
@@ -1325,7 +1354,7 @@ export interface StartedWith {
  * started still the one in its folder? The peer is held to the folder and the number it was started with, not to
  * what its account's name means today: a name can be forgotten or given to another folder while the peer runs.
  */
-export function recheckAccount(harness: string, started: StartedWith | null | undefined, _env: NodeJS.ProcessEnv = process.env): void {
+export function recheckAccount(harness: string, started: StartedWith | null | undefined, env: NodeJS.ProcessEnv = process.env): void {
   const known = ACCOUNT_HARNESSES[harness];
   if (!known || !known.checks || !started || started.unchecked) return;
   if (!started.identity) {
@@ -1334,7 +1363,7 @@ export function recheckAccount(harness: string, started: StartedWith | null | un
   const now = readSignIn(harness, started.folder, started.usual);
   if (!now.unknown && now.identity === started.identity) {
     // The same sign-in, and settings that name another credential since: then it is not what the peer uses.
-    const elsewhere = signInSettingsFor(harness, started.folder, started.folder, known.overrides);
+    const elsewhere = [...signInSettingsFor(harness, started.folder, usualHome(harness, env), known.overrides), ...(started.cwd ? projectSignInSettings(harness, started.cwd, known.overrides) : [])];
     if (elsewhere.length === 0) return;
     throw new Error(
       `The ${harness} settings of "${started.account}" ${elsewhere.includes(UNREADABLE) ? "can't be read" : `name another credential now (${elsewhere.join(", ")})`}, so its sign-in is not what this peer would use. Nothing was sent.`,
@@ -1475,7 +1504,7 @@ export function accountLaunchEnv(harness: string, account: string | undefined, e
  * yes. Another one, as after a restart in that pane: yes unless it can be seen to use another folder. Where its
  * folder can't be seen, the record still counts: checking a sign-in once too often costs nothing.
  */
-export function stillThatPeer(harness: string, started: { folder: string; pid?: number }, pid: number | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
+export function stillThatPeer(harness: string, started: { folder: string; pid?: number; usual?: boolean }, pid: number | undefined, env: NodeJS.ProcessEnv = process.env): boolean {
   const known = ACCOUNT_HARNESSES[harness];
   if (!known || !started.pid || !pid || started.pid === pid) return true;
   let raw: string;
@@ -1488,6 +1517,9 @@ export function stillThatPeer(harness: string, started: { folder: string; pid?: 
   const entries = raw.split("\0");
   const value = (name: string) => entries.find((entry) => entry.startsWith(`${name}=`))?.slice(name.length + 1).trim();
   const told = value(known.variable);
+  // Claude keeps its sign-in beside its usual folder, and inside the folder once the variable names one. So a
+  // program told to use the usual folder is on another sign-in than one that was told nothing.
+  if (known.beside && started.usual !== undefined && Boolean(told) === started.usual) return false;
   let folder: string;
   if (!told) folder = join(value("HOME") || env.HOME?.trim() || homedir(), known.usual);
   else if (isAbsolute(told)) folder = told;
