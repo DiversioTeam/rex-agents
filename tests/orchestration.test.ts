@@ -1245,7 +1245,7 @@ test("Parent consultation binds recipient process, scope, depth and request line
   assert.equal(result.fidelity, "screen_advisory");
 });
 
-test("Hidden cwd requires an explicit local pin matching the exact lease and live process", async t => {
+test("A hidden folder is reached by the pane's own ID while its lease holds, and by a typed lease that matches", async t => {
   const { fake, registry, add, env } = mockConversation(t);
   const target = "block:hidden";
   add("codex", target, undefined);
@@ -1254,15 +1254,135 @@ test("Hidden cwd requires an explicit local pin matching the exact lease and liv
     sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: true }, opts.env);
   await updateLease(leaseId, { status: "active", blockId: target, spawnedPid: process.pid,
     spawnedStartSig: getProcessStartSignature(process.pid) }, opts.env);
-  await assert.rejects(askPeer(fake, registry, opts), /doesn't show the folder/);
+  const asked: string[] = [];
+  fake.onSubmit = (_block, text) => void asked.push(text);
+  // Its ID is enough: the lease says which folder it was opened in. A wrong lease, typed, is still wrong.
+  assert.equal((await askPeer(fake, registry, opts)).status, "delivered");
   await assert.rejects(askPeer(fake, registry, { ...opts, leaseId: "wrong" }), /doesn't show the folder/);
   await assert.rejects(askPeer(fake, registry, { ...opts, leaseId, allowCrossRepo: true }), /exact block/);
+  // Its kind is not its name: that could be any pane of that kind.
+  await assert.rejects(askPeer(fake, registry, { ...opts, target: "codex" }), /doesn't show the folder.*by that ID or by its name/);
   const pinned = { ...opts, leaseId };
   assert.equal((await askPeer(fake, registry, pinned)).status, "delivered");
+  assert.equal(asked.length, 2);
   fake.screens.set(target, "unrecognized editor");
   assert.equal((await askPeer(fake, registry, pinned)).status, "failed");
+  assert.equal((await askPeer(fake, registry, opts)).status, "failed");
   await updateLease(leaseId, { spawnedStartSig: "stale" }, opts.env);
   await assert.rejects(askPeer(fake, registry, pinned), /doesn't show the folder/);
+  await assert.rejects(askPeer(fake, registry, opts), /doesn't show the folder/);
+  assert.equal(asked.length, 2);
+});
+
+test("HIDDEN-10 a quick answer from Codex is read from its conversation, not off the screen, and the pane can be read after it", async t => {
+  const fake = new FakeRexClient();
+  const dir = mkdtempSync(join(tmpdir(), "rex-quick-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Codex as it is, looking for its conversations in a home of this test's own.
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  const e = { REX_BLOCK: "block:caller", REX_AGENTS_STATE_DIR: join(dir, "state"), HOME: dir };
+  const target = "block:quick";
+  fake.blocks.push({ block_id: target, creator_name: "com.superlogical.terminal" });
+  fake.processes.set(target, { foreground: { name: "codex", cwd: undefined, pid: process.pid } });
+  fake.screens.set(target, editors.codex!);
+  fake.statuses.set(target, [{ state: "idle", app: "codex", owner: { pid: process.pid } }]);
+  const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false }, e);
+  await updateLease(lease.leaseId, { status: "active", blockId: target, spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) }, e);
+
+  const day = join(dir, ".codex", "sessions", "2026", "12", "26");
+  mkdirSync(day, { recursive: true });
+  const talk = join(day, "rollout-2026-12-26T10-00-00-01a00000-0000-7000-8000-00000000000a.jsonl");
+  fake.onSubmit = (_block, text) => {
+    const id = text.match(/request_id=(\w+)/)![1]!;
+    fake.screens.set(target, `${text}\n\n${editors.codex}`);
+    // Half a second on, after the first look for the conversation and within a second of it: the conversation
+    // is written, and the answer is on the screen in the same moment.
+    setTimeout(() => {
+      writeFileSync(talk, [
+        { type: "session_meta", payload: { id: "01a00000-0000-7000-8000-00000000000a", cwd: process.cwd(), parent_thread_id: null } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "from the conversation" }] } },
+        { type: "event_msg", payload: { type: "task_complete" } },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      fake.screens.set(target, `${text}\n\nBEGIN-${id}\nfrom the screen\nEND-${id}\n\n${editors.codex}`);
+    }, 500);
+  };
+  const done = await askPeer(fake, registry, { target, prompt: "hello", waitReplyMs: 8_000, env: e });
+  assert.deepEqual([done.status, done.fidelity, done.replyMarkdown], ["completed", "structured_transcript", "from the conversation"]);
+  // The pane is known now: reading it needs no screen.
+  const read = peekPeer(fake, registry, { target, env: e });
+  assert.deepEqual([read.fidelity, read.transcriptConfidence, read.turns.at(-1)?.text], ["structured_transcript", "exact", "from the conversation"]);
+  // Known by the harness's own process, also when the answer came while a tool of its ran in front, and
+  // written down once, not at every look.
+  assert.equal(readPaneRegistration(target, process.pid, e)?.pid, process.pid);
+  const { readRequestRecord } = await import("../src/rex/state.js");
+  assert.equal(readRequestRecord(done.requestId, e)?.transcriptConfidence, "exact");
+});
+
+test("HIDDEN-9 a pane opened here is asked and read by its name where its folder is hidden, and only then", async t => {
+  const { setPaneAlias } = await import("../src/rex/state.js");
+  const { fake, registry, add, env } = mockConversation(t);
+  const e = env("block:caller");
+  const target = "block:mine";
+  add("codex", target, undefined);
+  const asked: string[] = [];
+  fake.onSubmit = (_block, text) => void asked.push(text);
+  const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false }, e);
+  const hold = { status: "active" as const, blockId: target, spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) };
+  await updateLease(lease.leaseId, hold, e);
+  await setPaneAlias({ alias: "reviewer", blockId: target, serverInstanceId: fake.who.instance_id, hostId: fake.who.host_id, harness: "codex" }, e);
+  const ask = (more = {}) => askPeer(fake, registry, { target: "@reviewer", prompt: "hello", noWait: true, env: e, ...more });
+
+  assert.equal((await ask()).status, "delivered", "by its name");
+  assert.equal((await ask({ target })).status, "delivered", "by its ID");
+  assert.equal(asked.length, 2);
+  // Reading it gets as far as the conversation: the folder no longer stands in the way.
+  const read = peekPeer(fake, registry, { target: "@reviewer", allowScreenFallback: true, env: e });
+  assert.deepEqual([read.blockId, read.cwd, read.fidelity], [target, process.cwd(), "screen_advisory"]);
+  assert.throws(() => peekPeer(fake, registry, { target: "@reviewer", env: e }), /Structured transcript is unavailable/);
+
+  // What the lease says about the folder is what scope is measured with.
+  const found = (opts = {}) => discoverAgents(fake, registry, { env: e, namedBlock: "@reviewer", ownNamedLease: true, ...opts });
+  assert.deepEqual(found().agents.map((a) => [a.blockId, a.cwd, a.ownLeasePin]), [[target, process.cwd(), lease.leaseId]]);
+  assert.deepEqual(found({ ownNamedLease: false }).agents, [], "only who asks for it by name");
+  assert.deepEqual(found({ namedBlock: undefined }).agents, [], "a list names nothing");
+  await updateLease(lease.leaseId, { cwd: tmpdir() }, e);
+  await assert.rejects(ask(), /@reviewer|doesn't show the folder|scope/, "opened for another folder");
+  assert.throws(() => peekPeer(fake, registry, { target, allowScreenFallback: true, env: e }));
+  await updateLease(lease.leaseId, { cwd: process.cwd() }, e);
+
+  // Another program in the pane, or a pane that is no longer leased, ends it.
+  await updateLease(lease.leaseId, { spawnedStartSig: "stale" }, e);
+  await assert.rejects(ask({ target }), /doesn't show the folder/);
+  await updateLease(lease.leaseId, hold, e);
+  assert.equal((await ask({ target })).status, "delivered");
+  await updateLease(lease.leaseId, { status: "released" }, e);
+  await assert.rejects(ask({ target }), /doesn't show the folder/);
+  await updateLease(lease.leaseId, hold, e);
+
+  // A folder that can be seen is believed before the lease, as it always was.
+  fake.processes.get(target)!.foreground!.cwd = process.cwd();
+  assert.equal(found().agents[0]?.ownLeasePin, undefined);
+  fake.processes.get(target)!.foreground!.cwd = tmpdir();
+  await assert.rejects(ask({ target }));
+  fake.processes.get(target)!.foreground!.cwd = undefined;
+
+  // Another machine keeps its own rule.
+  const far = mockConversation(t);
+  Object.assign(far.fake, { server: "box", who: { ...far.fake.who, block_id: undefined } });
+  const fe = far.env("block:caller");
+  far.add("codex", target, undefined);
+  const theirs = await createPreSpawnLease({ hostId: far.fake.who.host_id, serverInstanceId: far.fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: "/srv/project", ephemeral: false }, fe);
+  await updateLease(theirs.leaseId, hold, fe);
+  await assert.rejects(askPeer(far.fake, far.registry, { target, prompt: "hello", noWait: true, env: fe }), /doesn't show the folder.*--lease-id/);
+  // Reading takes no lease: the advice is one that works for reading, and it does.
+  assert.throws(() => peekPeer(far.fake, far.registry, { target, env: fe }),
+    (err: Error) => /doesn't show the folder.*to read it, use rex-agents peek block:mine --host box --allow-cross-repo without --cwd\.$/.test(err.message) && !err.message.includes("--lease-id"));
+  assert.equal(peekPeer(far.fake, far.registry, { target, allowCrossRepo: true, env: fe }).blockId, target);
+  assert.equal(asked.length, 3);
 });
 
 test("HIDDEN-1 a new agent whose directory the system hides still gets its first question, here and on another machine", async t => {
@@ -1281,11 +1401,16 @@ test("HIDDEN-1 a new agent whose directory the system hides still gets its first
     assert.equal(initialAskOutcome?.status, "delivered", server ?? "this machine");
     assert.equal(asked.length, 1);
 
-    // Nobody else's word is taken for that directory, and the refusal says what to do.
+    // Nobody else's word is taken for that directory, and the refusal says what to do. On this machine the
+    // pane's own ID says which lease is meant; on another one the lease is typed.
     const again = { target: "block:new1", prompt: "again", noWait: true, env: e, ...(server ? { cwdFilter: "/srv/project" } : {}) };
-    await assert.rejects(askPeer(fake, binary, again), new RegExp("doesn't show the folder.*--lease-id " + lease.leaseId));
+    if (server) await assert.rejects(askPeer(fake, binary, again), new RegExp("doesn't show the folder.*--lease-id " + lease.leaseId));
+    else {
+      assert.equal((await askPeer(fake, binary, again)).status, "delivered");
+      assert.equal(asked.pop()?.includes("again"), true);
+    }
     await assert.rejects(askPeer(fake, binary, { ...again, target: "codex" }), /doesn't show the folder/);
-    assert.deepEqual(discoverAgents(fake, binary, { env: e }).hiddenDirectory, [{ blockId: "block:new1", harness: "codex", leaseId: lease.leaseId }]);
+    assert.deepEqual(discoverAgents(fake, binary, { env: e }).hiddenDirectory, [{ blockId: "block:new1", harness: "codex", leaseId: lease.leaseId, ...(server ? {} : { byName: true }) }]);
     assert.equal(discoverAgents(fake, binary, { env: e, allowCrossRepo: true }).hiddenDirectory, undefined);
 
     // Exactly the pane this caller opened, by its lease.
@@ -1330,7 +1455,8 @@ test("HIDDEN-2 an answer from another machine is found when that harness hides H
       if (!frame) answer = () => `fine\n<!-- REX_AGENTS_EOF:${id} -->`;
       fake.screens.set(target, `${text}\n\n${answer(id)}\n\n${editor}`);
     };
-    const done = await askPeer(fake, registry, { target, prompt: "hello", cwdFilter: "/srv/project", waitReplyMs: 3_000, env: e });
+    // The wait ends when the answer is seen. The limit is only for a machine too busy to look in three seconds.
+    const done = await askPeer(fake, registry, { target, prompt: "hello", cwdFilter: "/srv/project", waitReplyMs: 15_000, env: e });
     assert.deepEqual([done.status, done.replyMarkdown], ["completed", "fine"], harness);
     // The question alone, with its own mention of the markers, is no answer.
     fake.screens.set(target, editor);
@@ -1357,6 +1483,27 @@ test("HIDDEN-3 the first question waits until the editor is drawn", async t => {
   assert.equal(initialAskOutcome?.status, "delivered", initialAskOutcome?.error);
 });
 
+test("HIDDEN-3b a harness that goes back to work before its editor is drawn is waited for again", async t => {
+  const { spawnPeerInRex } = await import("../src/core/spawn.js");
+  const { fake, registry, add, env } = mockConversation(t);
+  const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+  add("codex", "block:new1", process.cwd());
+  const editor = fake.screens.get("block:new1")!;
+  // Idle with half an editor, back to work, idle again, and only then the whole editor.
+  fake.screens.set("block:new1", editor.split("\n")[0]!);
+  const idle = fake.statuses.get("block:new1")!;
+  const start = Date.now();
+  setTimeout(() => fake.statuses.set("block:new1", [{ state: "working", app: "codex", owner: { pid: process.pid } }]), 1_200);
+  setTimeout(() => fake.statuses.set("block:new1", idle), 3_600);
+  setTimeout(() => fake.screens.set("block:new1", editor), 5_000);
+  let sentAfter = 0;
+  fake.onSubmit = () => void (sentAfter = Date.now() - start);
+  const { initialAskOutcome } = await spawnPeerInRex(fake, binary, { harness: "codex", initialPrompt: "hello", noWait: true, env: env("block:caller") });
+  // Three seconds of patience had passed since the first idle report when the second one came.
+  assert.equal(initialAskOutcome?.status, "delivered", initialAskOutcome?.error);
+  assert.ok(sentAfter >= 5_000, `sent after ${sentAfter} ms, before the editor was there`);
+});
+
 test("HIDDEN-4 a group's first question arrives too, and a launch that may not ask opens nothing", async t => {
   const { spawnPeerInRex } = await import("../src/core/spawn.js");
   const { fanoutPeers } = await import("../src/core/fanout.js");
@@ -1378,8 +1525,74 @@ test("HIDDEN-4 a group's first question arrives too, and a launch that may not a
     const id = text.match(/request_id=(\w+)/)![1]!;
     fake.screens.set(block, `${text}\n\nBEGIN-${id}\nfine\nEND-${id}\n\n${editor}`);
   };
-  const { results } = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 5_000, env: e });
+  const { results } = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 15_000, env: e });
   assert.deepEqual([opened, results[0]?.status, results[0]?.error, results[0]?.replyMarkdown], [1, "completed", undefined, "fine"]);
+});
+
+test("ASK-NEXT a new pane's next question is given as a command that works from where it was opened", async t => {
+  const { askNextCommand, spawnPeerInRex } = await import("../src/core/spawn.js");
+  const lease = { leaseId: "0123456789ab", cwd: process.cwd() };
+  const pane = { blockId: "block:new1", lease };
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer" }, false), 'rex-agents ask @reviewer "your question"');
+  assert.equal(askNextCommand(pane, false), 'rex-agents ask block:new1 "your question"');
+  // Opened for another repository, it is out of scope for a plain question from here.
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer", lease: { ...lease, cwd: tmpdir() } }, false), 'rex-agents ask @reviewer --allow-cross-repo "your question"');
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer" }, false, tmpdir()), 'rex-agents ask @reviewer --allow-cross-repo "your question"');
+  // This machine reached by its own name is this machine.
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer", server: "me" }, false), 'rex-agents ask @reviewer "your question"');
+  // Another machine: the ID and the lease, and a name with a space is one word.
+  assert.equal(askNextCommand({ ...pane, alias: "reviewer", server: "my box", lease: { ...lease, cwd: "/srv/project" } }, true),
+    `rex-agents ask block:new1 --host 'my box' --lease-id 0123456789ab "your question"`);
+
+  // And what it says is true: the command it gives reaches the pane, here and there.
+  for (const server of [undefined, "box"]) {
+    const { fake, registry, add, env } = mockConversation(t);
+    if (server) Object.assign(fake, { server, who: { ...fake.who, block_id: undefined } });
+    const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+    const e = { ...env("block:caller"), REX_AGENTS_REMOTE_BIN_CODEX: "/opt/bin/codex" };
+    add("codex", "block:new1", undefined);
+    const opened = await spawnPeerInRex(fake, binary, { harness: "codex", alias: "reviewer", env: e, ...(server ? { cwd: "/srv/project" } : {}) });
+    const words = askNextCommand(opened, Boolean(server)).split(" ");
+    assert.deepEqual(words.slice(0, 2), ["rex-agents", "ask"]);
+    const flag = (name: string) => words.includes(name) ? words[words.indexOf(name) + 1] : undefined;
+    assert.equal(flag("--host"), server);
+    const asked = await askPeer(fake, binary, { target: words[2]!, prompt: "hello", noWait: true, env: e,
+      ...(flag("--lease-id") ? { leaseId: flag("--lease-id") } : {}), allowCrossRepo: words.includes("--allow-cross-repo") });
+    assert.equal(asked.status, "delivered", server ?? "this machine");
+  }
+});
+
+test("HIDDEN-4b a question in a group that does not finish says how to close the pane it left open", async t => {
+  const { fanoutPeers } = await import("../src/core/fanout.js");
+  for (const server of [undefined, "my box"]) {
+    const { fake, registry, add, env } = mockConversation(t);
+    if (server) Object.assign(fake, { server, who: { ...fake.who, block_id: undefined } });
+    const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+    const e = { ...env("block:caller"), REX_AGENTS_REMOTE_BIN_CODEX: "/opt/bin/codex" };
+    add("codex", "block:new1", undefined);
+    const where = server ? { cwd: "/srv/project" } : {};
+    const close = `rex-agents close block:new1 --include-needs-human${server ? " --host 'my box'" : ""}`;
+    // The question is taken and never answered.
+    const late = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 600, env: e, ...where });
+    assert.deepEqual([late.results[0]?.ok, late.keptPanes, late.results[0]?.closeCommand], [false, ["block:new1"], close], JSON.stringify(late.results[0]));
+    if (server) continue;
+    // The pane takes no question at all: the reason is followed by the command, once.
+    fake.onSubmit = () => { throw new Error("The pane went away."); };
+    const failed = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 600, env: e, ...where });
+    const [one] = failed.results;
+    assert.equal(one?.ok, false);
+    assert.equal(one?.closeCommand, close);
+    assert.equal(one?.error?.split("rex-agents close ").length, 2, one?.error);
+    assert.ok(one?.error?.endsWith(`Its pane is still open. To close it, run ${close}.`), one?.error);
+    // One that answered is closed, and has nothing to close.
+    const editor = fake.screens.get("block:new1")!;
+    fake.onSubmit = (block, text) => {
+      const id = text.match(/request_id=(\w+)/)![1]!;
+      fake.screens.set(block, `${text}\n\nBEGIN-${id}\nfine\nEND-${id}\n\n${editor}`);
+    };
+    const fine = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 15_000, env: e, ...where });
+    assert.deepEqual([fine.results[0]?.ok, fine.results[0]?.closeCommand, fine.results[0]?.error], [true, undefined, undefined]);
+  }
 });
 
 test("HIDDEN-5 a launch's first question goes to no other process, also when its folder can be seen", async t => {
@@ -1446,7 +1659,7 @@ test("HIDDEN-6 the note about agents left out says no more than scope allows", a
   await updateLease(lease.leaseId, hold, e);
   assert.equal(hidden(), undefined, "opened for another folder: not a word");
   await updateLease(lease.leaseId, { cwd: process.cwd() }, e);
-  assert.deepEqual(hidden(), [{ harness: "codex", blockId: "block:theirs", leaseId: lease.leaseId }]);
+  assert.deepEqual(hidden(), [{ harness: "codex", blockId: "block:theirs", leaseId: lease.leaseId, byName: true }]);
   await updateLease(lease.leaseId, { spawnedStartSig: "stale" }, e);
   assert.deepEqual(hidden(), [{ harness: "codex" }], "a lease that no longer holds gives no advice that fails");
 
@@ -1460,6 +1673,35 @@ test("HIDDEN-6 the note about agents left out says no more than scope allows", a
   // An exact ID is explained even when another agent of that kind is in scope.
   add("codex", "block:visible", process.cwd());
   await assert.rejects(askPeer(fake, registry, { target: "block:theirs", prompt: "hello", noWait: true, env: e }), /block:theirs runs codex.*doesn't show the folder.*without --cwd/);
+});
+
+test("HOSTS-ID a made-up block ID on another machine, or somebody else's pane there, is called that and nothing wider is suggested", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  Object.assign(fake, { server: "box", who: { ...fake.who, block_id: undefined } });
+  const e = env("block:caller");
+  const ask = (target: string, more = {}) => askPeer(fake, registry, { target, prompt: "hello", noWait: true, env: e, ...more });
+  const plain = (target: string) => new RegExp(`^Error: No such pane on "box", or not yours: ${target}\\.$`);
+  // Nothing is there at all, then somebody else's agent is.
+  await assert.rejects(ask("block:made-up"), plain("block:made-up"));
+  add("codex", "block:theirs", "/srv/project");
+  await assert.rejects(ask("block:made-up"), plain("block:made-up"));
+  await assert.rejects(ask("block:theirs"), plain("block:theirs"));
+  assert.throws(() => peekPeer(fake, registry, { target: "block:theirs", env: e }), plain("block:theirs"));
+  await assert.rejects(ask("block:made-up", { cwdFilter: "/srv/project" }), plain("block:made-up"));
+  await assert.rejects(ask("block:made-up", { allowCrossRepo: true }), plain("block:made-up"));
+  await assert.rejects(ask("block:\u001b[31mred\nRun: this"), (err: Error) => !/[\u001b\n]/.test(err.message) && /^No such pane on "box", or not yours: /.test(err.message));
+  // Somebody else's pane is still reached by who says so in so many words.
+  assert.equal((await ask("block:theirs", { cwdFilter: "/srv/project" })).status, "delivered");
+  assert.equal((await ask("block:theirs", { allowCrossRepo: true })).status, "delivered");
+
+  // A pane that was opened from here and is somewhere else than asked keeps the advice that helps.
+  const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id, sessionId: "session:1", harness: "codex", cwd: "/srv/other", ephemeral: false }, e);
+  await updateLease(lease.leaseId, { status: "active", blockId: "block:theirs", spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) }, e);
+  await assert.rejects(ask("block:theirs", { cwdFilter: "/srv/elsewhere" }), /No peer agent panes found on remote host "box".*--cwd/);
+  // A name that is no block ID, and a made-up ID on this machine, are told what they were told before.
+  await assert.rejects(ask("nobody"), /No peer agent/);
+  const here = mockConversation(t);
+  await assert.rejects(askPeer(here.fake, here.registry, { target: "block:made-up", prompt: "hello", noWait: true, env: here.env("block:caller") }), /No peer agent panes found in the current scope/);
 });
 
 test("HIDDEN-7 the instruction itself, wrapped in a narrow pane, is no answer", async () => {

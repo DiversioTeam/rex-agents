@@ -41,7 +41,7 @@ test("PEER-3 peek distinguishes an exact pending session from missing evidence",
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, "rex");
   writeFileSync(bin, readFileSync("tests/fixtures/rex.cjs"), { mode: 0o755 });
-  const env = { ...process.env, REX_AGENTS_STATE_DIR: dir, REX_CLI_PATH: bin, REX_BLOCK: "block:caller",
+  const env: NodeJS.ProcessEnv = { ...process.env, REX_AGENTS_STATE_DIR: dir, REX_CLI_PATH: bin, REX_BLOCK: "block:caller",
     LOG: join(dir, "log"), FAKE_PID: String(process.pid), ANTIGRAVITY_APP_DATA_DIR: dir };
   const peek = () => JSON.parse(spawnSync(process.execPath, ["dist/src/cli.js", "peek", "block:target", "--json"], { env, encoding: "utf8" }).stdout);
   assert.match(peek().error, /unavailable/);
@@ -49,7 +49,15 @@ test("PEER-3 peek distinguishes an exact pending session from missing evidence",
   const out = peek();
   assert.equal(out.transcriptStatus, "pending_first_turn");
   assert.deepEqual(out.turns, []);
-  assert.match(out.framedOutput, /no conversation yet/i);
+  assert.match(out.framedOutput, /No conversation yet\. Waiting for the first turn\./);
+  assert.equal(out.unsentDraft, undefined);
+  // Somebody has typed there and not sent it: that is said, and what was typed is not.
+  env.FAULT = "draft";
+  const typed = peek();
+  assert.equal(typed.transcriptStatus, "pending_first_turn");
+  assert.equal(typed.unsentDraft, true);
+  assert.match(typed.framedOutput, /No conversation yet\. Something is typed in its editor and not sent: a question to this pane is refused until/);
+  assert.doesNotMatch(JSON.stringify(typed), /keep this draft/);
 });
 
 test("PEER-4 blocked startup gives targeted cleanup and local read-only recovery", (t) => {

@@ -22,6 +22,10 @@ local-ci run --no-github
 - **Portability & Rehearsal Gate (`scripts/check-constraints.sh`):** verifies `CLAUDE.md` pointer, `SKILL.md` <= 500 lines, zero hardcoded `/Users/` or `/home/` paths in `src/`, `skills/`, or `scripts/`, offline `scripts/install.sh` installation rehearsal, and Ruby syntax check (`ruby -c`) on generated `Formula/rex-agents.rb`.
 - **Shell & Workflow Security:** `sh -n scripts/install.sh`, `shellcheck scripts/*.sh`, `pinact run --check`, and `zizmor --persona regular .github/workflows`.
 
+## The tests as GitHub runs them
+
+`scripts/test-like-github.sh` is the gate's last step. It runs the built tests once more without Rex on the path, with an empty home folder and with a folder for temporary files that is reached through a link, as on macOS runners. A test that leans on this machine's Rex, on somebody's home folder or on a path being its own real path fails here before a push, not after it. Where Rex is installed in a place this tool looks in whatever the path says (`/Applications`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`), the script says so and tries the linked folder only.
+
 ## Common Failures
 
 - Adding `prepublishOnly` or `prepare` to `package.json` -> blocked by `scripts/check-tarball.mjs`; keep build steps explicit in `.local-ci.toml` and `.github/workflows/`.

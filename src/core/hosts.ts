@@ -444,19 +444,33 @@ export async function readHosts(rex: RexClient, opts: ReadHostsOptions): Promise
   return { self, machines: [...(wantsSelf ? [mine] : []), ...answers.map((answer) => answer.view)] };
 }
 
+/** How a harness is started on another machine. Without one: whether the machine was seen without it, or was not seen. */
+export interface HarnessOnHost {
+  start?: string[];
+  /** The machine answered in full and has no such program where programs are looked for. */
+  notInstalled?: boolean;
+  /** What stopped the look, in the words a person is told. */
+  problem?: string;
+}
+
 /**
  * Where a harness starts on another machine. Known from the last look around if it is still the same machine,
- * otherwise one look finds out. Undefined when it isn't installed there or nothing could look.
+ * otherwise one look finds out. Without a start, the answer says whether the harness isn't installed there or
+ * the look could not be made.
  */
-export async function findHarnessOnHost(label: string, hostId: string, harness: string, binary: string, env: NodeJS.ProcessEnv = process.env): Promise<string[] | undefined> {
+export async function findHarnessOnHost(label: string, hostId: string, harness: string, binary: string, env: NodeJS.ProcessEnv = process.env): Promise<HarnessOnHost> {
   const known = [...rememberedHosts(env)].find(([name]) => name.toLowerCase() === label.toLowerCase())?.[1];
   // A day later the program may have moved.
-  if (known?.hostId && known.hostId === hostId && Date.now() - Date.parse(known.seenAt) < 24 * 3_600_000 && known.report.harnesses[harness]) return known.report.harnesses[harness];
+  if (known?.hostId && known.hostId === hostId && Date.now() - Date.parse(known.seenAt) < 24 * 3_600_000 && known.report.harnesses[harness]) return { start: known.report.harnesses[harness] };
   const until = Date.now() + QUICK_MS;
   try {
-    return (await lookAround(rexOn(binary, label, env, until), rexOn(binary, label, env, until + 3_000), [], until)).report?.harnesses[harness];
-  } catch {
-    return undefined;
+    const look = await lookAround(rexOn(binary, label, env, until), rexOn(binary, label, env, until + 3_000), [], until);
+    const start = look.report?.harnesses[harness];
+    if (start) return { start };
+    // Only an answer that came to its end says what is not there.
+    return look.report && look.done ? { notInstalled: true } : { problem: look.problem ?? "it took too long to look around" };
+  } catch (err) {
+    return { problem: err instanceof TooLong ? "it took too long to look around" : "it could not be reached" };
   }
 }
 

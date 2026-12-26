@@ -80,6 +80,79 @@ test("Claude adapter passes conformance and extracts final end_turn reply ignori
   }
 });
 
+test("Codex: the conversation that holds a request is found by that request, and two that hold it name nothing", async () => {
+  const { findRolloutByRequest } = await import("../src/adapters/codex.js");
+  const { utimesSync } = await import("node:fs");
+  const home = mkdtempSync(join(tmpdir(), "rex-agents-codex-req-"));
+  try {
+    const env = { CODEX_HOME: home };
+    const day = join(home, "sessions", "2026", "12", "26");
+    const old = join(home, "sessions", "2026", "11", "02");
+    mkdirSync(day, { recursive: true });
+    mkdirSync(old, { recursive: true });
+    const id = "ab".repeat(16);
+    const other = "cd".repeat(16);
+    const sent = Date.now();
+    const talk = (file: string, lines: object[], when = sent + 5_000) => {
+      writeFileSync(file, lines.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      utimesSync(file, when / 1000, when / 1000);
+      return file;
+    };
+    const meta = (thread: string, parent: string | null = null) => ({ type: "session_meta", payload: { id: thread, cwd: "/srv/project", parent_thread_id: parent } });
+    const user = (text: string) => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
+    const said = (text: string) => ({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } });
+    let clock = sent;
+    const look = (request = id, since = sent) => findRolloutByRequest(request, since, env, clock += 5_000);
+
+    // A conversation begun weeks ago and taken up again holds it: the file stays where it was begun.
+    const mine = talk(join(old, "rollout-2026-11-02T10-00-00-01a00000-0000-7000-8000-000000000001.jsonl"),
+      [meta("01a00000-0000-7000-8000-000000000001"), user("earlier"), said("fine"), user(`request_id=${id}\nWhat is left?`)]);
+    // One that only mentions the request, in an answer or in the middle of what a person wrote, does not hold it.
+    talk(join(day, "rollout-2026-12-26T10-00-00-01a00000-0000-7000-8000-000000000002.jsonl"),
+      [meta("01a00000-0000-7000-8000-000000000002"), user(`Tell me about request_id=${id}`), said(`request_id=${id}\nseen`)]);
+    // A helper the agent started for it is not the conversation.
+    talk(join(day, "rollout-2026-12-26T10-00-01-01a00000-0000-7000-8000-000000000003.jsonl"),
+      [meta("01a00000-0000-7000-8000-000000000003", "01a00000-0000-7000-8000-000000000001"), user(`request_id=${id}\nWhat is left?`)]);
+    // Another request, and one written before this one was sent.
+    talk(join(day, "rollout-2026-12-26T10-00-02-01a00000-0000-7000-8000-000000000004.jsonl"),
+      [meta("01a00000-0000-7000-8000-000000000004"), user(`request_id=${other}\nWhat is left?`)]);
+    const before = talk(join(day, "rollout-2026-12-26T09-00-00-01a00000-0000-7000-8000-000000000005.jsonl"),
+      [meta("01a00000-0000-7000-8000-000000000005"), user(`request_id=${id}\nWhat is left?`)], sent - 60_000);
+
+    assert.equal(look(), mine);
+    assert.equal(look("ef".repeat(16)), undefined, "a request nobody holds");
+    assert.equal(look(id, sent + 60_000), undefined, "nothing changed since then");
+    assert.equal(look(""), undefined);
+
+    // Asked again within the second, the folder is not walked again.
+    clock += 10_000;
+    assert.equal(findRolloutByRequest(id, sent, env, clock), mine);
+    assert.equal(findRolloutByRequest(id, sent, env, clock + 500), undefined);
+    assert.equal(findRolloutByRequest(id, sent, env, clock + 1_500), mine);
+    clock += 10_000;
+
+    // Two that hold it: neither is named.
+    utimesSync(before, (sent + 5_000) / 1000, (sent + 5_000) / 1000);
+    assert.equal(look(), undefined);
+
+    // The adapter says it found it, not that it is sure: whoever asked reads the request back out of it.
+    rmSync(before);
+    const snapshot = { blockId: "block:cx", title: "", process: { foreground: { pid: 601, name: "codex" }, ancestors: [] },
+      statusRecords: [{ state: "idle" as const, app: "codex", owner: { pid: 601 } }], resumeRecords: [] };
+    const detected = codexAdapter.detectProcess(snapshot)!;
+    const at = (request: string) => codexAdapter.resolveTranscript(snapshot, detected, { env, request: { id: request, sentAtMs: sent } });
+    assert.deepEqual(at("12".repeat(16)), { adapterId: "codex", status: "pending_first_turn", confidence: "none", evidence: "unmapped_fresh_or_closed_fd" });
+    clock += 10_000;
+    const second = "34".repeat(16);
+    talk(mine, [meta("01a00000-0000-7000-8000-000000000001"), user(`request_id=${second}\nAnd now?`)]);
+    assert.deepEqual(at(second), { adapterId: "codex", status: "ready", confidence: "inferred", evidence: "request_in_rollout",
+      sessionId: "01a00000-0000-7000-8000-000000000001", path: mine });
+    assert.equal(codexAdapter.resolveTranscript(snapshot, detected, { env }).confidence, "none", "nothing is looked for without a request");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("Codex adapter passes conformance and reads final_answer + task_complete", () => {
   const tmp = mkdtempSync(join(tmpdir(), "rex-agents-codex-"));
   try {

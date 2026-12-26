@@ -209,7 +209,7 @@ const options: Record<string, [string, string]> = {
   "--no-wait": ["--no-wait", "Return after pane delivery. Resume with wait."],
   "--prompt-file": ["--prompt-file PATH", "Read the question from a file. Use positional - for stdin."],
   "--parent": ["--parent REQUEST", "Continue a local peer request as its recipient. Inherits its depth and read-only limits."],
-  "--lease-id": ["--lease-id ID", "The lease ID of a pane you opened, with its block ID as the target. For a pane whose folder Rex cannot see. Both are in leases, also with --host."],
+  "--lease-id": ["--lease-id ID", "The lease ID of a pane you opened, with its block ID as the target. For a pane on another machine whose folder Rex cannot see: on this machine its ID or name is enough. Both are in leases, also with --host."],
   "--max-depth": ["--max-depth N", "Set the recursion limit for an existing pane. Default 1 unless configured. An inherited limit can't be raised."],
   "--allow-privileged-target": ["--allow-privileged-target", "Allow actions on a privileged, unleased target."],
   "--account": ["--account NAME", "New local peers only. Start on this named account. See rex-agents account."],

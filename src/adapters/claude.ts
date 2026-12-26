@@ -417,8 +417,11 @@ export const claudeAdapter: HarnessAdapter = {
       disallowed.push("Agent", "Task");
       subagentPolicyEnforced = true;
     }
-    if (disallowed.length > 0) {
-      args.push("--disallowedTools", disallowed.join(","));
+    // Each rule that was passed on is a word of its own: one in brackets can hold commas and spaces. The list is
+    // the last thing said, so no word after it is taken for a tool.
+    const more = [...new Set(opts.disallowedTools ?? [])].filter((tool) => tool && !tool.startsWith("-") && !disallowed.includes(tool));
+    if (disallowed.length > 0 || more.length > 0) {
+      args.push("--disallowedTools", ...(disallowed.length > 0 ? [disallowed.join(",")] : []), ...more);
     }
 
     return {

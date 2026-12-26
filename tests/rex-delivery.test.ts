@@ -394,6 +394,15 @@ test("PASTE-9 below a folded paste in wide Codex only the status lines from befo
   }
   await assert.rejects(check(`${chip}\n\n  do this · now`, undefined, "› "), /verify/, "nothing is known about the status lines");
   await assert.rejects(check(`${chip}\n\n  do this now`, undefined, "›\n\n  do this now"), /verify/, "a draft that starts with an empty line");
+  // Only the shortcuts may be gone from the last row. One that also lost its warning count, or a row that never
+  // had shortcuts and lost its first words, is not the row from before.
+  const less = `${status}\n${" ".repeat(52)}f2 to view`;
+  assert.equal(less.split("\n").at(-1)!.length, after.split("\n").at(-1)!.length);
+  await assert.rejects(check(`${chip}\n\n${less}`), /verify/);
+  await assert.rejects(check(`${chip}\n\n${after}`, `${chip}\n\n${less}`), /changed/);
+  const noShortcuts = `› Ask Codex to do anything\n\n${status}`;
+  await check(`${chip}\n\n${status}`, undefined, noShortcuts);
+  await assert.rejects(check(`${chip}\n\n${status.replace("  0 in · ", " ".repeat(9))}`, undefined, noShortcuts), /verify/);
   // Without warnings the whole row of shortcuts goes away.
   const plain = "› Ask Codex to do anything\n\n  o3 default · ~\n  ← for agents · ? for shortcuts";
   await check(`${chip}\n\n  o3 default · ~`, undefined, plain);

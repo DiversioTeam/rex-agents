@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import type { HarnessAdapter } from "../src/adapters/types.js";
 import { fanoutPeers } from "../src/core/fanout.js";
@@ -40,7 +41,7 @@ import {
   whichAccounts,
 } from "../src/core/accounts.js";
 import { createPreSpawnLease, getStateRoot, listActiveLeases, readAccountBinding, updateLease, writeAccountBinding } from "../src/rex/state.js";
-import { SHARED, UNREADABLE, codexMachineSettings, projectSignInSettings, seedClaudeNote, shareFolder, signInSettings, signInSettingsFor } from "../src/core/sharing.js";
+import { SHARED, UNREADABLE, codexMachineSettings, projectSignInSettings, seedClaudeNote, shareFolder, signInSettings, signInSettingsFor, unreadableSettings } from "../src/core/sharing.js";
 import { accountOptions, setTakesOver, shareAccount } from "../src/core/accounts.js";
 import { readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server.js";
@@ -138,6 +139,24 @@ test("one sign-in can't have two names, and a folder with another sign-in is ref
   assert.throws(() => resolveAccountLaunch("claude", "personal", env), /an account without a name.*Nothing was started/);
   // Half a switch is worse than none: no lines at all when one harness is wrong.
   assert.throws(() => accountShellLines("personal", undefined, env));
+});
+
+test("a switch that is refused for one harness links nothing for another", () => {
+  const env = home();
+  addAccount("company", { usual: true }, env);
+  addAccount("personal", { harnesses: ["claude", "codex"] }, env);
+  signIn(env, "claude", "personal", "org-personal");
+  adoptAccount("personal", ["claude"], env);
+  // The usual Claude folder got key bindings since the account was added. A start, or a switch, links them in.
+  writeFileSync(join(env.HOME!, ".claude", "keybindings.json"), "{}");
+  const linked = join(getAccountHome("claude", "personal", env), "keybindings.json");
+  // Claude is right and comes first. Codex is not signed in, so the switch is refused: nothing was linked.
+  assert.throws(() => accountShellLines("personal", undefined, env), /This shell was not moved to "personal"\.\n {2}Nobody is signed in to codex/);
+  assert.equal(existsSync(linked), false, "a refused switch changed a folder");
+  signIn(env, "codex", "personal", "acct-personal");
+  adoptAccount("personal", ["codex"], env);
+  assert.equal(accountShellLines("personal", undefined, env).length, 2);
+  assert.equal(realpathSync(linked), realpathSync(join(env.HOME!, ".claude", "keybindings.json")));
 });
 
 test("a launch on the usual account clears a variable the caller had set", () => {
@@ -1243,6 +1262,15 @@ test("every launch gets exactly one answer, and only a proof, a key that arrives
   const bare: NodeJS.ProcessEnv = { ...home(), CODEX_HOME: "/the/callers/own", CODEX_API_KEY: "invented-key-never-shown" };
   assert.equal(kinds(bare), "not_in_use / not_in_use");
   assert.deepEqual(paneLaunch("codex", {}, bare).prefix, []);
+  // What a named start takes away is read from the environment it was given, not from this program's own.
+  {
+    const given = home();
+    addAccount("company", { usual: true, harnesses: ["claude"] }, given);
+    assert.equal(process.env.CLAUDE_CODE_USE_SOMECLOUD, undefined);
+    const words = paneLaunch("claude", { account: "company" }, { ...given, CLAUDE_CODE_USE_SOMECLOUD: "1" }).prefix;
+    assert.ok(words.includes("CLAUDE_CODE_USE_SOMECLOUD") && words[words.indexOf("CLAUDE_CODE_USE_SOMECLOUD") - 1] === "-u", words.join(" "));
+    assert.ok(!paneLaunch("claude", { account: "company" }, given).prefix.includes("CLAUDE_CODE_USE_SOMECLOUD"));
+  }
   assert.equal(decideLaunch("agy", { how: "pane" }, bare).kind, "not_in_use");
   assert.match(JSON.stringify(decideLaunch("agy", { how: "pane", account: "personal" }, bare)), /refused.*No accounts for \\"agy\\"/);
 
@@ -1747,8 +1775,27 @@ test("settings that name another credential hold a named launch back, on every a
   writeFileSync(join(usual.claude, "settings.json"), "{half");
   const torn = answer("claude", "personal");
   assert.equal(torn.kind, "refused");
-  assert.match(torn.kind === "refused" ? torn.reason : "", /The claude settings of "personal" can't be read \(settings\.json in .*\), so it can't be told whether they name another credential\. Nothing was started\. Mend that file/);
+  // The file that is torn is the usual folder's, which the account's is a link to. It is named, once.
+  assert.equal(torn.kind === "refused" ? torn.reason : "", `This settings file can't be read: ${join(usual.claude, "settings.json")}. So it can't be told whether it names another credential than the sign-in of "personal". Mend that file. Nothing was started.\nOr start there as it is, whoever is signed in: add --as-is`);
   assert.equal(answer("claude", "personal", true).kind, "as_is");
+  // A project's own settings that are torn are the project's: the account's file is whole, and is not blamed.
+  writeFileSync(join(usual.claude, "settings.json"), JSON.stringify({ theme: "dark" }));
+  const project = tempDir("rex-agents-project-");
+  mkdirSync(join(project, ".git"));
+  mkdirSync(join(project, "api", ".claude"), { recursive: true });
+  writeFileSync(join(project, "api", ".claude", "settings.local.json"), "{half");
+  const inProject = decideLaunch("claude", { account: "personal", how: "pane", cwd: join(project, "api") }, env);
+  assert.match(inProject.kind === "refused" ? inProject.reason : "", new RegExp(`^This settings file can't be read: ${join(project, "api", ".claude", "settings.local.json").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\. `));
+  assert.doesNotMatch(inProject.kind === "refused" ? inProject.reason : "", /rex-agents\/accounts|\.claude\/settings\.json/);
+  // Both torn: both are named, and the words are about more than one.
+  writeFileSync(join(usual.claude, "settings.json"), "{half");
+  const both = decideLaunch("claude", { account: "personal", how: "pane", cwd: join(project, "api") }, env);
+  assert.match(both.kind === "refused" ? both.reason : "", /^These settings files can't be read: \S+\/\.claude\/settings\.json, \S+\/api\/\.claude\/settings\.local\.json\. So it can't be told whether they name .* Mend those files\. Nothing was started\./);
+  // What is set for the whole machine and can't be read is the machine's file.
+  const machine = tempDir("rex-agents-machine-");
+  writeFileSync(join(machine, "requirements.toml"), "[half");
+  assert.deepEqual(unreadableSettings("codex", getAccountHome("codex", "personal", env), usual.codex, [], undefined, machine), [join(machine, "requirements.toml")]);
+  assert.deepEqual(unreadableSettings("codex", getAccountHome("codex", "personal", env), usual.codex, []), []);
   rmSync(join(usual.claude, "settings.json"));
   assert.equal(answer("claude", "personal").kind, "proven", "no settings at all name nothing");
   writeFileSync(join(usual.claude, "settings.json"), JSON.stringify({ gcpAuthRefresh: "x" }));
@@ -2806,6 +2853,59 @@ test("the answer about Codex's hooks goes along to an account's folder", async (
     assert.equal(carryCodexHooks(linked, link), 2);
     for (const folder of [account, linked]) assert.ok(said().includes(`[hooks.state."${join(folder, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n`), folder);
     assert.equal(carryCodexHooks(linked, link), 0);
+  });
+
+  await t.test("two spellings of the usual folder that say different things settle on one, and stay there", () => {
+    const { hub, account, settings, said } = folders();
+    const link = `${hub}-link`;
+    symlinkSync(hub, link);
+    symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
+    symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
+    settings(`[hooks.state."${join(hub, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n\n[hooks.state."${join(link, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:bbb"\n`);
+    // One name for the account's hook, one answer written for it: the one under the folder's real path.
+    assert.equal(carryCodexHooks(account, link), 1);
+    const once = said();
+    assert.ok(once.includes(`[hooks.state."${join(account, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n`), once);
+    assert.equal(once.match(/account\/hooks\.json:pre_tool_use:0:0/g)?.length, 1);
+    // Said once. Before, the second spelling was written to a line that does not exist, and every start wrote again.
+    assert.equal(carryCodexHooks(account, link), 0);
+    assert.equal(said(), once);
+  });
+
+  await t.test("while somebody else writes the usual settings, nothing is written, and the lock is theirs to let go", () => {
+    const { hub, account, said } = folders();
+    symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
+    symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
+    const before = said();
+    const lock = join(hub, ".rex-agents-shared.json.lock");
+    mkdirSync(lock);
+    assert.equal(carryCodexHooks(account, hub), 0);
+    assert.equal(said(), before);
+    assert.ok(existsSync(lock), "a lock that is held was taken away");
+    // A lock nobody let go of for half a minute was left by a program that is gone.
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(lock, old, old);
+    assert.equal(carryCodexHooks(account, hub), 1);
+    assert.equal(existsSync(lock), false);
+  });
+
+  await t.test("eight accounts started in the same moment all get their answer", async () => {
+    const { hub, said } = folders();
+    const dir = dirname(hub);
+    const accounts = Array.from({ length: 8 }, (_, at) => join(dir, `account-${at}`));
+    for (const account of accounts) {
+      mkdirSync(account);
+      symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
+      symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
+    }
+    const sharing = pathToFileURL(resolve("dist/src/core/sharing.js")).href;
+    const one = (account: string) => new Promise<number>((done) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", `const { carryCodexHooks } = await import(${JSON.stringify(sharing)}); process.exit(carryCodexHooks(${JSON.stringify(account)}, ${JSON.stringify(hub)}) === 1 ? 0 : 1);`], { stdio: "ignore" });
+      child.on("exit", (code) => done(code ?? 1));
+    });
+    assert.deepEqual(await Promise.all(accounts.map(one)), accounts.map(() => 0));
+    for (const account of accounts) assert.ok(said().includes(`[hooks.state."${join(account, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n`), account);
+    assert.equal(existsSync(join(hub, ".rex-agents-shared.json.lock")), false);
   });
 
   await t.test("an answer the usual folder does not have takes nothing away from the account's", () => {

@@ -53,3 +53,10 @@ name = "Repository constraints and offline install/Homebrew rehearsal"
 needs = ["build"]
 command = ["bash", "scripts/check-constraints.sh"]
 github_context = "local/constraints"
+
+[[steps]]
+id = "bare"
+name = "Tests as a fresh GitHub runner runs them (no Rex, an empty home, a linked temporary folder)"
+needs = ["test"]
+command = ["bash", "scripts/test-like-github.sh"]
+github_context = "local/bare"

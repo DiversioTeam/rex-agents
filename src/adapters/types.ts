@@ -114,6 +114,11 @@ export interface InteractiveLaunchOptions {
   writeDir?: string;
   permissionProfile: PermissionProfile;
   subagentPolicy: SubagentPolicy;
+  /**
+   * Tools the peer may not use, in the harness's own words for them, on top of what the permissions take away.
+   * Only Claude Code has such a list. `account move` passes on what the pane it copies was started without.
+   */
+  disallowedTools?: readonly string[];
   env?: NodeJS.ProcessEnv;
 }
 
@@ -179,7 +184,12 @@ export interface HarnessAdapter {
   resolveTranscript(
     snapshot: BlockInspectionSnapshot,
     detected: DetectedHarness,
-    opts?: { captureScreen?: () => string; env?: NodeJS.ProcessEnv },
+    opts?: {
+      captureScreen?: () => string;
+      env?: NodeJS.ProcessEnv;
+      /** A request that was just sent to this pane. An adapter may look for the conversation that holds it. */
+      request?: { id: string; sentAtMs: number; /** Look now, whenever the last look was. */ atOnce?: boolean };
+    },
   ): TranscriptRef;
   readTranscript(
     ref: TranscriptRef,

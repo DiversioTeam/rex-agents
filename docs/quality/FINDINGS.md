@@ -561,7 +561,42 @@ GitHub runs the tests where no Rex is installed, and on macOS, where the folder 
 | AA07 | Breaking | Two calls for a move of the same pane at the same moment each saw no request, and the second cleared away what the first had just written, and started a second waiter. (little-person) | Looking, clearing away and writing a request are one step, under a lock for that pane. |
 | AA08 | Hurts | The new tab was asked what it reports, not what is known of it for certain, as the file Codex has open. (little-person) | Both are asked. |
 
-Left open after it:
+### What that review left open (2026-12-26, after 0.7.0)
 
-- Other tools a person banned in a pane of their own (`--disallowedTools` with anything else) do not go along to the copy.
+Everything the two reviewers called non-blocking, and two things found while getting the pull request green. Thirteen deliberate breaks, one or more for each row with code in it: all caught.
+
+| Row | Class | What was wrong | Now |
+| --- | --- | --- | --- |
+| AB01 | Hurts | A settings file that can't be read was blamed on the account's own, also when the torn one was a project's or the machine's. | The file is named: the account's, the usual folder's, the project's or the machine's. A link is named by where it leads, once. |
+| AB02 | Hurts | `acct use` linked the first harness's folder before the second harness was checked, so a refused switch had changed a folder. | All are checked, then all are linked. |
+| AB03 | Hurts | Who is signed in to a Claude folder was read beside the folder whenever its path was the usual one, also when it was named as a folder and Claude keeps the sign-in inside. | Decided by how the account names the folder, as everywhere else. |
+| AB04 | Hurts | With two spellings of the usual folder and different answers about one hook, the second answer was written to a line that does not exist. Every start wrote the settings again. | What each name is to say is worked out first. The later spelling stands, and the second call writes nothing. |
+| AB05 | Hurts | The shared `config.toml` was written without a lock: two Codex starts on different accounts in the same moment could lose one of the two answers. | Written under the lock the record of shared names uses. Eight starts at once keep eight answers. |
+| AB06 | Minor | What a pane's start takes away was read from this program's environment, not from the one the start was given. | From the one it was given. |
+| AB07 | Minor | `account move --status` with an empty `REX_BLOCK` stopped at the empty text. | Rex is asked which pane this is. |
+| AB08 | Hurts | Tools a person took away from a pane of their own, other than Agent and Task, did not go along to the copy. (Codex) | Every one goes along, each rule as a word of its own: one in brackets can hold commas and spaces. |
+| AB09 | Test | `HOSTS-19` looked for the program the asker started right after the asker ended. In three of five runs on GitHub, one Ubuntu job failed on it. | It looks for two seconds, and for a program whose length is this run's own. |
+| AB10 | Gate | Two faults showed only on GitHub: where no Rex is installed, and where the folder for temporary files is a link. | The gate runs the tests a second time that way (`scripts/test-like-github.sh`). A Rex in a place that can't be hidden is said, and then only the linked folder is tried. |
+| AB11 | Hurts | On a Mac the words of a running command come from `ps`, which says nothing about where one word ended. A rule in brackets arrived in pieces, so `Bash(git push *)` was passed on as three rules that match nothing, and `Bash(rm -rf *)` ended the list at `-rf`. (little-person, on the pull request for AB01 to AB10) | The pieces are put together again until the bracket closes, also after `--disallowedTools=`. A bracket that never closes takes nothing after it along. |
+
+## What the hosts pull request left open (2026-12-26, issue 37)
+
+Ten things were written down when the pull request for other machines was merged. None of them sent a question to the wrong place. All ten are taken up here.
+
+| # | Was | Found | Fixed |
+| --- | --- | --- | --- |
+| AK01 | Hurts | A second question to a Codex pane a person opened on Linux was refused, because Codex hides its folder there. The refusal gave a command with the lease ID, and `peek` was refused with advice that only works for `ask`. Seen for real in the release check of 0.7.0. | A pane `rex-agents` opened on this machine is asked and read by its ID or its name: the lease says which folder it was opened in, and the lease and the program are checked again before a paste and before Enter. Somebody else's pane, another program in the pane, a lease that ended, a caller from another repository and another machine are refused as before. `peek` gets advice that works for `peek`. |
+| AK02 | Hurts | On Linux nothing said which conversation a Codex pane writes, so `ask` read answers off the screen and `peek` found no conversation. | The conversation is found by the request that was just sent: its ID is long and random, only files changed since it was sent are read, a helper's conversation is left out, and two files that hold it name nothing. Whoever asked reads the request back out of it before it counts as certain. |
+| AK03 | Small | `spawn --as @name` did not say how to ask that pane next. | It says the command, and gives it as `askNext` in `--json`. A test asks with the command it gives, here and on another machine. |
+| AK04 | Small | `fanout` on another machine looked the same folder up once for each harness, and refused a missing one once for each. | One look before any pane opens, and one refusal. |
+| AK05 | Small | The wait for a new editor counted from the first idle report. A harness that went back to work and reported idle again was given no time to draw. | The wait starts again at the next idle report. |
+| AK06 | Small | Codex's last status row counted as the row from before whenever it kept its end, whatever was gone from its start. | Only when what is gone is the shortcuts. |
+| AK07 | Small | A made-up block ID on another machine, or somebody else's pane there, was told to try a wider scope, which finds neither and takes long there. | "No such pane, or not yours", and nothing more. A pane that was opened from here and is outside the folder that was asked for keeps the advice that helps. |
+| AK08 | Small | A harness missing on another machine "wasn't found, or looking took too long". Those are two things to do. | Not installed is said when the machine answered in full. Otherwise what stopped the look is said. |
+| AK09 | Small | `peek` on a pane with a draft nobody sent said "No conversation yet". | It says that something is typed and not sent, and that a question is refused until then. What was typed is not shown. |
+| AK10 | Small | A question in a `fanout` that did not finish left its pane open and gave no command to close it. | The command is in the error and in `closeCommand`. |
+| AK11 | Test | Two tests had time limits that a Mac at a load above 50 exceeded. Which two was not written down, and the machine that showed it can't be asked. | A best guess: the four tightest clocks in the tests for hidden folders and other machines were widened where the limit is not what the test proves (half a second for four million letters, ten seconds for a program that would hang for thirty, three and five seconds for an answer that ends the wait when it comes). If the two were others, they are still tight. |
+| AK12 | Hurts | A quick answer from Codex was on the screen within a second of the first look for its conversation. The second look was put off, the answer was taken from the screen, and the pane stayed unknown to `peek`. The pane was also written down under whatever ran in front, at every look. (little-person) | One more look, at once, before an answer is taken from the screen. The harness's own process is written down, once. |
+
+Each fix has a test that fails without it: every one was taken out again once, and its test failed.
 
