@@ -198,7 +198,9 @@ test("PASTE-2 literal arrows in a truncated question do not prove scrolling", as
 test("PASTE-2 Markdown quotations and dividers are part of the paste", async () => {
   const text = "First paragraph\n──────────\n> blockquote\nLast paragraph";
   for (const [harness, prefix] of [["codex", "› "], ["agy", "> "], ["claude", "❯ "], ["pi", ""]] as const) {
-    const capture = () => "────────────────\n" + prefix + text + "\n────────────────\nfooter";
+    // Claude Code draws every row after the first two columns in, under the text of the first.
+    const drawn = harness === "claude" ? text.replace(/\n/g, "\n  ") : text;
+    const capture = () => "────────────────\n" + prefix + drawn + "\n────────────────\nfooter";
     await confirmPaste({ harness, text, before: "", capture, recheck: capture, timeoutMs: 0 });
   }
   const capture = () => "› " + text;
@@ -225,7 +227,8 @@ test("PASTE-2 expanded editors preserve whitespace through soft wraps", async ()
   const text = 'An ordinary long line with "a b".\n\nDone';
   for (const harness of ["pi", "claude", "opencode", "aider", "custom"]) {
     const prefix = harness === "claude" ? "❯ " : harness === "aider" ? "ask> " : "";
-    const screen = prefix + text.replace("long line", "long\nline");
+    const wrapped = text.replace("long line", "long\nline");
+    const screen = prefix + (harness === "claude" ? wrapped.split("\n").map((row, i) => (i && row ? "  " + row : row)).join("\n") : wrapped);
     const capture = () => screen;
     await confirmPaste({ harness, text, before: "", capture, recheck: capture, timeoutMs: 0 });
     const changed = () => screen.replace("a b", "ab");
@@ -248,6 +251,45 @@ test("PASTE-2 Pi exposes the scroll count in the top border of a short question"
   await assert.rejects(confirmPaste({
     harness: "pi", text, before: "", capture: noScroll, recheck: noScroll, timeoutMs: 0,
   }), /Could not verify/);
+});
+
+test("PASTE-11 a line longer than a row of Claude Code's box is read whole, also when rows of it stand above the box", async () => {
+  const { claudeAdapter } = await import("../src/adapters/claude.js");
+  const text = "Remind me where we were: in payments-api, I asked to see the retry loop in src/charge.js (lines 8-12), then ran " +
+    "the tests: 1 passes, 1 fails ('a retry after a 504 does not charge the card twice', test/charge.test.js:30, got 2 expected 1). " +
+    "Likely cause: src/charge.js:9 makes a new key on every attempt (not yet checked against docs/provider-notes.md). No files changed. Then wait for me.";
+  const check = (screen: string) => confirmPaste({ harness: "claude", text, before: "❯ ", capture: () => screen, recheck: () => screen, timeoutMs: 0 });
+
+  // In a wide pane the whole line is in the box: the first row after the prompt, the others two columns in.
+  const rows: string[] = [""];
+  for (const word of text.split(" ")) {
+    if (rows.at(-1) && (rows.at(-1) + " " + word).length > 76) rows.push(word);
+    else rows[rows.length - 1] += (rows.at(-1) ? " " : "") + word;
+  }
+  const wide = "─".repeat(80);
+  const whole = ["● Moving this conversation.", "", wide, "❯ " + rows[0], ...rows.slice(1).map((row) => "  " + row), wide, "  ⏸ manual mode on"].join("\n");
+  await check(whole);
+  assert.notEqual(whole.replace("provider-notes", "provider-note"), whole);
+  await assert.rejects(check(whole.replace("provider-notes", "provider-note")), /Could not verify/);
+  // The rows after the first are two columns in. Rows at the left edge are not this box.
+  await assert.rejects(check(whole.replace(/\n  (?=\S)/g, "\n")), /Could not verify/);
+
+  // As Claude Code drew it in a pane 46 columns wide: five rows in the box, five above it.
+  const rule = "─".repeat(46);
+  const top = (above: number) => `─── ↑ ${above} more `.padEnd(46, "─");
+  const box = (above: number, shown: string[]) => ["● Moving this conversation.", "", top(above), ...shown, rule, "  ⏸ manual mode on"].join("\n");
+  const shown = ["  test/charge.test.js:30, got 2 expected 1).", "  Likely cause: src/charge.js:9 makes a new", "  key on every attempt (not yet checked",
+    "  against docs/provider-notes.md). No files", "  changed. Then wait for me."];
+  await check(box(5, shown));
+  assert.deepEqual(claudeAdapter.classifyScreen(box(5, shown)), { state: "ready", hasUnsentDraft: true });
+  // Another word in a row that is shown.
+  await assert.rejects(check(box(5, shown.map((row) => row.replace("No files", "Two files")))), /Could not verify/);
+  // More rows above than the start of this text fills: something else stands there before it.
+  await assert.rejects(check(box(11, shown)), /Could not verify/);
+  // Fewer than it needs: not this text.
+  await assert.rejects(check(box(3, shown)), /Could not verify/);
+  // Only its last words in the box prove nothing about the rest.
+  await assert.rejects(check(box(9, shown.slice(-1))), /Could not verify/);
 });
 
 test("PASTE-2 Pi counts characters on single-line paste badges", async () => {

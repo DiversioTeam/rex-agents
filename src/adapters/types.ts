@@ -164,6 +164,8 @@ export interface ComposerSnapshot {
   text: string;
   outside: string;
   piScroll?: string;
+  /** Claude Code's top rule when rows of the draft stand above its box: "─── ↑ 5 more ───". */
+  claudeScroll?: string;
 }
 
 export interface HarnessAdapter {
