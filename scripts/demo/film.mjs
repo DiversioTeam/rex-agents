@@ -23,9 +23,11 @@ export class Film {
    * above the other, sharing the column's `rows`. A pane without a block is an empty place, until `show` puts
    * one there. `steps` is the row of steps under the picture.
    */
-  constructor(stage, { panes, cols = 46, rows = 20, steps = [], perSecond = 8, idle = 1.2 }) {
+  constructor(stage, { panes, cols = 46, rows = 20, steps = [], perSecond = 8, idle = 1.2, dots = [] }) {
     const columns = panes.map((column) => [column].flat());
-    Object.assign(this, { stage, columns, panes: columns.flat(), cols, rows, steps, perSecond, step: 0, active: 0, running: false, texts: [] });
+    // `dots`: what this clip draws as dots beside the IDs. For one known place where a tool names the account,
+    // never as a way around the check below, which still stops a take for the same word anywhere else.
+    Object.assign(this, { stage, columns, panes: columns.flat(), cols, rows, steps, perSecond, step: 0, active: 0, running: false, texts: [], dots: [...IDS, ...dots] });
     for (const column of columns) {
       // Every box has a top and a bottom edge of its own.
       const each = Math.floor((rows + 2 - 2 * column.length) / column.length);
@@ -61,7 +63,7 @@ export class Film {
   /** One look at every pane, and one frame if anything changed. */
   snap() {
     const drawn = this.columns.map((column) => column.map((pane) => ({ ...pane, lines: this.look(pane), active: this.panes.indexOf(pane) === this.active })));
-    const rows = frame(drawn, this.caption(), IDS);
+    const rows = frame(drawn, this.caption(), this.dots);
     const said = rows.map(plain).join("\n");
     for (const [word, what] of this.stage.never) {
       if (!said.includes(word)) continue;

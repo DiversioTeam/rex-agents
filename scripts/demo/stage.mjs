@@ -23,14 +23,17 @@ function texts(value, field = "", out = []) {
  * start an agent, how to type and read, and `close()`, which must run whatever happens.
  */
 export async function openStage(options) {
-  // Agents print whole paths, so the invented home is nowhere under the real one: `/tmp/ada-…`, a folder only
-  // this user can open, gone when the stage closes.
+  // Agents print whole paths, so the invented home is nowhere under the real one. It is in the folder the
+  // system keeps for this user alone (`/run/user/…` on Linux, the user's own temporary folder on a Mac),
+  // only this user can open it, and it is gone when the stage closes.
   let tmp = tmpdir();
   try {
-    accessSync("/tmp", constants.W_OK);
-    tmp = "/tmp";
+    if (process.env.XDG_RUNTIME_DIR) {
+      accessSync(process.env.XDG_RUNTIME_DIR, constants.W_OK);
+      tmp = process.env.XDG_RUNTIME_DIR;
+    }
   } catch {
-    // No plain /tmp here: the system's own folder for temporary files.
+    // No such folder here: the system's own folder for temporary files.
   }
   const base = mkdtempSync(join(tmp, "ada-"));
   try {
@@ -43,9 +46,13 @@ export async function openStage(options) {
   }
 }
 
+// What a person has answered long ago: the first-run pages, and Claude Code's offer of its automatic mode
+// at a second start ("no, keep asking me").
+const ANSWERED = { hasCompletedOnboarding: true, theme: "dark", hasSeenAutoDefaultNudge: true };
+
 const HERE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src", "cli.js") }) {
+async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src", "cli.js"), second = {} }) {
   const real = homedir();
   const home = base;
   const bin = join(base, ".bin");
@@ -73,13 +80,18 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
   };
   signIn(join(real, ".claude", ".credentials.json"), join(home, ".claude", ".credentials.json"), (held) => (held.claudeAiOauth?.expiresAt ?? 0) - Date.now());
   signIn(join(real, ".codex", "auth.json"), join(home, ".codex", "auth.json"), () => null);
-  try {
-    const mine = JSON.parse(readFileSync(join(real, ".claude.json"), "utf8")).oauthAccount ?? {};
-    // Who the account is: its names, its address and its numbers. Not its role or its kind of plan.
-    for (const [field, text] of texts(mine)) if (text.length >= 4 && /name|mail|uuid|id$/i.test(field)) never.set(text, `"${field}" of the Claude account`);
-  } catch {
-    // No note about the account: nothing more to keep out.
-  }
+  // Who an account is: its names, its address and its numbers. Not its role or its kind of plan.
+  const who = (file, what) => {
+    try {
+      const account = JSON.parse(readFileSync(file, "utf8")).oauthAccount ?? {};
+      for (const [field, text] of texts(account)) if (text.length >= 4 && /name|mail|uuid|id$/i.test(field)) never.set(text, `"${field}" of ${what}`);
+      return account;
+    } catch {
+      // No note about the account: nothing more to keep out, and nothing to say who is signed in.
+      return undefined;
+    }
+  };
+  const mine = who(join(real, ".claude.json"), "the Claude account");
 
   cpSync(join(root, "examples", fixture), repo, { recursive: true });
   const git = (...args) => execFileSync("git", ["-c", "user.name=demo", "-c", "user.email=demo@example.com", ...args], { cwd: repo, stdio: "ignore" });
@@ -87,9 +99,7 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
   git("add", "-A");
   git("commit", "-q", "-m", fixture);
   // The invented folder is this recording's own, so both tools are told it is trusted, as a person would answer.
-  writeFileSync(join(home, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, theme: "dark",
-    // A second start of Claude Code offers its automatic mode. Answered here as "no, keep asking me".
-    hasSeenAutoDefaultNudge: true,
+  writeFileSync(join(home, ".claude.json"), JSON.stringify({ ...ANSWERED, oauthAccount: mine,
     projects: { [repo]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, projectOnboardingSeenCount: 3 } } }));
   writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ spinnerTipsEnabled: false, permissions: { defaultMode: "default", allow: ["Bash(rex-agents:*)", "Bash(node --test:*)", "Bash(npm test:*)"] } }));
   writeFileSync(join(home, ".codex", "config.toml"), `model_reasoning_effort = "low"\n\n[projects."${repo}"]\ntrust_level = "trusted"\n`);
@@ -128,6 +138,8 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
     home, repo, env, sid, never,
     run,
     rexAgents: (...args) => run("rex-agents", args),
+    /** A text with every word that may never be drawn struck out: for saying where one turned up. */
+    struck: (text) => [...never.keys()].sort((a, b) => b.length - a.length).reduce((out, word) => out.split(word).join("█".repeat(6)), String(text)),
     /** One pane's screen: `vt` with its colours, `text` without. */
     capture: (block, format = "vt") => run("rex", ["capture", "-s", sid, "-b", block, `--format=${format}`]),
     resize: (block, columns, rows) => void run("rex", ["api", "call", "-s", sid, "block.method", JSON.stringify({ block_id: block, method: "resize", args: { columns, rows } })]),
@@ -172,6 +184,22 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
       stage.key(block, "enter");
       await delay(2500);
       await stage.quiet(block);
+    },
+    /**
+     * A second account, named and signed in: `rex-agents account add`, the sign-in the recording was given
+     * (`second.claude`, a folder with `.credentials.json` and `.claude.json`) copied into the account's own
+     * folder, and `account adopt`. The copy is removed with the stage, like the first.
+     */
+    account(name, label) {
+      if (!second.claude) throw new Error("This clip moves a conversation to a second account. Give a second Claude sign-in: --second-claude FOLDER.");
+      run("rex-agents", ["account", "add", name, "--label", label]);
+      const folder = JSON.parse(run("rex-agents", ["account", "list", "--json"])).accounts.find((one) => one.account === name && one.harness === "claude").home;
+      signIn(join(second.claude, ".credentials.json"), join(folder, ".credentials.json"), (held) => (held.claudeAiOauth?.expiresAt ?? 0) - Date.now());
+      const kept = existsSync(join(folder, ".claude.json")) ? JSON.parse(readFileSync(join(folder, ".claude.json"), "utf8")) : {};
+      writeFileSync(join(folder, ".claude.json"), JSON.stringify({ ...kept, ...ANSWERED, oauthAccount: who(join(second.claude, ".claude.json"), "the second Claude account"),
+        projects: { ...kept.projects, [repo]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, projectOnboardingSeenCount: 3 } } }), { mode: 0o600 });
+      run("rex-agents", ["account", "adopt", name, "claude"]);
+      return folder;
     },
     /** A person's terminal in the project, in a pane of its own. */
     shell() {
