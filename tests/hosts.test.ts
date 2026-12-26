@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { compareLogin, hostsText, hostText } from "../src/core/host-text.js";
-import { closestName, LOOK_AROUND, readBasicAnswer, readLookAround } from "../src/core/hosts.js";
+import { closestName, findFolderOnHost, LOOK_AROUND, readBasicAnswer, readLookAround } from "../src/core/hosts.js";
 import { checkReport, findProject, gpusFromNvidia, linuxName, linuxPower, memoryFromMeminfo, memoryFromVmStat, projectMark, repositoryKey } from "../src/core/machine.js";
 import { quotable } from "../src/security/redact.js";
 import { accountMark, planWindow, windowName } from "../src/core/plan-usage.js";
-import { isRexClientSameAsLocal, readHostEntry, type RexClient, sameMachineAs } from "../src/rex/client.js";
+import { describeExit, isRexClientSameAsLocal, readHostEntry, type RexClient, sameMachineAs } from "../src/rex/client.js";
 
 /**
  * A Rex with several invented machines. The block it opens really runs the command it is given, with that machine's
@@ -499,16 +499,16 @@ test("HOSTS-17 the look around says the basics before it asks rex-agents, and su
 
 test("HOSTS-14 a peer opens on another machine without being told where its program is", (t) => {
   const w = world(t, [{ label: "tower", tool: says(REPORT) }, { label: "bare" }]);
-  w.run("spawn", "codex", "--host", "tower", "--cwd", "/srv/app");
+  w.run("spawn", "codex", "--host", "tower", "--cwd", w.home);
   const opened = w.calls().find((c) => c.includes("window") && c.includes("new"));
   assert.ok(opened?.includes("/opt/tools/codex"), JSON.stringify(opened));
-  w.run("spawn", "pi", "--host", "tower", "--cwd", "/srv/app");
+  w.run("spawn", "pi", "--host", "tower", "--cwd", w.home);
   const script = w.calls().filter((c) => c.includes("window") && c.includes("new")).at(-1)!;
   assert.deepEqual(script.slice(script.indexOf("--") + 1).slice(0, 2), ["/usr/bin/node", "/opt/pi/cli.js"], "a harness that is a script starts with its program");
-  const missing = w.run("spawn", "codex", "--host", "bare", "--cwd", "/srv/app");
+  const missing = w.run("spawn", "codex", "--host", "bare", "--cwd", w.home);
   assert.equal(missing.status, 1);
-  assert.match(w.run("spawn", "codex", "--host", "tower", "--cwd", "/srv/app").stderr, /Rex did not return a block_id/, "not a raw crash");
-  assert.match(missing.stderr, /wasn't found there, or looking took too long\. See `rex-agents hosts bare`/);
+  assert.match(w.run("spawn", "codex", "--host", "tower", "--cwd", w.home).stderr, /Rex did not return a block_id/, "not a raw crash");
+  assert.match(missing.stderr, /wasn't found on "bare", or looking took too long\. Nothing was started\. See `rex-agents hosts bare`/);
 });
 
 test("HOSTS-12 help names the machines from memory, and writes and asks nothing", (t) => {
@@ -545,4 +545,27 @@ test("HOSTS-13 system readings are parsed as each system writes them", (t) => {
   assert.deepEqual(gpusFromNvidia("RTX 2080 Super, 7987 MiB\nOdd card, [N/A]\n"), [{ name: "RTX 2080 Super", freeGb: 7.8 }, { name: "Odd card", freeGb: null }]);
   assert.deepEqual([gpusFromNvidia(""), gpusFromNvidia("No devices were found")], [[], []]);
   assert.deepEqual([linuxName('NAME="Ubuntu"\nID=ubuntu\nVERSION_ID="26.04"\n'), linuxName("ID=arch\n"), linuxName("")], ["Ubuntu 26.04", "Arch", "Linux"]);
+});
+
+test("HOSTS-25 a folder on another machine is found where it really is, and a missing one starts nothing", async (t) => {
+  const w = world(t, [{ label: "tower", tool: says(REPORT) }, { label: "windows", gone: true }, { label: "asleep", away: true },
+    { label: "liar", screen: `MARK yes ${b64("-rf\n")} MARK` }, { label: "odd", screen: `MARK yes ${b64("/a\u001b[31m\n")} MARK` }]);
+  const real = realpathSync(w.home);
+  const folder = join(real, "it's a $(folder)");
+  mkdirSync(folder);
+  symlinkSync(folder, join(real, "link"));
+  const find = (label: string, path: string) => findFolderOnHost(label, path, join(w.root, "rex"), w.env);
+  assert.equal(await find("tower", join(real, "link")), folder);
+  assert.equal(await find("tower", folder), folder);
+  assert.equal(await find("tower", join(real, "missing")), null);
+  for (const label of ["windows", "asleep", "liar", "odd"]) assert.equal(await find(label, folder), undefined, label);
+  const refused = w.run("spawn", "codex", "--host", "tower", "--cwd", join(real, "missing"), "--json");
+  assert.equal(refused.status, 1);
+  assert.match(refused.stdout + refused.stderr, /There is no folder .*missing.* on .*tower.* Nothing was started/);
+  assert.ok(!w.calls().some((call) => call.includes("window")), "no pane was opened");
+});
+
+test("HOSTS-26 the way a program ended is said in words", () => {
+  assert.deepEqual([describeExit(1), describeExit({ exit_code: 3, error: "exit status 3" }), describeExit({ exit_code: -1, error: "signal: killed" }), describeExit({}), describeExit({ exit_code: -1, error: 5 } as never)],
+    ["exited with status 1", "exited with status 3", "ended (signal: killed)", "ended (no status given)", "ended (no status given)"]);
 });

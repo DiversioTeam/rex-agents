@@ -42,6 +42,7 @@ export function peekPeer(
   opts: PeekOptions,
 ): PeekResult {
   const discovery = discoverAgents(rex, registry, {
+    namedBlock: opts.target,
     sessionId: opts.sessionId ?? "all",
     cwdFilter: opts.cwdFilter,
     allowCrossRepo: opts.allowCrossRepo ?? false,

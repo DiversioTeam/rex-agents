@@ -44,6 +44,18 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ### Fixed
 
+- Give a new Codex on Linux its first question. Linux hides the folder Codex works in, so `spawn`, `ask new:codex` and `fanout` in panes opened it and then said "No peer agent matched", on the same machine and on another one.
+- Deliver short questions to Codex. Drawn as text, they often couldn't be verified and Enter was withheld. Every request to Codex is now long enough for Codex to fold it into one item with its exact length. A line in the request says why.
+- Verify that item also with a status line of several rows, and refuse text below it that wasn't there before.
+- Recognise the empty editor of Codex 0.180, which moves dots around it. By chance a question failed with "Cannot verify a ready editor".
+- Wait until a new agent has drawn its editor before asking. When the first question of `spawn` or `ask new:` fails, say that the pane is still open and how to close it.
+- Read all panes of a session at once in every session, not only in the default one. On another machine with 23 panes that took 18 seconds before each question, and takes one now.
+- `--lease-id` also works with `--host`, for another question to a pane you opened on another machine.
+- Refuse a launch with a question from an agent that may not ask others before a pane opens. The pane stayed open.
+- Follow a link in `--cwd` on another machine to the real folder, and refuse a missing folder before anything opens.
+- Find the answer of Antigravity on another machine. It hides the end marker that was used.
+- Say which agents `list` leaves out because their folder can't be seen, and why an ask to one is refused.
+- Say how a program ended in words, not as `[object Object]`.
 - Read the machine list of Rex 1.0, which wraps each entry. `hosts` showed every machine as "(unnamed)", and `list --host all` visited none of them.
 - `list` no longer suggests options that were already given, and shows one readable line for a machine that doesn't answer.
 

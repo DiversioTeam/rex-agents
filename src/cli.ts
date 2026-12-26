@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { redactSecrets } from "./security/redact.js";
+import { redactSecrets, sanitizeSingleLine } from "./security/redact.js";
 import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
@@ -667,6 +667,10 @@ async function main(): Promise<void> {
               console.log(`    ${[a.title, a.statusMessage].filter(Boolean).join(" — ")}`);
             }
           }
+        }
+        if (res.hiddenDirectory?.length) {
+          const names = res.hiddenDirectory.map((p) => `${p.harness}${"host" in p && p.host ? ` on ${sanitizeSingleLine(String(p.host), 60)}` : ""}${p.leaseId ? ` (yours, ${p.blockId})` : ""}`);
+          console.error(`Left out, because the folder can't be seen: ${names.join(", ")}. To see them, ${flags.booleans.has("--allow-cross-repo") ? "leave out --cwd" : "pass --allow-cross-repo and no --cwd"}.`);
         }
         if ("hostWarnings" in res) for (const { host, warning } of res.hostWarnings) console.error(`Warning: ${host}: ${warning}`);
         if ("hostErrors" in res && res.hostErrors.length > 0) {

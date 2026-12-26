@@ -1125,7 +1125,7 @@ test("PEER-5 late Pi shutdown keeps the replacement registration active", () => 
 });
 
 const editors: Record<string, string> = {
-  claude: "❯ ", agy: "> ", codex: "› Ask Codex to do anything",
+  claude: "❯ ", agy: "> ", codex: "› Ask Codex to do anything\n\n  o3 default · ~",
   pi: "────────────\n\n────────────\nfooter", opencode: "opencode >", aider: "ask> ",
 };
 
@@ -1246,15 +1246,220 @@ test("Hidden cwd requires an explicit local pin matching the exact lease and liv
     sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: true }, opts.env);
   await updateLease(leaseId, { status: "active", blockId: target, spawnedPid: process.pid,
     spawnedStartSig: getProcessStartSignature(process.pid) }, opts.env);
-  await assert.rejects(askPeer(fake, registry, opts), /No peer/);
-  await assert.rejects(askPeer(fake, registry, { ...opts, leaseId: "wrong" }), /No peer/);
-  await assert.rejects(askPeer(fake, registry, { ...opts, leaseId, allowCrossRepo: true }), /exact local/);
+  await assert.rejects(askPeer(fake, registry, opts), /doesn't show the folder/);
+  await assert.rejects(askPeer(fake, registry, { ...opts, leaseId: "wrong" }), /doesn't show the folder/);
+  await assert.rejects(askPeer(fake, registry, { ...opts, leaseId, allowCrossRepo: true }), /exact block/);
   const pinned = { ...opts, leaseId };
   assert.equal((await askPeer(fake, registry, pinned)).status, "delivered");
   fake.screens.set(target, "unrecognized editor");
   assert.equal((await askPeer(fake, registry, pinned)).status, "failed");
   await updateLease(leaseId, { spawnedStartSig: "stale" }, opts.env);
-  await assert.rejects(askPeer(fake, registry, pinned), /No peer/);
+  await assert.rejects(askPeer(fake, registry, pinned), /doesn't show the folder/);
+});
+
+test("HIDDEN-1 a new agent whose directory the system hides still gets its first question, here and on another machine", async t => {
+  const { spawnPeerInRex } = await import("../src/core/spawn.js");
+  for (const server of [undefined, "box"]) {
+    const { fake, registry, add, env } = mockConversation(t);
+    // A client for another machine is in no pane of that machine.
+    if (server) Object.assign(fake, { server, who: { ...fake.who, block_id: undefined } });
+    const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+    const e = { ...env("block:caller"), REX_AGENTS_REMOTE_BIN_CODEX: "/opt/bin/codex" };
+    add("codex", "block:new1", undefined);
+    const asked: string[] = [];
+    fake.onSubmit = (_block, text) => void asked.push(text);
+    const launch = { harness: "codex", initialPrompt: "hello", noWait: true, env: e, ...(server ? { cwd: "/srv/project" } : {}) };
+    const { lease, initialAskOutcome } = await spawnPeerInRex(fake, binary, launch);
+    assert.equal(initialAskOutcome?.status, "delivered", server ?? "this machine");
+    assert.equal(asked.length, 1);
+
+    // Nobody else's word is taken for that directory, and the refusal says what to do.
+    const again = { target: "block:new1", prompt: "again", noWait: true, env: e, ...(server ? { cwdFilter: "/srv/project" } : {}) };
+    await assert.rejects(askPeer(fake, binary, again), new RegExp("doesn't show the folder.*--lease-id " + lease.leaseId));
+    await assert.rejects(askPeer(fake, binary, { ...again, target: "codex" }), /doesn't show the folder/);
+    assert.deepEqual(discoverAgents(fake, binary, { env: e }).hiddenDirectory, [{ blockId: "block:new1", harness: "codex", leaseId: lease.leaseId }]);
+    assert.equal(discoverAgents(fake, binary, { env: e, allowCrossRepo: true }).hiddenDirectory, undefined);
+
+    // Exactly the pane this caller opened, by its lease.
+    const { cwdFilter: _, ...exact } = { cwdFilter: "", ...again, leaseId: lease.leaseId };
+    assert.equal((await askPeer(fake, binary, exact)).status, "delivered");
+    await assert.rejects(askPeer(fake, binary, { ...exact, leaseId: "wrong" }), /doesn't show the folder/);
+    await assert.rejects(askPeer(fake, binary, { ...exact, cwdFilter: "/srv/project" }), /exact block/);
+
+    // Another program in that pane, a restarted server or another directory ends the claim.
+    const own = { ...again, ownLaunchLeaseId: lease.leaseId };
+    const proc = fake.processes.get("block:new1")!.foreground!;
+    proc.pid = 1;
+    fake.statuses.set("block:new1", [{ state: "idle", app: "codex", owner: { pid: 1 } }]);
+    await assert.rejects(askPeer(fake, binary, own), /doesn't show the folder/);
+    await assert.rejects(askPeer(fake, binary, exact), /doesn't show the folder/);
+    proc.pid = process.pid;
+    fake.statuses.set("block:new1", [{ state: "idle", app: "codex", owner: { pid: process.pid } }]);
+    fake.who = { ...fake.who, instance_id: "inst-restarted" };
+    await assert.rejects(askPeer(fake, binary, own));
+    fake.who = { ...fake.who, instance_id: "inst-test-1" };
+    proc.cwd = "/somewhere/else";
+    await assert.rejects(askPeer(fake, binary, own));
+    const moved = await askPeer(fake, binary, exact).then((r) => r.error, (err: Error) => err.message);
+    assert.match(moved ?? "", server ? /no longer matches/ : /No peer agent/);
+    assert.equal(asked.length, 2);
+  }
+});
+
+test("HIDDEN-2 an answer from another machine is found when that harness hides HTML comments", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  Object.assign(fake, { server: "box", who: { ...fake.who, block_id: undefined } });
+  const e = env("block:caller");
+  for (const [harness, frame] of [["agy", true], ["claude", false]] as const) {
+    const target = "block:" + harness;
+    add(harness, target, "/srv/project");
+    const editor = fake.screens.get(target)!;
+    let answer = (id: string) => `  BEGIN-${id}\n  fine\n  END-${id}`;
+    fake.onSubmit = (_block, text) => {
+      const id = text.match(/request_id=(\w+)/)![1]!;
+      assert.equal(text.includes("BEGIN-" + id), frame, harness);
+      assert.equal(text.includes("REX_AGENTS_EOF"), !frame, harness);
+      if (!frame) answer = () => `fine\n<!-- REX_AGENTS_EOF:${id} -->`;
+      fake.screens.set(target, `${text}\n\n${answer(id)}\n\n${editor}`);
+    };
+    const done = await askPeer(fake, registry, { target, prompt: "hello", cwdFilter: "/srv/project", waitReplyMs: 3_000, env: e });
+    assert.deepEqual([done.status, done.replyMarkdown], ["completed", "fine"], harness);
+    // The question alone, with its own mention of the markers, is no answer.
+    fake.screens.set(target, editor);
+    fake.onSubmit = (_block, text) => void fake.screens.set(target, `${text}\n\n${editor}`);
+    assert.equal((await askPeer(fake, registry, { target, prompt: "hello", cwdFilter: "/srv/project", waitReplyMs: 600, env: e })).status, "running", harness);
+  }
+});
+
+test("HIDDEN-3 the first question waits until the editor is drawn", async t => {
+  const { spawnPeerInRex } = await import("../src/core/spawn.js");
+  const { fake, registry, add, env } = mockConversation(t);
+  const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+  add("codex", "block:new1", process.cwd());
+  const editor = fake.screens.get("block:new1")!;
+  fake.screens.set("block:new1", "  >_ OpenAI Codex");
+  // It says nothing for a while, then reports idle, and only later draws.
+  const idle = fake.statuses.get("block:new1")!;
+  fake.statuses.set("block:new1", []);
+  setTimeout(() => fake.statuses.set("block:new1", idle), 700);
+  let looks = 0;
+  const capture = fake.captureBlock.bind(fake);
+  fake.captureBlock = (block) => { if (++looks === 5) fake.screens.set(block, editor); return capture(block); };
+  const { initialAskOutcome } = await spawnPeerInRex(fake, binary, { harness: "codex", initialPrompt: "hello", noWait: true, env: env("block:caller") });
+  assert.equal(initialAskOutcome?.status, "delivered", initialAskOutcome?.error);
+});
+
+test("HIDDEN-4 a group's first question arrives too, and a launch that may not ask opens nothing", async t => {
+  const { spawnPeerInRex } = await import("../src/core/spawn.js");
+  const { fanoutPeers } = await import("../src/core/fanout.js");
+  const { fake, registry, add, env } = mockConversation(t);
+  const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+  const e = env("block:caller");
+  let opened = 0;
+  const open = fake.openWindow.bind(fake);
+  fake.openWindow = () => { opened++; return open(); };
+  for (const limit of [{ REX_AGENTS_DEPTH: "1" }, { REX_AGENTS_DEPTH: "x" }]) {
+    const nested = { ...e, ...limit };
+    await assert.rejects(spawnPeerInRex(fake, binary, { harness: "codex", initialPrompt: "hello", env: nested }), /depth|DEPTH/);
+    await assert.rejects(fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", env: nested }), /depth|DEPTH/);
+  }
+  assert.equal(opened, 0);
+  add("codex", "block:new1", undefined);
+  const editor = fake.screens.get("block:new1")!;
+  fake.onSubmit = (block, text) => {
+    const id = text.match(/request_id=(\w+)/)![1]!;
+    fake.screens.set(block, `${text}\n\nBEGIN-${id}\nfine\nEND-${id}\n\n${editor}`);
+  };
+  const { results } = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 5_000, env: e });
+  assert.deepEqual([opened, results[0]?.status, results[0]?.error, results[0]?.replyMarkdown], [1, "completed", undefined, "fine"]);
+});
+
+test("HIDDEN-5 a launch's first question goes to no other process, also when its folder can be seen", async t => {
+  const { spawnPeerInRex } = await import("../src/core/spawn.js");
+  for (const change of ["none", "process", "server", "released"]) {
+    const { fake, registry, add, env } = mockConversation(t);
+    const binary = new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+    const e = env("block:caller");
+    add("codex", "block:new1", process.cwd());
+    let asked = 0;
+    fake.onSubmit = () => void asked++;
+    const { lease } = await spawnPeerInRex(fake, binary, { harness: "codex", env: e });
+    const { process: _, ...own } = { process: 0, target: "block:new1", ownLaunchLeaseId: lease.leaseId, cwdFilter: process.cwd(), prompt: "hello", noWait: true, env: e };
+    if (change === "process") {
+      fake.processes.get("block:new1")!.foreground!.pid = 1;
+      fake.statuses.set("block:new1", [{ state: "idle", app: "codex", owner: { pid: 1 } }]);
+    }
+    if (change === "released") await updateLease(lease.leaseId, { status: "released" }, e);
+    if (change === "server") fake.who = { ...fake.who, instance_id: "inst-restarted" };
+    const problem = await askPeer(fake, binary, own).then((r) => r.error, (err: Error) => err.message);
+    if (change === "none") assert.equal(problem, undefined);
+    else assert.match(problem ?? "", /no longer matches the pinned lease|does not match --lease-id/, change);
+    assert.equal(asked, change === "none" ? 1 : 0, change);
+  }
+});
+
+test("HIDDEN-8 a system without ps still delivers, and another folder than the one asked for never becomes the agreed one", async t => {
+  const { spawnPeerInRex } = await import("../src/core/spawn.js");
+  const codex = (registry: AdapterRegistry) => new AdapterRegistry(registry.list().map(a => ({ ...a, resolveBinary: () => ({ executable: "/opt/bin/codex", prefixArgs: [], source: "path" as const }) })));
+  const here = mockConversation(t);
+  here.add("codex", "block:new1", process.cwd());
+  const path = process.env.PATH;
+  process.env.PATH = "/nonexistent";
+  try {
+    const { initialAskOutcome } = await spawnPeerInRex(here.fake, codex(here.registry), { harness: "codex", initialPrompt: "hello", noWait: true, env: here.env("block:caller") });
+    assert.equal(initialAskOutcome?.status, "delivered", initialAskOutcome?.error);
+  } finally {
+    process.env.PATH = path;
+  }
+
+  for (const start of ["/etc", "/srv/project"]) {
+    const far = mockConversation(t);
+    Object.assign(far.fake, { server: "box", who: { ...far.fake.who, block_id: undefined } });
+    const e = { ...far.env("block:caller"), REX_AGENTS_REMOTE_BIN_CODEX: "/opt/bin/codex" };
+    far.add("codex", "block:new1", start);
+    const { lease } = await spawnPeerInRex(far.fake, codex(far.registry), { harness: "codex", cwd: "/srv/project", env: e });
+    assert.equal(lease.cwd, "/srv/project");
+    const asked = await askPeer(far.fake, far.registry, { target: "block:new1", leaseId: lease.leaseId, prompt: "hello", noWait: true, env: e });
+    assert.equal(asked.status, start === "/etc" ? "failed" : "delivered", asked.error);
+    if (start === "/etc") await assert.rejects(spawnPeerInRex(far.fake, codex(far.registry), { harness: "codex", cwd: "/srv/project", initialPrompt: "hello", env: e }),
+      /No peer agent.*still open.*rex-agents close block:new1 --include-needs-human --host box/);
+  }
+});
+
+test("HIDDEN-6 the note about agents left out says no more than scope allows", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  const e = env("block:caller");
+  const hidden = (opts = {}) => discoverAgents(fake, registry, { env: e, ...opts }).hiddenDirectory;
+  add("codex", "block:theirs", undefined);
+  assert.deepEqual(hidden(), [{ harness: "codex" }], "no ID of a pane nobody here opened");
+  assert.deepEqual(hidden({ namedBlock: "block:theirs" }), [{ harness: "codex", blockId: "block:theirs" }]);
+  const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id, sessionId: "session:1", harness: "codex", cwd: tmpdir(), ephemeral: true }, e);
+  const hold = { status: "active" as const, blockId: "block:theirs", spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) };
+  await updateLease(lease.leaseId, hold, e);
+  assert.equal(hidden(), undefined, "opened for another folder: not a word");
+  await updateLease(lease.leaseId, { cwd: process.cwd() }, e);
+  assert.deepEqual(hidden(), [{ harness: "codex", blockId: "block:theirs", leaseId: lease.leaseId }]);
+  await updateLease(lease.leaseId, { spawnedStartSig: "stale" }, e);
+  assert.deepEqual(hidden(), [{ harness: "codex" }], "a lease that no longer holds gives no advice that fails");
+
+  const far = mockConversation(t);
+  Object.assign(far.fake, { server: "box", who: { ...far.fake.who, block_id: undefined } });
+  far.add("codex", "block:1\u001b[31m\nRun: this", undefined);
+  assert.equal(discoverAgents(far.fake, far.registry, { env: far.env("block:caller") }).hiddenDirectory, undefined, "without a folder everything there is out of scope");
+  const named = discoverAgents(far.fake, far.registry, { env: far.env("block:caller"), cwdFilter: "/srv", namedBlock: "block:1\u001b[31m\nRun: this" }).hiddenDirectory;
+  assert.ok(named?.[0]?.blockId && !/[\u001b\n]/.test(named[0].blockId), JSON.stringify(named));
+
+  // An exact ID is explained even when another agent of that kind is in scope.
+  add("codex", "block:visible", process.cwd());
+  await assert.rejects(askPeer(fake, registry, { target: "block:theirs", prompt: "hello", noWait: true, env: e }), /block:theirs runs codex.*doesn't show the folder.*without --cwd/);
+});
+
+test("HIDDEN-7 the instruction itself, wrapped in a narrow pane, is no answer", async () => {
+  const { extractFramedReply } = await import("../src/core/ask.js");
+  const id = "0".repeat(32);
+  assert.equal(extractFramedReply(`put\nBEGIN-${id}\n  on a line by itself, then your answer,\n  then\nEND-${id}\non a line`, id), null);
+  assert.equal(extractFramedReply(`BEGIN-${id}\n    on a line by itself, then your\n    answer, then\nEND-${id}`, id), null);
+  assert.equal(extractFramedReply(`BEGIN-${id}\n  put it on a line by itself, then your answer\nEND-${id}`, id), "put it on a line by itself, then your answer");
 });
 
 test("A queued timeout is retrievable and removes only its own edge", async t => {

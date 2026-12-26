@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
-import { quotable } from "../security/redact.js";
+import { quotable, sanitizeSingleLine } from "../security/redact.js";
 import type { Osc7501Record } from "./osc.js";
 
 export class RexSandboxError extends Error {
@@ -67,8 +67,19 @@ export interface RexProcessEntry {
   cwd?: string;
 }
 
+/** Rex 1.0 sends an object, older ones a number. */
+export type RexExit = number | { exit_code?: number; error?: string };
+
+export function describeExit(exit: RexExit): string {
+  if (typeof exit === "number") return `exited with status ${exit}`;
+  // A program ended by a signal has no status of its own.
+  return typeof exit.exit_code === "number" && exit.exit_code >= 0
+    ? `exited with status ${exit.exit_code}`
+    : `ended (${sanitizeSingleLine(typeof exit.error === "string" ? exit.error : "", 80) || "no status given"})`;
+}
+
 export interface RexBlockProcess {
-  last_exit?: number | null;
+  last_exit?: RexExit | null;
   child?: RexProcessEntry | null;
   foreground?: RexProcessEntry | null;
   ancestors?: RexProcessEntry[];
@@ -537,7 +548,8 @@ export class CliRexClient implements RexClient {
   discoverSession(sessionId: string): SessionDiscovery | undefined {
     try {
       // Lua serializes empty tables as {} even for array fields.
-      const raw = this.runRaw(["do", "-e", DISCOVER_SESSION, "--args", "-", "--json"],
+      // Rex refuses to read a session the call isn't attached to, so without -s only the default one was read at once.
+      const raw = this.runRaw(["do", "-s", sessionId, "-e", DISCOVER_SESSION, "--args", "-", "--json"],
         JSON.stringify({ session_id: sessionId }));
       const result = JSON.parse(raw, (key, value) => {
         if (["windows", "blocks", "status", "resume", "ancestors", "command"].includes(key) &&

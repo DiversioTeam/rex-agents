@@ -19,6 +19,8 @@ export interface HarnessCapabilities {
   headlessExec: boolean;
   structuredTranscript: "jsonl" | "tree_jsonl" | "dual_jsonl" | "shared_markdown" | "none";
   screenWhenNoStatus?: boolean;
+  /** Its screen leaves out HTML comments, so an end marker in one is never seen. */
+  hidesHtmlComments?: boolean;
   osc7501Support: "native" | "extension" | "none";
   sameCwdDisambiguation: "exact" | "heuristic" | "none";
   enforcesReadOnlyFlags: boolean;
@@ -155,6 +157,8 @@ export interface ComposerSnapshot {
 export interface HarnessAdapter {
   /** Parse the current editor only. Core still verifies the complete paste twice. */
   readComposer?(screen: string): ComposerSnapshot;
+  /** False while the editor is only partly on the screen. */
+  editorDrawn?(screen: string): boolean;
   readonly id: string;
   readonly displayName: string;
   readonly aliases: readonly string[];
