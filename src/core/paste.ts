@@ -1,10 +1,10 @@
 import type { ComposerSnapshot } from "../adapters/types.js";
-import { piEditorFrame } from "../adapters/helpers.js";
+import { claudeScrollFrame, piEditorFrame } from "../adapters/helpers.js";
 import { setTimeout as delay } from "node:timers/promises";
 
 // Use only the current editor. A previous turn or a paste badge in scrollback
 // must never authorize Enter. Pi has a ruled editor without a prompt glyph.
-export function readComposer(screen: string, harness: string, footer?: readonly string[]): { text: string; outside: string; piScroll?: string } {
+export function readComposer(screen: string, harness: string, footer?: readonly string[]): { text: string; outside: string; piScroll?: string; claudeScroll?: string } {
   const lines = screen.trimEnd().split(/\r?\n/);
   const glyph = harness === "claude" ? /^❯/ : harness === "codex" ? /^›/
     : harness === "agy" ? /^>/ : /^(?:ask|architect|code|aider)?>/i;
@@ -34,6 +34,15 @@ export function readComposer(screen: string, harness: string, footer?: readonly 
   }
   const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
   const newerPrompt = lines.slice(bottom + 1).some(line => glyph.test(line));
+  // A draft with more rows than Claude Code's box shows: the top rule says how many stand above, and the
+  // first row shown is not the prompt's.
+  const scrolled = harness === "claude" ? claudeScrollFrame(lines) : undefined;
+  if (scrolled) {
+    return {
+      text: lines.slice(scrolled.top + 1, scrolled.bottom).join("\n"), claudeScroll: scrolled.rule,
+      outside: [...lines.slice(0, scrolled.top + 1), ...lines.slice(scrolled.bottom)].join("\n"),
+    };
+  }
   for (let top = bottom - 2; !newerPrompt && top >= 0; top--) {
     if (lines[top] !== lines[bottom] || !glyph.test(lines[top + 1]!)) continue;
     const rows = lines.slice(top + 1, bottom);
@@ -100,7 +109,7 @@ function isFooter(rows: readonly string[], known: readonly string[] = []): boole
   return rows.length === known.length && rows.every((row, i) => row === known[i] || (i === rows.length - 1 && withoutShortcuts(row)));
 }
 
-function matchesPaste(editor: string, text: string, harness: string, piScroll?: string): boolean {
+function matchesPaste(editor: string, text: string, harness: string, piScroll?: string, claudeScroll?: string): boolean {
   // A collapsed bracketed paste appears as one chip. Match the entire editor
   // and verify the count, including the harness-specific treatment of newlines.
   const openCode = editor.match(/^\[Pasted ~(\d+) lines\]$/);
@@ -122,11 +131,12 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
 
   const expected = text.replace(/\r\n/g, "\n");
   if (editor === expected) return true;
-  const hasGutter = harness === "codex" || harness === "agy";
+  const hasGutter = harness === "codex" || harness === "agy" || harness === "claude";
 
-  // Codex and Antigravity indent continuation rows by two columns. Match from
+  // Codex, Antigravity and Claude Code indent continuation rows by two columns. Match from
   // the end so a clipped first row cannot hide edits in the visible suffix.
   const rows = editor.split("\n");
+  const claudeAbove = harness === "claude" && claudeScroll ? Number(claudeScroll.match(/↑ (\d+) more/)?.[1] ?? 0) : 0;
   const agyScroll = harness === "agy" && /^↑ \d+ more lines?$/.test(rows[0]!);
   // Codex puts the mark that more stands above in the last column, right after the text when the row is full.
   const codexScroll = harness === "codex" && / *↑$/.test(rows[0]!);
@@ -137,7 +147,7 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
   let end = expected.length;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    const gutter = hasGutter && (i > 0 || agyScroll);
+    const gutter = hasGutter && (i > 0 || agyScroll || claudeAbove > 0);
     if (gutter && row && !row.startsWith("  ")) return false;
     const content = gutter ? row.slice(2) : row;
     if (!expected.endsWith(content, end)) return false;
@@ -150,9 +160,83 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
     else if (!content || !rows[i - 1]) return false;
     else if (expected[end - 1] === " ") end--;
   }
-  if (!agyScroll && !codexScroll && !piScroll) return end === 0;
+  if (!agyScroll && !codexScroll && !piScroll && !claudeAbove) return end === 0;
   const marker = expected.match(/--- END PEER QUESTION \| request_id=[a-f0-9]+ ---$/)?.[0];
-  return Boolean(marker && end <= expected.length - marker.length);
+  if (marker && !claudeAbove && end <= expected.length - marker.length) return true;
+  if (!claudeAbove || end <= 0) return false;
+  // Claude Code says how many rows stand above its box. They are the start of this text, and nothing more,
+  // when the text drawn as Claude Code draws it ends in exactly the rows that are shown and has exactly that
+  // many before them. One row more is something else that stands there. The rows shown must be a real part
+  // of the text, not its last word.
+  const drawn = claudeRows(expected, [...claudeScroll!].length - 4);
+  return !!drawn && expected.length - end >= Math.min(40, Math.ceil(expected.length / 4))
+    && drawn.length === claudeAbove + rows.length
+    && rows.every((row, i) => row.slice(2).trimEnd() === drawn[claudeAbove + i]!.trimEnd());
+}
+
+// Columns a word takes, or nothing when it holds a character whose width is not known here for sure: a mark
+// that joins the character before it, a control or format character, anything outside the ranges below.
+function columnsOf(word: string): number | undefined {
+  if (/[\p{Mn}\p{Me}\p{Cf}\p{Cc}]/u.test(word)) return undefined;
+  let columns = 0;
+  for (const char of word) {
+    const code = char.codePointAt(0)!;
+    const wide = ((code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0xff01 && code <= 0xff60))
+      && code !== 0x303f && !(code >= 0x4dc0 && code <= 0x4dff);
+    const narrow = code >= 0x20 && code < 0x2e80 && code !== 0x7f && !(code >= 0x1100 && code <= 0x11ff)
+      && !(code >= 0x2300 && code <= 0x23ff) && !(code >= 0x25fd && code <= 0x25fe) && !(code >= 0x2600 && code <= 0x27bf) && !(code >= 0x2b00 && code <= 0x2bff);
+    if (!wide && !narrow) return undefined;
+    columns += wide ? 2 : 1;
+  }
+  return columns;
+}
+
+/**
+ * The rows Claude Code's input box makes of a text, without the two columns before each, as measured in a real
+ * pane: the box holds four columns fewer than its rule, a row takes as many whole words as fit, a wrap takes
+ * the one space it falls on, and a word longer than a row that stands after other words fills the row it is
+ * on and goes on in the next. Nothing is returned where the drawing was not measured: a wrap at the start of
+ * a row or after two spaces, a word too long for what is left of its row plus one more, one that begins a
+ * line, a character wider than the box or of unsure width.
+ */
+export function claudeRows(text: string, columns: number): string[] | undefined {
+  if (columns < 1) return undefined;
+  const out: string[] = [];
+  for (const line of text.split("\n")) {
+    let row = "";
+    let used = 0;
+    for (const [at, word] of line.split(" ").entries()) {
+      const size = columnsOf(word);
+      if (size === undefined) return undefined;
+      if (size > columns) {
+        // Measured: after other words, with room left on the row, and the rest fitting the next row.
+        const left = columns - used - 1;
+        if (!at || !row || row.endsWith(" ") || left <= 0 || size - left > columns) return undefined;
+        row += " ";
+        used++;
+        for (const char of word) {
+          const one = columnsOf(char)!;
+          if (used + one > columns) {
+            out.push(row);
+            row = "";
+            used = 0;
+          }
+          row += char;
+          used += one;
+        }
+      } else if (at && used + 1 + size > columns) {
+        if (!word || !row || row.endsWith(" ")) return undefined;
+        out.push(row);
+        row = word;
+        used = size;
+      } else {
+        row += (at ? " " : "") + word;
+        used += (at ? 1 : 0) + size;
+      }
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 export async function confirmPaste(opts: {
@@ -169,12 +253,12 @@ export async function confirmPaste(opts: {
   const before = parse(opts.before).text;
   const deadline = Date.now() + (opts.timeoutMs ?? 2000);
   do {
-    const { text: editor, piScroll } = parse(opts.capture());
-    if (editor !== before && matchesPaste(editor, opts.text, opts.harness, piScroll)) {
+    const { text: editor, piScroll, claudeScroll } = parse(opts.capture());
+    if (editor !== before && matchesPaste(editor, opts.text, opts.harness, piScroll, claudeScroll)) {
       // Check live identity, scope, OSC and dialogs again, with a final capture
       // after those probes. A user edit in the meantime cancels submission.
       const final = parse(opts.recheck());
-      if (final.text !== editor || final.piScroll !== piScroll) {
+      if (final.text !== editor || final.piScroll !== piScroll || final.claudeScroll !== claudeScroll) {
         throw new Error("Composer changed after paste");
       }
       return;

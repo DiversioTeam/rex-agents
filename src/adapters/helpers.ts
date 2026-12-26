@@ -562,6 +562,24 @@ export function piEditorFrame(lines: string[]) {
 }
 
 /** Exclude completed peer questions above the current editor from dialog detection. */
+/**
+ * Claude Code's input box when it holds more rows than it shows: its top rule says how many stand above
+ * ("─── ↑ 5 more ───") and the prompt's own row is out of sight. Only the box at the foot of the screen
+ * counts, found from its bottom rule upwards, so such a rule quoted further up in the output is not one.
+ */
+export function claudeScrollFrame(lines: readonly string[]): { top: number; bottom: number; rule: string } | undefined {
+  const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
+  if (bottom <= 0 || lines.slice(bottom + 1).some((line) => /^❯/.test(line))) return undefined;
+  const wide = [...lines[bottom]!].length;
+  for (let top = bottom - 1; top >= 0; top--) {
+    const rule = lines[top]!;
+    // The box's own plain top rule: nothing stands above it.
+    if (rule === lines[bottom]) return undefined;
+    if (/^─+ ↑ \d+ more ─+$/.test(rule) && [...rule].length === wide) return { top, bottom, rule };
+  }
+  return undefined;
+}
+
 export function screenTail(screen: string, limit: number, frameTop?: number): string {
   const lines = screen.split(/\r?\n/);
   const rules = lines.flatMap((line, i) => /^\s*─{5,}\s*$/.test(line) ? [i] : []);
