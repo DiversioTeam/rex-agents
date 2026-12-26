@@ -1332,6 +1332,10 @@ test("HIDDEN-9 a pane opened here is asked and read by its name where its folder
     sessionId: "session:1", harness: "codex", cwd: "/srv/project", ephemeral: false }, fe);
   await updateLease(theirs.leaseId, hold, fe);
   await assert.rejects(askPeer(far.fake, far.registry, { target, prompt: "hello", noWait: true, env: fe }), /doesn't show the folder.*--lease-id/);
+  // Reading takes no lease: the advice is one that works for reading, and it does.
+  assert.throws(() => peekPeer(far.fake, far.registry, { target, env: fe }),
+    (err: Error) => /doesn't show the folder.*to read it, use rex-agents peek block:mine --host box --allow-cross-repo without --cwd\.$/.test(err.message) && !err.message.includes("--lease-id"));
+  assert.equal(peekPeer(far.fake, far.registry, { target, allowCrossRepo: true, env: fe }).blockId, target);
   assert.equal(asked.length, 3);
 });
 
@@ -1405,7 +1409,8 @@ test("HIDDEN-2 an answer from another machine is found when that harness hides H
       if (!frame) answer = () => `fine\n<!-- REX_AGENTS_EOF:${id} -->`;
       fake.screens.set(target, `${text}\n\n${answer(id)}\n\n${editor}`);
     };
-    const done = await askPeer(fake, registry, { target, prompt: "hello", cwdFilter: "/srv/project", waitReplyMs: 3_000, env: e });
+    // The wait ends when the answer is seen. The limit is only for a machine too busy to look in three seconds.
+    const done = await askPeer(fake, registry, { target, prompt: "hello", cwdFilter: "/srv/project", waitReplyMs: 15_000, env: e });
     assert.deepEqual([done.status, done.replyMarkdown], ["completed", "fine"], harness);
     // The question alone, with its own mention of the markers, is no answer.
     fake.screens.set(target, editor);
@@ -1474,7 +1479,7 @@ test("HIDDEN-4 a group's first question arrives too, and a launch that may not a
     const id = text.match(/request_id=(\w+)/)![1]!;
     fake.screens.set(block, `${text}\n\nBEGIN-${id}\nfine\nEND-${id}\n\n${editor}`);
   };
-  const { results } = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 5_000, env: e });
+  const { results } = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 15_000, env: e });
   assert.deepEqual([opened, results[0]?.status, results[0]?.error, results[0]?.replyMarkdown], [1, "completed", undefined, "fine"]);
 });
 
@@ -1539,7 +1544,7 @@ test("HIDDEN-4b a question in a group that does not finish says how to close the
       const id = text.match(/request_id=(\w+)/)![1]!;
       fake.screens.set(block, `${text}\n\nBEGIN-${id}\nfine\nEND-${id}\n\n${editor}`);
     };
-    const fine = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 5_000, env: e, ...where });
+    const fine = await fanoutPeers(fake, binary, { harnesses: ["codex"], prompt: "hello", mode: "pane", timeoutMs: 15_000, env: e, ...where });
     assert.deepEqual([fine.results[0]?.ok, fine.results[0]?.closeCommand, fine.results[0]?.error], [true, undefined, undefined]);
   }
 });

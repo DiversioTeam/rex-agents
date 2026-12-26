@@ -73,8 +73,13 @@ export interface HiddenAgent {
   byName?: boolean;
 }
 
-function describeHiddenDirectory(pane: HiddenAgent, server?: string): string {
+function describeHiddenDirectory(pane: HiddenAgent, server?: string, reading = false): string {
   const host = server ? ` --host ${sanitizeSingleLine(server, 60)}` : "";
+  // A typed lease is taken by `ask` only. Reading has the wider scope left.
+  if (reading && pane.blockId && pane.leaseId && !pane.byName) {
+    return `${pane.blockId} runs ${pane.harness}, but its machine doesn't show the folder it works in, so it can't be checked against your scope. ` +
+      `You opened it: to read it, use rex-agents peek ${pane.blockId}${host} --allow-cross-repo without --cwd.`;
+  }
   return `${pane.blockId ?? `An agent here`} runs ${pane.harness}, but its machine doesn't show the folder it works in, so it can't be checked against your scope. ` +
     (pane.blockId && pane.leaseId
       ? (pane.byName
@@ -665,6 +670,7 @@ export function resolveTargetPeer(
   discovery: DiscoveryResult,
   registry: AdapterRegistry,
   rawQuery: string,
+  how: { /** The pane is to be read, not asked: advice in a refusal is for `peek`. */ reading?: boolean } = {},
 ): DiscoveredAgentPane {
   const query = rawQuery.trim();
   if (!query) {
@@ -696,7 +702,7 @@ export function resolveTargetPeer(
       const boundPeer = peers.find((p) => p.blockId === registeredBinding.blockId);
       if (boundPeer) return boundPeer;
       const unseen = discovery.hiddenDirectory?.find((p) => p.blockId === registeredBinding.blockId);
-      if (unseen) throw new Error(describeHiddenDirectory(unseen, discovery.server));
+      if (unseen) throw new Error(describeHiddenDirectory(unseen, discovery.server, how.reading));
       throw new Error(
         `Registered alias "@${alias}" points to ${registeredBinding.blockId}, which is closed or outside current discovery scope. Run \`rex-agents alias rm @${alias}\`, pass \`--allow-cross-repo\`, or specify \`--cwd <dir>\`.`,
       );
@@ -745,7 +751,7 @@ export function resolveTargetPeer(
     const boundPeer = peers.find((p) => p.blockId === bareRegisteredBinding.blockId);
     if (boundPeer) return boundPeer;
     const unseen = discovery.hiddenDirectory?.find((p) => p.blockId === bareRegisteredBinding.blockId);
-    if (unseen) throw new Error(describeHiddenDirectory(unseen, discovery.server));
+    if (unseen) throw new Error(describeHiddenDirectory(unseen, discovery.server, how.reading));
     throw new Error(
       `Registered alias "@${qLowerEarly}" points to ${bareRegisteredBinding.blockId}, which is closed or outside current discovery scope. Run \`rex-agents alias rm @${qLowerEarly}\`, pass \`--allow-cross-repo\`, or specify \`--cwd <dir>\`.`,
     );
@@ -754,7 +760,7 @@ export function resolveTargetPeer(
   const wanted = registry.get(query)?.id;
   const hidden = discovery.hiddenDirectory?.find((p) => p.blockId === query)
     ?? (peers.some((p) => p.harness === wanted) ? undefined : discovery.hiddenDirectory?.find((p) => p.harness === wanted));
-  if (hidden) throw new Error(describeHiddenDirectory(hidden, discovery.server));
+  if (hidden) throw new Error(describeHiddenDirectory(hidden, discovery.server, how.reading));
 
   // A block ID on another machine that is made up, or somebody else's pane. A wider scope finds neither, and
   // looking for one there takes long: say what it is and suggest nothing.

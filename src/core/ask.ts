@@ -540,7 +540,7 @@ export async function askPeer(
     siblingAlias: parent ? undefined : alias,
     namedBlock: opts.target,
     pinnedLease: pinId ? { blockId: opts.target, leaseId: pinId } : undefined,
-    // A second question to a pane this caller opened, where its machine hides its folder, needs no lease typed.
+    // A second question to a pane rex-agents opened here, where this machine hides its folder, needs no lease typed.
     // Not for a follow-up inside somebody else's request: that stays inside what the request was given.
     ownNamedLease: !pinId && !parent && !opts.allowCrossRepo,
     includeSelf: true,

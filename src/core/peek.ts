@@ -46,7 +46,7 @@ export function peekPeer(
 ): PeekResult {
   const discovery = discoverAgents(rex, registry, {
     namedBlock: opts.target,
-    // A pane this caller opened can be read where its machine hides its folder: the lease says where it was opened.
+    // A pane rex-agents opened here can be read where this machine hides its folder: the lease says where it was opened.
     ownNamedLease: !opts.allowCrossRepo,
     sessionId: opts.sessionId ?? "all",
     cwdFilter: opts.cwdFilter,
@@ -57,7 +57,7 @@ export function peekPeer(
     env: opts.env,
   });
 
-  const peer = resolveTargetPeer(discovery, registry, opts.target);
+  const peer = resolveTargetPeer(discovery, registry, opts.target, { reading: true });
   if (peer.hostId !== discovery.callerHostId) {
     throw new Error(
       `Target ${peer.blockId} belongs to foreign Rex host "${peer.hostId}", not the selected server host "${discovery.callerHostId}"; pass --host for that block's host explicitly.`,

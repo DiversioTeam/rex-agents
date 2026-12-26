@@ -1109,7 +1109,8 @@ async function main(): Promise<void> {
         }
         if (res.hiddenDirectory?.length) {
           const names = res.hiddenDirectory.map((p) => `${p.harness}${"host" in p && p.host ? ` on ${sanitizeSingleLine(String(p.host), 60)}` : ""}${p.leaseId ? ` (yours, ${p.blockId})` : ""}`);
-          console.error(`Left out, because the folder can't be seen: ${names.join(", ")}. To see them, ${flags.booleans.has("--allow-cross-repo") ? "leave out --cwd" : "pass --allow-cross-repo and no --cwd"}.`);
+          const reachable = res.hiddenDirectory.some((p) => "byName" in p && p.byName) ? " One that is yours can be asked or read by its ID or its name as it is." : "";
+          console.error(`Left out, because the folder can't be seen: ${names.join(", ")}. To see them, ${flags.booleans.has("--allow-cross-repo") ? "leave out --cwd" : "pass --allow-cross-repo and no --cwd"}.${reachable}`);
         }
         if ("hostWarnings" in res) for (const { host, warning } of res.hostWarnings) console.error(`Warning: ${host}: ${warning}`);
         if ("hostErrors" in res && res.hostErrors.length > 0) {

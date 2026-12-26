@@ -4,6 +4,18 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Ask and read a pane that was opened with `rex-agents` by its ID or its name where this machine hides the folder it works in, as Codex does on Linux. The lease it was opened with says which folder that is, and the program is checked again before a paste and before Enter. `--lease-id` is no longer needed for it here; another machine keeps its rule.
+- Find Codex's conversation by the request that was just sent to it, where Codex names it nowhere else. `ask` reads the answer from the conversation and no longer from the screen, and `peek` works on such a pane once it has been asked.
+- Say after `spawn` how to ask the new pane next, in words and as `askNext` in `--json`: by its name here, with `--allow-cross-repo` when it was opened for another repository, by its ID and lease on another machine.
+- Look a folder on another machine up once for a whole `fanout`, and refuse a missing one once, before any pane opens.
+- Start the wait for a new harness's editor again when the harness goes back to work before it has drawn it.
+- Take Codex's last status row for the one from before only when what is gone from it is the shortcuts.
+- Say "No such pane, or not yours" for a block ID on another machine that is made up or somebody else's, and suggest no wider scope for it.
+- Say whether a harness is not installed on another machine or could not be looked for, and why.
+- Say in `peek` that something is typed in a pane's editor and not sent, where there is no conversation yet, and report it as `unsentDraft`.
+- Give the command that closes a pane a `fanout` left open because its question did not finish, in the error and as `closeCommand`.
+- Give `peek` advice that works for `peek` when a pane's folder is hidden on another machine.
+
 ## 0.7.0 - 2026-12-26
 
 - Read terminal styles written with colons as one group, so the last number of a colour is never taken for "faint", and make asking for a move of one's own pane one step when two ask at the same moment.
