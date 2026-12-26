@@ -10,6 +10,7 @@ import {
   listActiveLeases,
   listPaneAliases,
   normalizeAliasName,
+  readMovedAway,
   readPaneRegistration,
   type PaneAliasRecord,
   type PaneLease,
@@ -79,6 +80,8 @@ export interface DiscoveredAgentPane {
   activeChildTasks: Array<{ id: string; state: string; title: string }>;
   title: string;
   privilege: PrivilegePosture;
+  /** Its conversation was moved to another account, and its names went with it. It answers to no name any more. */
+  movedTo?: { blockId: string; account: string };
   transcript: TranscriptRef;
   lease: PaneLease | null;
   isCaller: boolean;
@@ -439,6 +442,10 @@ export function discoverAgents(
         privilege,
         transcript,
         lease,
+        ...(isForeignHost ? {} : (() => {
+          const left = readMovedAway(blk.block_id, env);
+          return left ? { movedTo: left } : {};
+        })()),
         isCaller,
         capabilities: matchedAdapter.capabilities,
         statusTree,
@@ -592,14 +599,24 @@ export function resolveTargetPeer(
     // Fallback (only for unregistered names): exact window label matching `@alias` or `alias`,
     // excluding panes whose lease is still `creating` or `needs_human` (never reached readiness).
     const qLower = query.toLowerCase();
-    const labelHits = peers.filter(
+    const titled = peers.filter(
       (p) =>
         p.lease?.status !== "creating" &&
         p.lease?.status !== "needs_human" &&
         (p.windowLabel.toLowerCase() === qLower || p.windowLabel.toLowerCase() === alias),
     );
+    // A pane whose conversation moved to another account still has its old title. Its name went with the
+    // conversation: it must not come back to the old pane, and with it to the old account, by its title.
+    const labelHits = titled.filter((p) => !p.movedTo);
     if (labelHits.length === 1) return labelHits[0]!;
     if (labelHits.length > 1) throw new AmbiguousTargetError(query, labelHits);
+    const left = titled.find((p) => p.movedTo);
+    if (left) {
+      throw new Error(
+        `"@${alias}" went with its conversation to ${left.movedTo!.blockId} on "${left.movedTo!.account}", and that tab is closed or out of reach. ` +
+          `The pane it came from is ${left.blockId}: address it by that, or give it a name again with \`rex-agents alias set @${alias} ${left.blockId}\`.`,
+      );
+    }
 
     throw new Error(
       `No peer agent matched alias "@${alias}". Run \`rex-agents alias list\` or \`rex-agents list\` to see active aliases and panes.`,

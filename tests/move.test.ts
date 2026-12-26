@@ -1155,3 +1155,83 @@ test("what the third review's second reader found stays found", async (t) => {
     }
   });
 });
+
+test("what the fourth review found stays found", async (t) => {
+  await t.test("a name that went with its conversation does not come back to the old pane by its title", async () => {
+    const w = await world({ leased: true });
+    // The pane was started under its name, so its tab is titled with it.
+    w.fake.windows = [{ window_id: "window:work", label: "@billing" }, { window_id: "window:caller", label: "Lead" }] as RexWindowSummary[];
+    const moved = await w.move();
+    assert.deepEqual(moved.to.aliases, ["billing"]);
+    const { discoverAgents, resolveTargetPeer } = await import("../src/core/discovery.js");
+    const look = () => discoverAgents(w.rex, w.registry, { sessionId: "all", allowCrossRepo: true, includeSelf: true, env: w.env });
+    assert.equal(resolveTargetPeer(look(), w.registry, "@billing").blockId, "block:new1");
+    // The copy is closed, and its name with it. The old pane still has the title.
+    const { closeLeasedPanes } = await import("../src/core/spawn.js");
+    await closeLeasedPanes(w.rex, { blockIds: ["block:new1"], registry: w.registry, env: w.env });
+    assert.throws(() => resolveTargetPeer(look(), w.registry, "@billing"), /"@billing" went with its conversation to block:new1 on "personal", and that tab is closed or out of reach\. The pane it came from is block:work/);
+    // By its block it is still there, on the account it always was.
+    assert.equal(resolveTargetPeer(look(), w.registry, "block:work").blockId, "block:work");
+  });
+
+  await t.test("a Codex pane that resumed another conversation since is not moved by what it was started with", async () => {
+    const w = await codexWorld();
+    w.fake.resumes.set("block:work", [{ program: "codex", rule: "codex", command: ["codex", "resume", "99999999-2222-4333-8444-555555555555"], owner: { pid: process.pid } }] as RexResumeRecord[]);
+    await assert.rejects(w.move(), /was started with one conversation and reports another now/);
+    assert.equal(w.fake.opened.length, 0);
+    // The conversation it was copied from, named in its own start, is not "another conversation".
+    w.fake.resumes.set("block:work", [{ program: "codex", rule: "codex", command: ["codex", "fork", "77777777-3333-4444-8555-666666666666"], owner: { pid: process.pid } }] as RexResumeRecord[]);
+    w.fake.onOpen = () => { throw new Error("far enough"); };
+    await assert.rejects(w.move(), /far enough/);
+  });
+
+  await t.test("a copy that is the only one at first and one of two a moment later is nobody's for certain", async () => {
+    const w = await codexWorld();
+    w.fake.onOpen = (block) => {
+      const child = spawn("sleep", ["120"], { stdio: "ignore" });
+      child.unref();
+      children.push(child);
+      w.fake.processes.set(block, { foreground: { pid: child.pid!, name: "codex" } });
+      w.fake.statuses.set(block, [{ state: "idle", app: "codex", owner: { pid: child.pid! } }] as Osc7501Record[]);
+      w.fake.screens.set(block, "› Ask Codex to do anything\n");
+      const write = (id: string) => writeFileSync(join(w.day, `rollout-2026-01-01T00-00-05-${id}.jsonl`), JSON.stringify({ type: "session_meta", payload: { id, cwd: w.cwd, forked_from_id: OLD, timestamp: new Date().toISOString() } }) + "\n");
+      // Another move's copy is written first. This tab's own comes a moment later.
+      write("33333333-3333-4444-8555-666666666666");
+      setTimeout(() => write(CHILD), 45);
+    };
+    const moved = await w.move();
+    assert.equal(moved.verified, false);
+    assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
+  });
+
+  await t.test("something said in the pane while its copy opened ends the request: what was to be told is older than that", async () => {
+    const w = await world();
+    w.env.REX_BLOCK = "block:work";
+    setTakesOver("personal", true, w.env);
+    const waiter = join(w.env.HOME!, "waiter.mjs");
+    writeFileSync(waiter, "setTimeout(() => {}, 1200);");
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", then: "Go on implementing.", cli: waiter, env: w.env });
+    delete w.env.REX_BLOCK;
+    const up = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      up(block, command);
+      // The person tells the old pane to stop and review instead.
+      appendFileSync(w.talk, JSON.stringify({ type: "user", message: { role: "user", content: "stop, review instead" } }) + "\n");
+    };
+    await assert.rejects(waitAndMove(w.rex, w.registry, { blockId: "block:work", requestId: queued.id, pollMs: 60, settleMs: 20, bootTimeoutMs: 8000, env: w.env }),
+      /something was said there while the copy was opening.*The move was called off: ask for it again if it is still wanted/s);
+    assert.equal(w.fake.opened.length, 1, "it did not try again with the old words");
+    assert.deepEqual(w.fake.typed, []);
+    assert.equal(readMoveStatus("block:work", w.env)!.state, "failed");
+  });
+
+  await t.test("a pane that its caller closes as soon as it answers can't ask to move itself", async () => {
+    const w = await world();
+    setTakesOver("personal", true, w.env);
+    const { leaseId } = await createPreSpawnLease({ hostId: "host-local", serverInstanceId: "instance-1", sessionId: "session:1", harness: "claude", cwd: w.cwd, ephemeral: true, ownerBlockId: "block:caller" }, w.env);
+    await updateLease(leaseId, { status: "active", blockId: "block:work", spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) }, w.env);
+    w.env.REX_BLOCK = "block:work";
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: "/nonexistent", env: w.env }),
+      /This pane is closed by whoever started it as soon as it has answered, so there would be nothing left to move\. Say in your answer that the account is running out/);
+  });
+});

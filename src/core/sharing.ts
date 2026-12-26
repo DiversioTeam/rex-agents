@@ -667,7 +667,13 @@ function readToml(input: string): TomlEntry[] | null {
           if (s[i] !== "=") return false;
           i++;
           blank();
-          if (!value()) return false;
+          // What is named in braces is named under the name the braces stand for.
+          const outer = within;
+          within = [...outer, ...name];
+          nested.push(within);
+          const fine = value();
+          within = outer;
+          if (!fine) return false;
           anything();
           if (s[i] === ",") {
             i++;
@@ -692,6 +698,8 @@ function readToml(input: string): TomlEntry[] | null {
     return true;
   };
   let elements = 0;
+  let within: string[] = [];
+  const nested: string[][] = [];
   while (i < s.length) {
     anything();
     if (i >= s.length) break;
@@ -719,6 +727,8 @@ function readToml(input: string): TomlEntry[] | null {
     i++;
     blank();
     const from = i;
+    within = path;
+    nested.length = 0;
     if (!value()) return null;
     const written = s.slice(from, i);
     if (!restOfLine()) return null;
@@ -726,6 +736,7 @@ function readToml(input: string): TomlEntry[] | null {
     if (keys.has(id)) return null;
     keys.add(id);
     out.push({ table, key: path, value: written });
+    for (const inner of nested) out.push({ table, key: inner, value: "" });
   }
   return out;
 }
@@ -771,7 +782,6 @@ export function signInSettings(harness: string, folder: string, keys: readonly s
     }
   }
   if (harness === "codex") {
-    if (!file) found.push(...codexMachineSettings());
     const text = settingsText(join(folder, file ?? "config.toml"));
     if (text === null) return found;
     const toml = text === undefined ? null : readToml(text);
@@ -780,7 +790,7 @@ export function signInSettings(harness: string, folder: string, keys: readonly s
       const whole = [...entry.table, ...entry.key];
       // Anything said about the provider Codex signs in to changes where that sign-in goes: in a table of its
       // own, with dots, or in braces.
-      if (whole[0] === "model_providers" && (whole[1] === "openai" || (whole.length === 1 && /(^|[{,\s])["']?openai["']?\s*[.=]/.test(entry.value)))) {
+      if (whole[0] === "model_providers" && whole[1] === "openai") {
         found.push("model_providers.openai");
       }
       if (entry.table.length > 0 || entry.key.length !== 1) continue;
@@ -808,7 +818,7 @@ export function sharesConversations(harness: string, hub: string, home: string):
  * The same for an account's own folder, and for what its next start would link into it: settings it doesn't have
  * yet come from the usual folder at that start, so they count before the start and not after it.
  */
-export function signInSettingsFor(harness: string, home: string, hub: string, keys: readonly string[]): string[] {
+export function signInSettingsFor(harness: string, home: string, hub: string, keys: readonly string[], machineDir?: string): string[] {
   const name = harness === "codex" ? "config.toml" : "settings.json";
   let own = signInSettings(harness, home, keys);
   // The account's link to the usual settings, where the usual folder has none: there are no settings, and none
@@ -816,7 +826,9 @@ export function signInSettingsFor(harness: string, home: string, hub: string, ke
   if (own.includes(UNREADABLE) && kind(join(home, name)) === "link" && leadsTo(join(home, name), join(hub, name)) && settingsText(join(hub, name)) === null) own = [];
   // Settings it doesn't have yet come at its next start. So do settings behind a link that leads nowhere yet.
   const coming = real(home) !== real(hub) && (kind(join(home, name)) === "none" || own.includes(UNREADABLE)) && (SHARED[harness] ?? []).some((one) => one.name === name) ? signInSettings(harness, hub, keys) : [];
-  return [...new Set([...own, ...coming])];
+  // What is set for the whole machine counts whatever the account's own settings are, or are not.
+  const machine = harness === "codex" ? codexMachineSettings(machineDir) : [];
+  return [...new Set([...own, ...coming, ...machine])];
 }
 
 /**
@@ -828,7 +840,8 @@ export function signInSettingsFor(harness: string, home: string, hub: string, ke
 export function projectSignInSettings(harness: string, cwd: string, keys: readonly string[]): string[] {
   if (harness !== "claude") return [];
   const found: string[] = [];
-  let folder = resolve(cwd);
+  // Where the folder really is: a shortcut to it lies somewhere else, with other folders above it.
+  let folder = real(resolve(cwd));
   for (let up = 0; up < 24; up++) {
     for (const file of ["settings.json", "settings.local.json"]) found.push(...signInSettings(harness, join(folder, ".claude"), keys, file));
     // The top of the project is where its own history is kept. Above that it is not the project's.

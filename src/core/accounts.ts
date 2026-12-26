@@ -955,7 +955,7 @@ export interface UnnamedSignIn {
  * a start there would be allowed, and sign-ins that are there and have no name yet. Nothing is kept from an
  * earlier call, so an account that was added, signed out or removed a moment ago is as it is now.
  */
-export function accountOptions(env: NodeJS.ProcessEnv = process.env): { accounts: AccountOption[]; unnamed: UnnamedSignIn[] } {
+export function accountOptions(env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): { accounts: AccountOption[]; unnamed: UnnamedSignIn[] } {
   const note = readAccounts(env);
   const accounts: AccountOption[] = [];
   const unnamed: UnnamedSignIn[] = [];
@@ -964,7 +964,8 @@ export function accountOptions(env: NodeJS.ProcessEnv = process.env): { accounts
     const hub = usualHome(harness, env);
     for (const [account, profile] of Object.entries(note.profiles[harness] ?? {})) {
       if (!note.accounts[account]) continue;
-      const decision = decideLaunch(harness, { account, how: "pane" }, env);
+      // Asked for the folder this is asked from: a project's own settings there count like the account's.
+      const decision = decideLaunch(harness, { account, how: "pane", cwd }, env);
       const { home } = profileHome(harness, profile, env);
       accounts.push({
         harness,

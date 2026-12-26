@@ -14,13 +14,13 @@ After any change, run the [gate](gates.md), and verify the reviewed commit befor
 
 ## Accounts (branch `accounts`, not pushed)
 
-Read "Accounts" and "Sharing, the move and the self-move" in [findings](FINDINGS.md) first. Head on 2026-12-26: `f8abf2c` plus this note, 286 tests pass (2 skipped as on main). Run the gate (`local-ci run --no-github`) before anything else.
+Read "Accounts" and "Sharing, the move and the self-move" in [findings](FINDINGS.md) first. On 2026-12-26 the head is the commit "Answer the fourth hard review"; 296 tests pass (2 skipped as on main). Run the gate (`local-ci run --no-github`) before anything else.
 
 **Goal (owner, 2026-12-25):** every account shares settings, skills and conversations; a running session can move to another account; every harness on the machine knows which accounts and harnesses exist and can move itself before it runs dry; the list is found again at every use. No release until all of it is built, broken on purpose by several agents (Astra and Carbon at their highest effort, "no compromises on any harness"), reviewed and approved.
 
 **Built:** sharing (`src/core/sharing.ts`, `account share`), the move (`src/core/move.ts`, `account move TARGET NAME [--close]`), the self-move (`account move --self NAME [--then TEXT]`, one request, one waiter), the person's word (`account takeover NAME on|off`, on only at a terminal), the live list (`account options [--json]`), MCP inputs `account` and `as_is`, the skill section "When your account is running out". README and CHANGELOG say all of it.
 
-**Reviewed and broken:** design by three models apart and together. Code three times by Astra at extra high and three times by Carbon at high (Carbon has no extra high); each time both said "would not merge". Three testers (Astra, Carbon, Claude) used a copy in invented homes, 2,350 commands. Rows S01 to S15, T01 to T18, U01 to U10 and V01 to V14 in the findings are what was fixed, each with a test; the S, T and U fixes were each broken on purpose and caught (five breaks were not caught because a second check stands behind the first). Nobody has read `f8abf2c` itself, and the V fixes have not been broken on purpose yet.
+**Reviewed and broken:** design by three models apart and together. Code four times by Astra at extra high and three times by Carbon at high (Carbon has no extra high, and ran out of allowance before the fourth); every time the answer was "would not merge", with fewer and narrower findings each time (23, 40, 20, 12). Three testers (Astra, Carbon, Claude) used a copy in invented homes, 2,350 commands. Rows S, T, U, V and W in the findings are what was fixed, each with a test. 103 fixes were broken on purpose; all but five were caught, and behind each of those five stands a second check. The W fixes have not been broken on purpose, and nobody has read the head itself.
 
 **Tried for real on xonix:** peers without a pane; a Claude pane held back by a changed record; Claude and Codex panes started as a fork; a Claude conversation made on one Max account continued on another (2026-12-26, after the machine's Claude sign-in changed). The live list noticed that change by itself.
 

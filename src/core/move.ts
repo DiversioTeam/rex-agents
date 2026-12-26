@@ -13,7 +13,7 @@ import { basename, dirname, join, sep } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
-import { getProcessStartSignature, getStateRoot, listActiveLeases, listPaneAliases, movePaneAliases, normalizeAliasName, readAccountBinding, registerPaneSession } from "../rex/state.js";
+import { getProcessStartSignature, getStateRoot, listActiveLeases, listPaneAliases, markMovedAway, movePaneAliases, normalizeAliasName, readAccountBinding, registerPaneSession } from "../rex/state.js";
 import { extractResumeUuidFromCommand } from "../adapters/claude.js";
 import { ACCOUNT_HARNESSES, decideLaunch, processFolderEnv, readAccounts, recheckAccount, shellAccount, usualFolder } from "./accounts.js";
 import { confirmPaste } from "./paste.js";
@@ -57,7 +57,10 @@ export interface MoveOptions {
 }
 
 /** A move that can't happen at this moment and may a moment later: the pane works, or changed while the copy opened. */
-export class NotNow extends Error {}
+export class NotNow extends Error {
+  /** A new tab had been opened and was closed again. For a waiter that is the end of its request. */
+  opened = false;
+}
 
 export interface MoveResult {
   harness: string;
@@ -269,6 +272,20 @@ function check(rex: RexClient, peer: DiscoveredAgentPane, account: string, env: 
       stop("That pane was started with one conversation and reports another now, so it can't be told for certain which one runs there.");
     }
   }
+  if (harness === "codex") {
+    // The same for Codex: a conversation resumed inside that program since is reported with the word "resume".
+    const resumed = rex.getBlockResumeRecords(peer.blockId)
+      .filter((one) => !one.owner?.pid || one.owner.pid === peer.harnessPid)
+      .map((one) => {
+        const words = one.command ?? [];
+        const at = words.indexOf("resume");
+        return at >= 0 && /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(words[at + 1] ?? "") ? words[at + 1]! : null;
+      })
+      .filter((one): one is string => Boolean(one));
+    if (resumed.some((one) => one !== conversation)) {
+      stop("That pane was started with one conversation and reports another now, so it can't be told for certain which one runs there.");
+    }
+  }
   const hub = usualFolder(harness, env);
   const kept = real(`${hub}${sep}${CONVERSATIONS[harness]}`);
   if (!real(file).startsWith(kept + sep)) {
@@ -424,7 +441,10 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     }
     const said = `${why} The pane it was moving from was not touched.${left}`;
     // A tab that stays is a reason to stop for good: trying again would leave another one.
-    throw later && !stays ? new NotNow(said) : new Error(said);
+    if (!later || stays) throw new Error(said);
+    const again = new NotNow(said);
+    again.opened = true;
+    throw again;
   };
   let spawned;
   try {
@@ -464,6 +484,17 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
       await new Promise((done) => setTimeout(done, opts.settleMs !== undefined && opts.settleMs < 500 ? 50 : 500));
       shown = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since);
     }
+    if (shown && shown !== "many" && harness === "codex") {
+      // One copy now may be another move's, whose own copy is written a moment later. Looked at once more, and
+      // the program in the new tab has to be the one that was started, still.
+      await new Promise((done) => setTimeout(done, opts.settleMs !== undefined && opts.settleMs < 500 ? 60 : 700));
+      const second = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since);
+      const still = byBlock(rex, registry, opened.blockId, env);
+      if (!still || !sameProgram(still, spawned.lease.spawnedPid, spawned.lease.spawnedStartSig)) {
+        return await undo("The program in the new tab left while its copy was being looked for.");
+      }
+      if (second === "many" || second === null || second.id !== shown.id) shown = second === null ? null : "many";
+    }
     if (!shown || shown === "many") {
       // It is up, and nothing shows that it holds the conversation. Then nothing is handed over to it: the pane
       // it came from keeps its names and stays open, and a person looks.
@@ -497,6 +528,14 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     return undo(`The move stopped before anything was handed over: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
   }
   result.to.aliases = moved;
+  // The pane it came from keeps its title. Its names are the conversation's, and are not found by that title again.
+  if (moved.length > 0) {
+    try {
+      markMovedAway(peer.blockId, { blockId: opened.blockId, account: opts.account }, env);
+    } catch {
+      // The names are with the new tab either way.
+    }
+  }
 
   // 6. What was said in the pane it came from since the copy was made is not in the copy. That is said, and such
   // a pane is never closed.
@@ -707,6 +746,9 @@ export function queueSelfMove(
   // Everything that does not depend on the pane being quiet is checked now, so a move that can never happen is
   // refused in words here and not an hour later in a file.
   const peer = find(rex, registry, { target: blockId, account: opts.account, self: true }, env);
+  if (peer.lease?.ephemeral) {
+    throw new Error("This pane is closed by whoever started it as soon as it has answered, so there would be nothing left to move. Say in your answer that the account is running out, and what is left to do. Nothing was changed.");
+  }
   // "Its own" is the pane this very command runs in: started from the agent there, not merely told its name.
   if ((opts.ownPane ?? runsUnder)(peer.harnessPid) !== true) {
     throw new Error("--self moves the conversation of the pane this command runs in, and this command was not started from the agent in that pane. Nothing was changed.");
@@ -880,6 +922,9 @@ export async function waitAndMove(
       last = calm;
     } catch (err) {
       if (!(err instanceof NotNow)) fail("failed", err instanceof Error ? err.message : String(err));
+      // The pane changed while the copy was opening: somebody said something there. What the agent wrote to go
+      // on with was written before that, so this request ends here. The agent there can ask again.
+      if ((err as NotNow).opened) fail("failed", `${(err as NotNow).message} The move was called off: ask for it again if it is still wanted.`);
       status("waiting");
       last = "";
     }

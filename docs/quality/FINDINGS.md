@@ -452,3 +452,27 @@ Left open after it, with the reasons:
 - A copy of a Claude conversation has no file of its own until something is said in it, so `peek` shows nothing there until then, and moving it on says "nothing has been said yet".
 - A project's Codex settings can't name a provider or a sign-in, by Codex's own word; that was read in its documentation, not tried.
 - The skill lets an agent hand over to another harness only on an account that takes over. Whether that is too strict for what the owner wants is theirs to say.
+
+### Fourth hard review (Astra at extra high; Carbon could not run, its allowance was used up; "would not merge")
+
+Twelve findings, asked to keep to what can happen in ordinary use. Fixed, each with a test under "what the fourth review found stays found":
+
+| # | Was | Found | Fixed |
+| --- | --- | --- | --- |
+| W01 | Breaking | A named Claude launch through a shortcut (a link) to a folder looked for the project's settings above the shortcut, not above the folder. The live list did not look at the project at all. | The folder is taken as where it really is; the live list asks for the folder it is asked from. |
+| W02 | Breaking | A name moved with its conversation; after the new tab was closed, the name was found again by the old tab's title, on the old account. | A pane whose conversation moved away is not found by its title; the answer says where the name went. |
+| W03 | Breaking | A Codex pane that resumed another conversation since it was registered was moved by the old one. | Refused when Codex reports another one, as for Claude. |
+| W04 | Breaking | One Codex copy at first could be another move's, with this tab's own written a moment later; the program in the new tab could have left meanwhile. | Looked at twice, and the program has to be the one that was started, still. |
+| W05 | Breaking | With the usual `config.toml` gone, what is set for the whole machine was forgotten. | The machine's word stands apart from the account's settings. |
+| W06 | Breaking | The owner said something in the old pane while its copy opened; the waiter tried again and told the next copy the old words. | A copy that was opened and undone ends the request. |
+| W07 | Breaking | A pane started by `ask new:` is closed by its caller as soon as it answers, so a self-move asked for there had nothing left to move. | Refused there, with what to say instead. |
+| W08 | Hurts | A provider named in braces with an escape was not seen; another provider with the word in what it is called was refused. | Names in braces are read like names anywhere. |
+| W09 | Hurts | Text that was pasted and not sent was reported as "not typed". | The status says to look at the input box first. |
+
+Left open after it:
+
+- A handoff to another harness by the skill is not held to the person's word once more at the moment it is sent; between looking and sending the word can be taken back.
+- Two `--self` calls for one pane in the same millisecond, or one repeated under another time zone, can each think the other's waiter is gone.
+- A program that puts its own file into an empty account folder in the moment `add` fills it can lose that file when `add` then fails.
+- `tui.theme = "dark"` followed by a `[tui]` table with `theme` is read as two settings, not refused.
+- Carbon has not read the code after the third review's fixes.

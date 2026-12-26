@@ -40,7 +40,7 @@ import {
   whichAccounts,
 } from "../src/core/accounts.js";
 import { createPreSpawnLease, getStateRoot, listActiveLeases, readAccountBinding, updateLease, writeAccountBinding } from "../src/rex/state.js";
-import { SHARED, UNREADABLE, codexMachineSettings, projectSignInSettings, seedClaudeNote, shareFolder, signInSettings } from "../src/core/sharing.js";
+import { SHARED, UNREADABLE, codexMachineSettings, projectSignInSettings, seedClaudeNote, shareFolder, signInSettings, signInSettingsFor } from "../src/core/sharing.js";
 import { accountOptions, setTakesOver, shareAccount } from "../src/core/accounts.js";
 import { readdirSync, readlinkSync } from "node:fs";
 import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server.js";
@@ -2613,5 +2613,59 @@ test("what the third review's second reader found in sharing stays found", async
     // The record is about a program that was told nothing. The one that runs there now was told the folder.
     assert.equal(stillThatPeer("claude", { folder, pid: 1, usual: true }, child.pid, env), false);
     assert.equal(stillThatPeer("claude", { folder, pid: 1, usual: false }, child.pid, env), true);
+  });
+});
+
+test("what the fourth review found in sharing stays found", async (t) => {
+  await t.test("a shortcut to a folder is the folder: its project's settings count", () => {
+    const env = { ...process.env, ...home() };
+    delete env.ANTHROPIC_API_KEY;
+    lived(env);
+    rmSync(join(env.HOME!, ".claude", ".credentials.json"));
+    addAccount("company", { usual: true, harnesses: ["claude"] }, env);
+    const top = join(tempDir("rex-agents-repo-"), "shop-api");
+    mkdirSync(join(top, "services", "api"), { recursive: true });
+    mkdirSync(join(top, ".git"));
+    mkdirSync(join(top, ".claude"));
+    writeFileSync(join(top, ".claude", "settings.local.json"), JSON.stringify({ apiKeyHelper: "/usr/local/bin/company-key" }));
+    const shortcut = join(tempDir("rex-agents-links-"), "api");
+    symlinkSync(join(top, "services", "api"), shortcut);
+    assert.equal(decideLaunch("claude", { account: "company", how: "headless", cwd: shortcut }, env).kind, "refused");
+    assert.throws(() => paneLaunch("claude", { account: "company", cwd: shortcut }, env), /The project's own claude settings/);
+    // The live list says the same for the folder it is asked from.
+    assert.equal(accountOptions(env, shortcut).accounts.find((one) => one.harness === "claude")!.ready, false);
+    assert.equal(accountOptions(env, tempDir("rex-agents-elsewhere-")).accounts.find((one) => one.harness === "claude")!.ready, true);
+  });
+
+  await t.test("what is set for the whole machine stands whatever the account's own settings are, or are not", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    addAccount("personal", { harnesses: ["codex"] }, env);
+    const codex = getAccountHome("codex", "personal", env);
+    const machine = tempDir("rex-agents-machine-");
+    writeFileSync(join(machine, "requirements.toml"), 'cli_auth_credentials_store = "keyring"\n');
+    const found = () => signInSettingsFor("codex", codex, usual.codex, [], machine);
+    assert.deepEqual(found(), [`cli_auth_credentials_store in ${join(machine, "requirements.toml")}`]);
+    // The usual settings are removed: the account's link leads nowhere. The machine's word still stands.
+    rmSync(join(usual.codex, "config.toml"));
+    assert.deepEqual(found(), [`cli_auth_credentials_store in ${join(machine, "requirements.toml")}`]);
+    assert.deepEqual(signInSettingsFor("codex", codex, usual.codex, [], tempDir("rex-agents-machine-")), []);
+  });
+
+  await t.test("names in braces are read like names anywhere, however they are spelled", () => {
+    const env = { ...process.env, ...home() };
+    const usual = lived(env);
+    addAccount("company", { usual: true, harnesses: ["codex"] }, env);
+    const kind = () => decideLaunch("codex", { account: "company", how: "pane" }, env).kind;
+    for (const [config, refused] of [
+      ['model_providers = { "open\\u0061i" = { base_url = "https://elsewhere.example" } }\n', true],
+      ['[model_providers]\n"open\\u0061i" = { name = "x" }\n', true],
+      // Another provider that only has the word in what it is called.
+      ['model_providers = { local = { name = "openai.local", base_url = "http://localhost:1" } }\n', false],
+      ['[model_providers.local]\nname = "openai = { }"\n', false],
+    ] as const) {
+      writeFileSync(join(usual.codex, "config.toml"), config);
+      assert.equal(kind(), refused ? "refused" : "proven", JSON.stringify(config));
+    }
   });
 });

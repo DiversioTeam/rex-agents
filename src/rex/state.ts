@@ -775,6 +775,21 @@ export async function setPaneAlias(
   });
 }
 
+function leftPath(blockId: string, env?: NodeJS.ProcessEnv): string {
+  return join(getStateRoot(env), "moves", `${blockId.replace(/[^A-Za-z0-9._-]/g, "_")}.left.json`);
+}
+
+/** A pane whose conversation was moved to another account, and whose names went with it. */
+export function markMovedAway(blockId: string, to: { blockId: string; account: string }, env?: NodeJS.ProcessEnv): void {
+  ensurePrivateDir(join(getStateRoot(env), "moves"));
+  writePrivateJson(leftPath(blockId, env), { ...to, at: new Date().toISOString() });
+}
+
+export function readMovedAway(blockId: string, env?: NodeJS.ProcessEnv): { blockId: string; account: string } | null {
+  const left = readJsonIfExists<{ blockId?: unknown; account?: unknown }>(leftPath(blockId, env));
+  return left && typeof left.blockId === "string" && typeof left.account === "string" ? { blockId: left.blockId, account: left.account } : null;
+}
+
 /**
  * Gives every name of one pane to another pane, in one write: all of them or none. Returns the names.
  */
