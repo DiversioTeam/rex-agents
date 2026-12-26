@@ -15,7 +15,7 @@ const out = resolve(option("--out", "docs/assets"));
 mkdirSync(out, { recursive: true });
 
 const folder = (flag) => (option(flag) ? { claude: resolve(option(flag)) } : {});
-const stage = await openStage({ fixture: clip.fixture, cli: resolve(option("--cli", "dist/src/cli.js")), first: folder("--first-claude"), second: folder("--second-claude") });
+const stage = await openStage({ fixture: clip.fixture, notes: clip.notes, invented: clip.invented, cli: resolve(option("--cli", "dist/src/cli.js")), first: folder("--first-claude"), second: folder("--second-claude") });
 let film;
 let failed;
 try {
@@ -59,9 +59,11 @@ if (failed) {
   console.error(String(failed.message ?? failed));
   process.exit(1);
 }
+// The last picture stands for four seconds before the GIF starts again: agg gives the last frame its time
+// itself, whatever the cast says after it.
 const cast = join(out, `${clip.name}.cast`);
 const gif = join(out, `${clip.name}.gif`);
 film.cast.write(cast);
 execFileSync("agg", ["--font-family", "DejaVu Sans Mono", "--font-size", "16", "--line-height", "1.3", "--theme", "github-dark",
-  "--fps-cap", "8", "--last-frame-duration", "0.1", cast, gif], { stdio: "ignore" });
+  "--fps-cap", "8", "--last-frame-duration", "4", cast, gif], { stdio: "ignore" });
 console.log(`${cast}\n${gif}`);

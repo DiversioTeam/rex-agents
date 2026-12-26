@@ -4,50 +4,107 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { help } from "../src/help.js";
 
-function checkCast(raw: string) {
+/** What no recording may show, on whatever machine it was made. The recorder knows that machine's own words too. */
+const NEVER = [
+  /[\x00-\x09\x0b\x0c\x0e-\x1f]/, /\/(?:home|Users)\/[^\s/]/, /[\w.+-]+@(?!example\.com\b)[\w-]+\.[a-z]{2,}/i,
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i, /\b[0-9a-f]{24,}\b/i, /(?:block|session|window):[0-9a-f]/i, /request_id=[0-9a-f]/i, /REX_AGENTS_EOF:[0-9a-f]/i, /\b[0-9a-f]{6,} (?:---|-->)/i,
+  /Bearer |ghp_|sk-proj-|sk-ant-|xox[a-z]-/, /You've used \d/,
+];
+
+/**
+ * One recording: every frame a whole picture of the same size, nothing typed into it, nothing in it that names a
+ * person, a machine or a pane, and every `rex-agents` command in it one this version has, with flags it takes.
+ * Returns what the frames say, one text for each.
+ */
+function checkClip(raw: string): string[] {
   const [first, ...lines] = raw.trim().split("\n");
   const header = JSON.parse(first!);
   assert.deepEqual(Object.keys(header).sort(), ["height", "version", "width"]);
   assert.equal(header.version, 2);
-  assert.equal(header.width, 64);
-  assert.ok(Number.isInteger(header.height) && header.height <= 20);
+  // Two panes of 46 columns side by side: 954 pixels at the size the README's pictures are made.
+  assert.equal(header.width, 97);
+  assert.ok(Number.isInteger(header.height) && header.height >= 24 && header.height <= 28);
   let last = 0;
-  let screen = "";
+  const frames: string[] = [];
   for (const line of lines) {
     const [time, type, text] = JSON.parse(line);
     assert.ok(time >= last);
     last = time;
     assert.equal(type, "o");
-    screen += text;
+    // Nothing written: the last picture stands a while longer.
+    if (text === "") continue;
+    const painted = frames.length ? text : text.replace(/^\x1b\[\?25l\x1b\[2J/, "");
+    assert.ok(painted.startsWith("\x1b[H"), "A frame is painted whole, from the top left");
+    const plain = painted.replace(/\x1b\[(?:[0-9;]*m|H|K)/g, "");
+    for (const pattern of NEVER) assert.doesNotMatch(plain, pattern);
+    const rows = plain.split("\r\n");
+    assert.equal(rows.length, header.height);
+    for (const row of rows) assert.ok([...row].length <= header.width, "A row is wider than the frame");
+    frames.push(plain);
   }
-  const plain = screen.replace(/\x1b\[(?:[0-9;]+m|\?25[hl])/g, "");
-  assert.doesNotMatch(plain, /[\x00-\x09\x0b\x0c\x0e-\x1f]|\/(?:home|Users|tmp)\/|[a-f0-9]{24}|block:|session:|Bearer |ghp_|sk-proj-/i);
-  assert.ok(plain.includes("rex-agents "));
-  const rows = plain.split(/\r?\n/);
-  assert.ok(rows.length <= header.height);
-  for (const row of rows) assert.ok(row.length <= header.width);
-  return plain;
+  // Long enough to follow, short enough to watch to the end.
+  assert.ok(last >= 10 && last <= 35, `A clip of ${last} seconds`);
+  // The commands, read pane by pane: a command goes on over the rows under it until an empty one.
+  const commands = help().split("\n").flatMap((row) => row.match(/^  ([a-z-]+) +/)?.[1] ?? []);
+  const seen = new Set<string>();
+  for (const frame of frames) {
+    const panes = new Map<number, string[]>();
+    for (const row of frame.split("\r\n")) row.split("│").forEach((part, at) => panes.set(at, [...(panes.get(at) ?? []), part]));
+    for (const rows of panes.values()) {
+      for (let r = 0; r < rows.length; r++) {
+        if (!/\$ rex-agents /.test(rows[r]!)) continue;
+        let typed = rows[r]!.slice(rows[r]!.indexOf("rex-agents ")).trimEnd();
+        for (let more = r + 1; more < rows.length && rows[more]!.trim() && !/^\s*[●✻❯•›]/.test(rows[more]!); more++) typed += " " + rows[more]!.trim();
+        // Up to the question, which may say anything, and without what the tool adds after a command that ran.
+        seen.add(typed.split('"')[0]!.replace(/…/g, "").trim());
+      }
+    }
+  }
+  for (const typed of seen) {
+    const [, command, ...rest] = typed.split(/\s+/);
+    assert.ok(commands.includes(command!), `No such command: ${typed}`);
+    const page = help(command);
+    for (const flag of rest.filter((word) => word.startsWith("--"))) assert.ok(new RegExp(`(^|[\\s,])${flag}([\\s=,.:]|$)`, "m").test(page), `${command} takes no ${flag}: ${typed}`);
+  }
+  return frames;
 }
 
-test("DOC-1 recordings are output-only, fit the frame and show the promised result", () => {
+const frameOf = (rows: string[], height: number) => JSON.stringify([30, "o", "\x1b[H" + [...rows, ...Array(height - rows.length).fill("")].join("\x1b[K\r\n")]);
+
+test("DOC-1 recordings show whole frames, nothing private, and only commands this version has", () => {
   const readme = readFileSync("README.md", "utf8");
-  for (const [name, evidence] of [
-    ["conversation", "Turn 2 | orbit"], ["resume", "Turn 3 | temoc"],
-    ["adapter", "Turn 1 | olleh"], ["fanout", "codex  429"],
-    ["accounts", "claude   personal  Personal  signed in"], ["wrong-sign-in", "Nothing was started."],
-    ["sharing", "on pi shares nothing"], ["takeover", "Only a person at a terminal can allow that."],
+  let all = 0;
+  for (const [name, shows] of [
+    ["ask", "rex-agents ask @reviewer"], ["fanout", "rex-agents fanout --harnesses"], ["move", "rex-agents account move --self"],
   ] as const) {
     const file = "./docs/assets/" + name;
     const cast = readFileSync(file + ".cast", "utf8");
-    assert.ok(checkCast(cast).includes(evidence));
+    const frames = checkClip(cast);
+    assert.ok(frames.some((frame) => frame.replace(/│\s*│/g, "").includes(shows) || frame.includes(shows)), `${name} does not show ${shows}`);
+    // The bar of steps is under every frame, and its last step is lit by the end.
+    assert.ok(frames.every((frame) => /\n  1 [^\n]*→[^\n]*$/.test(frame)));
     for (const extension of [".cast", ".gif"]) assert.ok(readme.includes(file + extension));
     const gif = readFileSync(file + ".gif");
     assert.equal(gif.subarray(0, 3).toString(), "GIF");
     assert.equal(gif.at(-1), 0x3b);
-    assert.throws(() => checkCast(cast + '[20,"i","input"]'));
-    assert.throws(() => checkCast(cast + '[20,"o","session:private"]'));
-    assert.throws(() => checkCast(cast + JSON.stringify([20, "o", "x".repeat(65)])));
+    // As wide as the README shows it without making the type small, and light enough for a phone.
+    assert.ok(gif.readUInt16LE(6) >= 900 && gif.readUInt16LE(6) <= 1000, `${name}.gif is ${gif.readUInt16LE(6)} pixels wide`);
+    assert.ok(gif.length <= 1_000_000, `${name}.gif is ${gif.length} bytes`);
+    all += gif.length;
+
+    // The check bites: something typed, an address, a home folder, a pane's ID, somebody's plan, a command or a
+    // flag that does not exist, a row too wide, a frame that is not whole.
+    const height = JSON.parse(cast.split("\n")[0]!).height;
+    const bar = "  1 you ask  →  2 done";
+    for (const wrong of [
+      '[30,"i","input"]', frameOf(["ada@lovelace.dev", bar], height), frameOf(["/home/ada/notes", bar], height),
+      frameOf(["block:01a2b3a1-d2d9-76fe-9886-fa3b7ceb3b0c", bar], height), frameOf(["You've used 94% of your weekly limit", bar], height),
+      frameOf(["│ $ rex-agents summon @reviewer │", bar], height), frameOf(["│ $ rex-agents ask @reviewer --quietly │", bar], height),
+      frameOf(["x".repeat(98), bar], height), JSON.stringify([30, "o", "a row on its own"]), frameOf(["one row too few"], height - 1),
+]) assert.throws(() => checkClip(cast + wrong), Error, wrong.slice(0, 60));
+    checkClip(cast + frameOf(["│ $ rex-agents ask @reviewer --read-only │", "│   \"Why?\" │", bar], height));
   }
+  assert.ok(all <= 2_200_000, `The clips weigh ${all} bytes together`);
 });
 
 function checkInventory(doc: string) {

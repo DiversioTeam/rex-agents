@@ -46,13 +46,16 @@ export async function openStage(options) {
   }
 }
 
+/** An invented account number, the same digit all through: it names nobody. */
+export const number = (digit) => `${digit.repeat(8)}-0000-4000-8000-${digit.repeat(12)}`;
+
 // What a person has answered long ago: the first-run pages, and Claude Code's offer of its automatic mode
 // at a second start ("no, keep asking me").
 const ANSWERED = { hasCompletedOnboarding: true, theme: "dark", hasSeenAutoDefaultNudge: true };
 
 const HERE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src", "cli.js"), first = {}, second = {} }) {
+async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src", "cli.js"), notes = "", invented = false, first = {}, second = {} }) {
   const real = homedir();
   const home = base;
   const bin = join(base, ".bin");
@@ -82,8 +85,13 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
   // folder with `.credentials.json` and `.claude.json`) when a clip needs a particular account to start on.
   const usual = first.claude ? { held: join(first.claude, ".credentials.json"), account: join(first.claude, ".claude.json") }
     : { held: join(real, ".claude", ".credentials.json"), account: join(real, ".claude.json") };
-  signIn(usual.held, join(home, ".claude", ".credentials.json"), (held) => (held.claudeAiOauth?.expiresAt ?? 0) - Date.now());
-  signIn(join(real, ".codex", "auth.json"), join(home, ".codex", "auth.json"), () => null);
+  // A clip in which no agent runs (`invented`) copies no sign-in at all: who is signed in is a made-up number.
+  if (invented) {
+    writeFileSync(join(home, ".codex", "auth.json"), JSON.stringify({ tokens: { account_id: number("2") } }), { mode: 0o600 });
+  } else {
+    signIn(usual.held, join(home, ".claude", ".credentials.json"), (held) => (held.claudeAiOauth?.expiresAt ?? 0) - Date.now());
+    signIn(join(real, ".codex", "auth.json"), join(home, ".codex", "auth.json"), () => null);
+  }
   // Who an account is: its names, its address and its numbers. Not its role or its kind of plan.
   const who = (file, what) => {
     try {
@@ -95,9 +103,11 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
       return undefined;
     }
   };
-  const mine = who(usual.account, "the Claude account");
+  const mine = invented ? { organizationUuid: number("1") } : who(usual.account, "the Claude account");
 
   cpSync(join(root, "examples", fixture), repo, { recursive: true });
+  // What the clip's project tells its agent about rex-agents, as a person would have written it once.
+  if (notes) writeFileSync(join(repo, "CLAUDE.md"), readFileSync(join(repo, "CLAUDE.md"), "utf8").trimEnd() + "\n" + notes);
   const git = (...args) => execFileSync("git", ["-c", "user.name=demo", "-c", "user.email=demo@example.com", ...args], { cwd: repo, stdio: "ignore" });
   git("init", "-q");
   git("add", "-A");
@@ -105,7 +115,7 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
   // The invented folder is this recording's own, so both tools are told it is trusted, as a person would answer.
   writeFileSync(join(home, ".claude.json"), JSON.stringify({ ...ANSWERED, oauthAccount: mine,
     projects: { [repo]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, projectOnboardingSeenCount: 3 } } }));
-  writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ spinnerTipsEnabled: false, permissions: { defaultMode: "default", allow: ["Bash(rex-agents:*)", "Bash(node --test:*)", "Bash(npm test:*)"] } }));
+  writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ spinnerTipsEnabled: false, enabledPlugins: { "cc-plugin-buddy@builtin": false }, permissions: { defaultMode: "default", allow: ["Bash(rex-agents:*)", "Bash(node --test:*)", "Bash(npm test:*)"] } }));
   writeFileSync(join(home, ".codex", "config.toml"), `model_reasoning_effort = "low"\n\n[projects."${repo}"]\ntrust_level = "trusted"\n`);
 
   // The tools as a person has them on their path. Each agent starts with the invented home.
@@ -116,30 +126,35 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
   // A pane gets the Rex server's surroundings, not this shell's. Each agent is started with the invented home,
   // with `rex-agents` and `node` where its own shell finds them, and with this stage's names for panes.
   const tools = `${bin}:${dirname(process.execPath)}`;
+  // A clip in which no agent runs is a machine with Claude Code and Codex on it and nothing else: its
+  // terminal finds only this stage's own commands and the system's.
+  if (invented) shim("rex", `exec ${which("rex")} "$@"`);
+  const found = invented ? `${bin}:/usr/bin:/bin` : `${tools}:$PATH`;
   const state = join(base, ".state");
   // Whatever the Rex server was started with, nothing that is named like a secret reaches a pane.
   const bare = `for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | grep -E 'KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL'); do unset "$v"; done`;
-  const own = `export HOME=${home} PATH=${tools}:$PATH REX_AGENTS_STATE_DIR=${state} XDG_CONFIG_HOME=${join(home, ".config")} XDG_DATA_HOME=${join(home, ".local", "share")}`;
+  const own = `export HOME=${home} PATH=${found} REX_AGENTS_STATE_DIR=${state} XDG_CONFIG_HOME=${join(home, ".config")} XDG_DATA_HOME=${join(home, ".local", "share")}`;
   for (const tool of ["claude", "codex"]) {
     // No grey guess at what the person types next: on film it reads as something they typed.
     shim(tool, `${bare}\n${own} CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false\nexec ${which(tool)} "$@"`);
   }
   // A person's own terminal in the project: a short prompt, no history, nothing of this machine's setup.
   shim("demo-shell", `${bare}\n${own}\ncd ${repo}\nPS1='\\[\\033[38;2;103;219;213m\\]${fixture}\\[\\033[0m\\] $ ' HISTFILE= exec /bin/bash --norc --noprofile -i`);
-  Object.assign(env, { HOME: home, PATH: `${bin}:${env.PATH}`, REX_AGENTS_STATE_DIR: state,
+  const rex = which("rex");
+  Object.assign(env, { HOME: home, PATH: invented ? `${bin}:/usr/bin:/bin` : `${bin}:${env.PATH}`, REX_AGENTS_STATE_DIR: state,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), REX_BLOCK: "" });
 
   const run = (tool, args, more = {}) => execFileSync(tool, args, { cwd: repo, env, encoding: "utf8", timeout: 180_000, stdio: ["ignore", "pipe", "pipe"], ...more });
   const anchor = join(base, ".anchor");
   writeFileSync(anchor, "");
-  const session = JSON.parse(run("rex", ["new", `rex-agents-demo-${process.pid}`, "--shell=none", "--json", "--",
+  const session = JSON.parse(run(rex, ["new", `rex-agents-demo-${process.pid}`, "--shell=none", "--json", "--",
     "/bin/sh", "-c", 'while test -f "$1"; do sleep 1; done', "anchor", anchor]));
   const sid = session.session_id;
   env.REX_BLOCK = session.initial_windows[0].block_ids[0];
   run("rex-agents", ["setup"]);
 
   const stage = {
-    home, repo, env, sid, never,
+    home, repo, env, sid, never, invented,
     run,
     rexAgents: (...args) => run("rex-agents", args),
     /** A text with every word that may never be drawn struck out: for saying where one turned up. */
@@ -151,7 +166,7 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
     // After `--`: what is typed can begin with a dash.
     send: (block, text) => void run("rex", ["send", "-s", sid, "-b", block, "--", text]),
     /** Types as a person does: a few characters at a time, not evenly. */
-    async type(block, text, { perSecond = 16 } = {}) {
+    async type(block, text, { perSecond = 28 } = {}) {
       for (let i = 0; i < text.length;) {
         const n = 1 + Math.floor(Math.random() * 3);
         stage.send(block, text.slice(i, i + n));

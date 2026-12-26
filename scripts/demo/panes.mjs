@@ -45,7 +45,8 @@ export function cells(row) {
     } else {
       const read = String.fromCodePoint(row.codePointAt(i));
       // A space that may not break is a space here: nothing is wrapped again.
-      const char = read === "\u00a0" ? " " : read;
+      // The pause sign is a picture in the GIF's font, wider than its cell: two bars say the same.
+      const char = read === "\u00a0" ? " " : read === "\u23f8" ? "\u2016" : read;
       const w = width(char);
       if (w === 0 && out.length > 0) out[out.length - 1].text += char;
       else if (w > 0) out.push({ text: char, w, style });
@@ -55,17 +56,28 @@ export function cells(row) {
   return out;
 }
 
-/** The cells of a row with every match of `hide` drawn as dots of the same length: an ID is there, unread. */
+/**
+ * The cells of a row with every match of `hide` drawn as one `…`: an ID or an address is there, unread, and takes
+ * no more room than that. What follows it on the row moves left. A pattern given as `{ away }` is not drawn at
+ * all: a tool's remark about how the recorder started it.
+ */
 export function dotted(row, hide = []) {
   const all = cells(row);
   const text = all.map((cell) => [...cell.text][0]).join("");
-  for (const pattern of hide) {
+  // 1: drawn as `…`. 2: not drawn.
+  const hidden = all.map(() => 0);
+  for (const entry of hide) {
+    const pattern = entry.away ?? entry;
     for (const found of text.matchAll(new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g"))) {
       const from = [...text.slice(0, found.index)].length;
-      for (let i = from; i < from + [...found[0]].length && i < all.length; i++) all[i] = { ...all[i], text: "·" };
+      for (let i = from; i < from + [...found[0]].length && i < all.length; i++) hidden[i] = entry.away ? 2 : 1;
     }
   }
-  return all;
+  const drawn = all.flatMap((cell, i) => (!hidden[i] ? [cell] : hidden[i] === 2 || hidden[i - 1] === 1 ? [] : [{ ...cell, text: "…", w: 1 }]));
+  // A row with a background keeps it to where it ended: what the hidden cells took is given back at the end.
+  const lost = all.reduce((n, cell) => n + cell.w, 0) - drawn.reduce((n, cell) => n + cell.w, 0);
+  const end = all.at(-1);
+  return end && lost > 0 ? [...drawn, ...Array(lost).fill({ text: " ", w: 1, style: end.style })] : drawn;
 }
 
 /** A row cut to exactly `cols` columns, with its colours, ending without any colour left on. */
