@@ -557,6 +557,9 @@ GitHub runs the tests where no Rex is installed, and on macOS, where the folder 
 | AA03 | Test | A test looked for a harness's name anywhere in a listing, and found it in a folder's path. | It reads the rows. |
 | AA04 | Breaking | The copy Codex wrote down was taken as proof of what the new tab runs. A program that went on to another conversation after writing it was still handed the names. (Codex's review) | The program in the new tab is asked once more what it runs, right before anything is handed over. |
 | AA05 | Hurts | A Claude pane that may not start subagents got a copy that may. (Codex's review) | The ban is read from the words the pane was started with, as read-only is, and goes along. |
+| AA06 | Breaking | Styles written with colons were read number by number: the last number of a colour, or the kind of an underline, could be taken for "faint", and a typed draft for a suggestion. Then a prompt could be pasted over it. (little-person) | Styles are split at ";" only. |
+| AA07 | Breaking | Two calls for a move of the same pane at the same moment each saw no request, and the second cleared away what the first had just written, and started a second waiter. (little-person) | Looking, clearing away and writing a request are one step, under a lock for that pane. |
+| AA08 | Hurts | The new tab was asked what it reports, not what is known of it for certain, as the file Codex has open. (little-person) | Both are asked. |
 
 Left open after it:
 

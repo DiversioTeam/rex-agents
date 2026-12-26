@@ -47,9 +47,11 @@ export function faintComposer(vt: string): boolean {
       if (raw[k] === "\x1b") {
         const style = /^\x1b\[([0-9;:]*)m/.exec(raw.slice(k));
         if (style) {
-          const said = (style[1] || "0").split(/[;:]/);
+          // Split at ";" only. What stands after a ":" belongs to the number before it: a colour written as
+          // 38:2::r:g:b, an underline written as 4:2. Such a group is none of the styles asked for below.
+          const said = (style[1] || "0").split(";");
           for (let n = 0; n < said.length; n++) {
-            const one = said[n];
+            const one = said[n]!;
             // A colour brings its own numbers along, and those are not styles.
             if (one === "38" || one === "48" || one === "58") {
               n += said[n + 1] === "2" ? 4 : said[n + 1] === "5" ? 2 : 0;

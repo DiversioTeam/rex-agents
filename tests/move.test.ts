@@ -9,7 +9,7 @@ import { extractResumeUuidFromCommand } from "../src/adapters/claude.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import { addAccount, adoptAccount, getAccountHome } from "../src/core/accounts.js";
 import { conversationCwd, moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "../src/core/move.js";
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, statSync, utimesSync } from "node:fs";
 import { setTakesOver } from "../src/core/accounts.js";
 import type { NewPaneResult, RexBlockModes, RexBlockProcess, RexBlockSummary, RexClient, RexResumeRecord, RexSessionInspect, RexSessionSummary, RexWhoami, RexWindowSummary } from "../src/rex/client.js";
 import type { Osc7501Record } from "../src/rex/osc.js";
@@ -849,6 +849,26 @@ test("a Codex conversation moves by the copy that Codex itself writes down, neve
     assert.deepEqual(w.fake.closedBlocks, []);
   });
 
+  await t.test("a new tab that is known to run another conversation than its copy is handed nothing, whatever it reports", async () => {
+    const w = await codexWorld();
+    up(w, true);
+    // Nothing is reported, but what is known of the program for certain names another conversation.
+    const other = "0199aaaa-bbbb-7ccc-8ddd-ffffffffffff";
+    const file = join(w.day, `rollout-2026-01-01T00-00-09-${other}.jsonl`);
+    const open = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      open(block, command);
+      writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id: other, cwd: w.cwd } }) + "\n");
+      const pid = (w.fake.processes.get(block)!.foreground as { pid: number }).pid;
+      registerPaneSession({ blockId: block, pid, harness: "codex", sessionId: other, transcriptPath: file, cwd: w.cwd }, w.env);
+    };
+    const moved = await w.move();
+    assert.equal(moved.verified, false);
+    assert.equal(moved.to.conversation, null);
+    assert.deepEqual(moved.to.aliases, []);
+    assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
+  });
+
   await t.test("a screen that says it is a copy proves nothing", async () => {
     const w = await codexWorld();
     up(w, false, `• Thread forked from ${OLD}\n› Ask Codex to do anything\n`);
@@ -1089,6 +1109,25 @@ test("what the third review of the move found stays found", async (t) => {
     const queued = queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env });
     assert.notEqual(queued.id, "0123456789abcdef");
     assert.equal(existsSync(join(moves(w), "block_work.0123456789abcdef.then.txt")), false);
+  });
+
+  await t.test("while another call is at a pane's request, nothing of it is cleared away or written", async () => {
+    const w = await own();
+    mkdirSync(moves(w), { recursive: true });
+    // Another call holds the pane's request at this moment. What lies there looks abandoned, and is that call's to judge.
+    mkdirSync(join(moves(w), "block_work.queueing"));
+    const theirs = JSON.stringify({ id: "0123456789abcdef", blockId: "block:work", account: "personal", harness: "claude", pid: process.pid, startedAt: null, conversation: OLD, folder: w.personal, identity: "org-personal", deadline: Date.now() - 1, queuedAt: Date.now() - 3_600_000, then: true });
+    writeFileSync(join(moves(w), "block_work.request.json"), theirs);
+    writeFileSync(join(moves(w), "block_work.0123456789abcdef.then.txt"), "their words");
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }), /asked for at this very moment\. How it goes: rex-agents account move --status\. Nothing was changed/);
+    assert.equal(readFileSync(join(moves(w), "block_work.request.json"), "utf8"), theirs);
+    assert.equal(readFileSync(join(moves(w), "block_work.0123456789abcdef.then.txt"), "utf8"), "their words");
+    // A lock that nobody let go of for a long time was left by a call that died. Then the request is nobody's.
+    const long = new Date(Date.now() - 120_000);
+    utimesSync(join(moves(w), "block_work.queueing"), long, long);
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env });
+    assert.notEqual(queued.id, "0123456789abcdef");
+    assert.equal(existsSync(join(moves(w), "block_work.queueing")), false, "and the lock is let go of");
   });
 
   await t.test("what the status says while a waiter works, and after one died in the middle", async () => {
@@ -1643,6 +1682,13 @@ test("what the first real moves between two sign-ins found stays found", async (
     // A colour brings a 2 along that is not "faint".
     assert.equal(faintComposer(box("\x1b[38;2;2;2;2mcheck the move status\x1b[0m")), false);
     assert.equal(faintComposer(box("\x1b[2mcheck\x1b[22m the move")), false);
+    // The same written with colons: the 2 at the end of a colour, or after an underline, is not "faint".
+    for (const colour of ["\x1b[38:2::100:100:2m", "\x1b[38:2:0:100:100:2m", "\x1b[4:2m", "\x1b[1;4:2m", "\x1b[58:2::2:2:2m"]) {
+      assert.equal(faintComposer(box(`${colour}check the move status\x1b[0m`)), false, JSON.stringify(colour));
+      assert.equal(faintComposer(box(`${colour}\x1b[2mcheck the move status\x1b[0m`)), true, JSON.stringify(colour));
+    }
+    // And a colour with colons takes a faint that stood before it neither away nor for its own.
+    assert.equal(faintComposer(box("\x1b[2;38:2::100:100:0mcheck the move status\x1b[0m")), true);
     assert.equal(faintComposer(box("")), false);
     assert.equal(faintComposer("● Done.\r\nno input box here"), false);
 

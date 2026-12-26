@@ -8,7 +8,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile } from "../adapters/types.js";
@@ -653,7 +653,9 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     }
     // The copy is there. The program in the new tab may run something else by now, and says so itself.
     const holder = byBlock(rex, registry, opened.blockId, env);
-    if (!holder || !sameProgram(holder, spawned.lease.spawnedPid, spawned.lease.spawnedStartSig) || reportsAnother(rex, holder, shown.id, env)) {
+    // By its own report, or by what is known of it for certain, as the file Codex has open.
+    const known = holder && KNOWN_BY.has(holder.transcript.evidence) ? holder.transcript.sessionId : undefined;
+    if (!holder || !sameProgram(holder, spawned.lease.spawnedPid, spawned.lease.spawnedStartSig) || reportsAnother(rex, holder, shown.id, env) || (known && known !== shown.id)) {
       result.verified = false;
       result.oldPaneNote = `The new tab is up, but it runs another conversation than the copy by now, so nothing was handed over to it. Look at ${opened.blockId}: keep it or close it.`;
       return result;
@@ -1027,24 +1029,27 @@ export function queueSelfMove(
     ...(opts.then?.trim() ? { then: true } : {}),
   };
   // One move of a pane at a time. A request whose waiter runs, or is being started at this moment, stands. One
-  // whose waiter is gone is nobody's any more.
+  // whose waiter is gone is nobody's any more. Looking, clearing away and writing are one step: two calls at
+  // the same moment would each see nothing, and the second would clear away what the first just wrote.
   const path = requestPath(blockId, env);
-  const before = readRequest(blockId, env);
-  if (before && (running(before.waiter) || (!before.waiter && Date.now() - before.queuedAt < SETTING_UP_MS))) {
-    throw new Error(`A move of this pane to "${before.account}" is already waiting. How it goes: rex-agents account move --status. Nothing was changed.`);
-  }
   const dir = movesDir(env);
-  try {
-    // What an abandoned request left behind, with what it was to tell.
-    for (const name of readdirSync(dir)) if (name.startsWith(`${safe(blockId)}.`) && (name.endsWith(".then.txt") || name.endsWith(".request.json"))) rmSync(join(dir, name), { force: true });
-  } catch {
-    // Nothing there.
-  }
-  try {
-    writeFileSync(path, JSON.stringify(request), { mode: 0o600, flag: "wx" });
-  } catch {
-    throw new Error("A move of this pane was asked for at this very moment. How it goes: rex-agents account move --status. Nothing was changed.");
-  }
+  oneAtATime(blockId, env, () => {
+    const before = readRequest(blockId, env);
+    if (before && (running(before.waiter) || (!before.waiter && Date.now() - before.queuedAt < SETTING_UP_MS))) {
+      throw new Error(`A move of this pane to "${before.account}" is already waiting. How it goes: rex-agents account move --status. Nothing was changed.`);
+    }
+    try {
+      // What an abandoned request left behind, with what it was to tell.
+      for (const name of readdirSync(dir)) if (name.startsWith(`${safe(blockId)}.`) && (name.endsWith(".then.txt") || name.endsWith(".request.json"))) rmSync(join(dir, name), { force: true });
+    } catch {
+      // Nothing there.
+    }
+    try {
+      writeFileSync(path, JSON.stringify(request), { mode: 0o600, flag: "wx" });
+    } catch {
+      throw new Error(SAME_MOMENT);
+    }
+  });
   try {
     // As it is to be typed: one kind of line end, and nothing after the last word. A file ends in a line break,
     // and a text with one more line than the input box shows is a text that can't be seen to be all there.
@@ -1071,6 +1076,51 @@ export function queueSelfMove(
     throw new Error(`${err instanceof Error ? err.message : String(err)} Nothing was moved.`);
   }
   return { id: request.id, blockId, account: opts.account, status: statusPath(blockId, env), waitSeconds };
+}
+
+const SAME_MOMENT = "A move of this pane was asked for at this very moment. How it goes: rex-agents account move --status. Nothing was changed.";
+
+/**
+ * One caller at a time looks at a pane's request and writes its own. The lock is a folder, because making one
+ * either happens or doesn't. It is held for a few file reads and writes; one that is older than half a minute was
+ * left by a call that died in the middle.
+ */
+function oneAtATime(blockId: string, env: NodeJS.ProcessEnv, work: () => void): void {
+  const lock = join(movesDir(env), `${safe(blockId)}.queueing`);
+  const until = Date.now() + 3000;
+  for (;;) {
+    try {
+      mkdirSync(lock, { mode: 0o700 });
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      let age: number;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age > 30_000) {
+        try {
+          rmdirSync(lock);
+        } catch {
+          // Somebody else took it away.
+        }
+        continue;
+      }
+      if (Date.now() > until) throw new Error(SAME_MOMENT);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  try {
+    work();
+  } finally {
+    try {
+      rmdirSync(lock);
+    } catch {
+      // Gone already.
+    }
+  }
 }
 
 /** Whether that pane has a request with that id waiting. A waiter for anything else is refused before Rex is asked for. */
