@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 // Use only the current editor. A previous turn or a paste badge in scrollback
 // must never authorize Enter. Pi has a ruled editor without a prompt glyph.
-export function readComposer(screen: string, harness: string, footer?: readonly string[]): { text: string; outside: string; piScroll?: string } {
+export function readComposer(screen: string, harness: string, footer?: readonly string[]): { text: string; outside: string; piScroll?: string; claudeScroll?: string } {
   const lines = screen.trimEnd().split(/\r?\n/);
   const glyph = harness === "claude" ? /^❯/ : harness === "codex" ? /^›/
     : harness === "agy" ? /^>/ : /^(?:ask|architect|code|aider)?>/i;
@@ -34,6 +34,20 @@ export function readComposer(screen: string, harness: string, footer?: readonly 
   }
   const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
   const newerPrompt = lines.slice(bottom + 1).some(line => glyph.test(line));
+  if (harness === "claude" && bottom > 0 && !newerPrompt) {
+    // A draft with more rows than Claude Code's box shows: the top rule says how many stand above, and the
+    // first row shown is not the prompt's. The nearest rule of the box's own width decides which it is.
+    const wide = [...lines[bottom]!].length;
+    for (let top = bottom - 1; top >= 0; top--) {
+      const rule = lines[top]!;
+      if (rule === lines[bottom]) break;
+      if (!/^─+ ↑ \d+ more ─+$/.test(rule) || [...rule].length !== wide) continue;
+      return {
+        text: lines.slice(top + 1, bottom).join("\n"), claudeScroll: rule,
+        outside: [...lines.slice(0, top + 1), ...lines.slice(bottom)].join("\n"),
+      };
+    }
+  }
   for (let top = bottom - 2; !newerPrompt && top >= 0; top--) {
     if (lines[top] !== lines[bottom] || !glyph.test(lines[top + 1]!)) continue;
     const rows = lines.slice(top + 1, bottom);
@@ -100,7 +114,7 @@ function isFooter(rows: readonly string[], known: readonly string[] = []): boole
   return rows.length === known.length && rows.every((row, i) => row === known[i] || (i === rows.length - 1 && withoutShortcuts(row)));
 }
 
-function matchesPaste(editor: string, text: string, harness: string, piScroll?: string): boolean {
+function matchesPaste(editor: string, text: string, harness: string, piScroll?: string, claudeScroll?: string): boolean {
   // A collapsed bracketed paste appears as one chip. Match the entire editor
   // and verify the count, including the harness-specific treatment of newlines.
   const openCode = editor.match(/^\[Pasted ~(\d+) lines\]$/);
@@ -122,11 +136,12 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
 
   const expected = text.replace(/\r\n/g, "\n");
   if (editor === expected) return true;
-  const hasGutter = harness === "codex" || harness === "agy";
+  const hasGutter = harness === "codex" || harness === "agy" || harness === "claude";
 
-  // Codex and Antigravity indent continuation rows by two columns. Match from
+  // Codex, Antigravity and Claude Code indent continuation rows by two columns. Match from
   // the end so a clipped first row cannot hide edits in the visible suffix.
   const rows = editor.split("\n");
+  const claudeAbove = harness === "claude" && claudeScroll ? Number(claudeScroll.match(/↑ (\d+) more/)?.[1] ?? 0) : 0;
   const agyScroll = harness === "agy" && /^↑ \d+ more lines?$/.test(rows[0]!);
   // Codex puts the mark that more stands above in the last column, right after the text when the row is full.
   const codexScroll = harness === "codex" && / *↑$/.test(rows[0]!);
@@ -137,7 +152,7 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
   let end = expected.length;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    const gutter = hasGutter && (i > 0 || agyScroll);
+    const gutter = hasGutter && (i > 0 || agyScroll || claudeAbove > 0);
     if (gutter && row && !row.startsWith("  ")) return false;
     const content = gutter ? row.slice(2) : row;
     if (!expected.endsWith(content, end)) return false;
@@ -150,9 +165,17 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
     else if (!content || !rows[i - 1]) return false;
     else if (expected[end - 1] === " ") end--;
   }
-  if (!agyScroll && !codexScroll && !piScroll) return end === 0;
+  if (!agyScroll && !codexScroll && !piScroll && !claudeAbove) return end === 0;
   const marker = expected.match(/--- END PEER QUESTION \| request_id=[a-f0-9]+ ---$/)?.[0];
-  return Boolean(marker && end <= expected.length - marker.length);
+  if (marker && end <= expected.length - marker.length) return true;
+  if (!claudeAbove || end <= 0) return false;
+  // Claude Code says how many rows stand above its box. They are the start of this text, and nothing more,
+  // when they are as many as that start needs at the box's width: a wrap moves a word down, so somewhat more
+  // than the fewest, never fewer. The rows shown must be a real part of the text, not its last word.
+  const wide = Math.max(1, [...claudeScroll!].length - 2);
+  const least = expected.slice(0, end).split("\n").reduce((n, line) => n + Math.max(1, Math.ceil([...line].length / wide)), 0);
+  const shown = expected.length - end;
+  return shown >= Math.min(40, Math.ceil(expected.length / 4)) && claudeAbove >= least && claudeAbove <= least + Math.ceil(least / 2) + 1;
 }
 
 export async function confirmPaste(opts: {
@@ -169,12 +192,12 @@ export async function confirmPaste(opts: {
   const before = parse(opts.before).text;
   const deadline = Date.now() + (opts.timeoutMs ?? 2000);
   do {
-    const { text: editor, piScroll } = parse(opts.capture());
-    if (editor !== before && matchesPaste(editor, opts.text, opts.harness, piScroll)) {
+    const { text: editor, piScroll, claudeScroll } = parse(opts.capture());
+    if (editor !== before && matchesPaste(editor, opts.text, opts.harness, piScroll, claudeScroll)) {
       // Check live identity, scope, OSC and dialogs again, with a final capture
       // after those probes. A user edit in the meantime cancels submission.
       const final = parse(opts.recheck());
-      if (final.text !== editor || final.piScroll !== piScroll) {
+      if (final.text !== editor || final.piScroll !== piScroll || final.claudeScroll !== claudeScroll) {
         throw new Error("Composer changed after paste");
       }
       return;
