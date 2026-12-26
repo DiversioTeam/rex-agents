@@ -444,10 +444,6 @@ export async function readHosts(rex: RexClient, opts: ReadHostsOptions): Promise
   return { self, machines: [...(wantsSelf ? [mine] : []), ...answers.map((answer) => answer.view)] };
 }
 
-/**
- * Where a harness starts on another machine. Known from the last look around if it is still the same machine,
- * otherwise one look finds out. Undefined when it isn't installed there or nothing could look.
- */
 /** How a harness is started on another machine. Without one: whether the machine was seen without it, or was not seen. */
 export interface HarnessOnHost {
   start?: string[];
@@ -457,6 +453,11 @@ export interface HarnessOnHost {
   problem?: string;
 }
 
+/**
+ * Where a harness starts on another machine. Known from the last look around if it is still the same machine,
+ * otherwise one look finds out. Without a start, the answer says whether the harness isn't installed there or
+ * the look could not be made.
+ */
 export async function findHarnessOnHost(label: string, hostId: string, harness: string, binary: string, env: NodeJS.ProcessEnv = process.env): Promise<HarnessOnHost> {
   const known = [...rememberedHosts(env)].find(([name]) => name.toLowerCase() === label.toLowerCase())?.[1];
   // A day later the program may have moved.

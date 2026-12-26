@@ -596,6 +596,7 @@ Ten things were written down when the pull request for other machines was merged
 | AK09 | Small | `peek` on a pane with a draft nobody sent said "No conversation yet". | It says that something is typed and not sent, and that a question is refused until then. What was typed is not shown. |
 | AK10 | Small | A question in a `fanout` that did not finish left its pane open and gave no command to close it. | The command is in the error and in `closeCommand`. |
 | AK11 | Test | Two tests had time limits that a Mac at a load above 50 exceeded. Which two was not written down, and the machine that showed it can't be asked. | A best guess: the four tightest clocks in the tests for hidden folders and other machines were widened where the limit is not what the test proves (half a second for four million letters, ten seconds for a program that would hang for thirty, three and five seconds for an answer that ends the wait when it comes). If the two were others, they are still tight. |
+| AK12 | Hurts | A quick answer from Codex was on the screen within a second of the first look for its conversation. The second look was put off, the answer was taken from the screen, and the pane stayed unknown to `peek`. The pane was also written down under whatever ran in front, at every look. (little-person) | One more look, at once, before an answer is taken from the screen. The harness's own process is written down, once. |
 
 Each fix has a test that fails without it: every one was taken out again once, and its test failed.
 

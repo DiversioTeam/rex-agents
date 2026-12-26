@@ -96,12 +96,13 @@ const lastRequestScan = new Map<string, number>();
  * hides its open files, takes no conversation id on its command line and prints none. The request's own id is
  * long and random, and only a file changed since it was sent is read. Two files that hold it name nothing.
  */
-export function findRolloutByRequest(requestId: string, sinceMs: number, env?: NodeJS.ProcessEnv, now = Date.now()): string | undefined {
+export function findRolloutByRequest(requestId: string, sinceMs: number, env?: NodeJS.ProcessEnv, now = Date.now(), atOnce = false): string | undefined {
   const root = getCodexSessionsDir(env);
   if (!requestId || !existsSync(root)) return undefined;
-  // A long wait asks many times a second. The folder is walked at most once a second for one request.
+  // A long wait asks many times a second. The folder is walked at most once a second for one request, unless
+  // the caller is about to settle for less and wants to know now.
   const last = lastRequestScan.get(requestId);
-  if (last !== undefined && now - last < 1000) return undefined;
+  if (!atOnce && last !== undefined && now - last < 1000) return undefined;
   if (lastRequestScan.size > 200) lastRequestScan.clear();
   lastRequestScan.set(requestId, now);
   const found: string[] = [];
@@ -342,7 +343,7 @@ export const codexAdapter: HarnessAdapter = {
     // 5. The one conversation that holds the request just sent to this pane. It is a finding, not a proof,
     // until whoever asked reads the request back out of it.
     if (opts?.request) {
-      const held = findRolloutByRequest(opts.request.id, opts.request.sentAtMs, opts.env);
+      const held = findRolloutByRequest(opts.request.id, opts.request.sentAtMs, opts.env, Date.now(), opts.request.atOnce === true);
       if (held) {
         return {
           adapterId: "codex",

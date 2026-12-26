@@ -188,7 +188,7 @@ export interface HarnessAdapter {
       captureScreen?: () => string;
       env?: NodeJS.ProcessEnv;
       /** A request that was just sent to this pane. An adapter may look for the conversation that holds it. */
-      request?: { id: string; sentAtMs: number };
+      request?: { id: string; sentAtMs: number; /** Look now, whenever the last look was. */ atOnce?: boolean };
     },
   ): TranscriptRef;
   readTranscript(

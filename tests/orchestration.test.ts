@@ -1274,6 +1274,52 @@ test("A hidden folder is reached by the pane's own ID while its lease holds, and
   assert.equal(asked.length, 2);
 });
 
+test("HIDDEN-10 a quick answer from Codex is read from its conversation, not off the screen, and the pane can be read after it", async t => {
+  const fake = new FakeRexClient();
+  const dir = mkdtempSync(join(tmpdir(), "rex-quick-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Codex as it is, looking for its conversations in a home of this test's own.
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  const e = { REX_BLOCK: "block:caller", REX_AGENTS_STATE_DIR: join(dir, "state"), HOME: dir };
+  const target = "block:quick";
+  fake.blocks.push({ block_id: target, creator_name: "com.superlogical.terminal" });
+  fake.processes.set(target, { foreground: { name: "codex", cwd: undefined, pid: process.pid } });
+  fake.screens.set(target, editors.codex!);
+  fake.statuses.set(target, [{ state: "idle", app: "codex", owner: { pid: process.pid } }]);
+  const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+    sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false }, e);
+  await updateLease(lease.leaseId, { status: "active", blockId: target, spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) }, e);
+
+  const day = join(dir, ".codex", "sessions", "2026", "12", "26");
+  mkdirSync(day, { recursive: true });
+  const talk = join(day, "rollout-2026-12-26T10-00-00-01a00000-0000-7000-8000-00000000000a.jsonl");
+  fake.onSubmit = (_block, text) => {
+    const id = text.match(/request_id=(\w+)/)![1]!;
+    fake.screens.set(target, `${text}\n\n${editors.codex}`);
+    // Half a second on, after the first look for the conversation and within a second of it: the conversation
+    // is written, and the answer is on the screen in the same moment.
+    setTimeout(() => {
+      writeFileSync(talk, [
+        { type: "session_meta", payload: { id: "01a00000-0000-7000-8000-00000000000a", cwd: process.cwd(), parent_thread_id: null } },
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } },
+        { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "from the conversation" }] } },
+        { type: "event_msg", payload: { type: "task_complete" } },
+      ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+      fake.screens.set(target, `${text}\n\nBEGIN-${id}\nfrom the screen\nEND-${id}\n\n${editors.codex}`);
+    }, 500);
+  };
+  const done = await askPeer(fake, registry, { target, prompt: "hello", waitReplyMs: 8_000, env: e });
+  assert.deepEqual([done.status, done.fidelity, done.replyMarkdown], ["completed", "structured_transcript", "from the conversation"]);
+  // The pane is known now: reading it needs no screen.
+  const read = peekPeer(fake, registry, { target, env: e });
+  assert.deepEqual([read.fidelity, read.transcriptConfidence, read.turns.at(-1)?.text], ["structured_transcript", "exact", "from the conversation"]);
+  // Known by the harness's own process, also when the answer came while a tool of its ran in front, and
+  // written down once, not at every look.
+  assert.equal(readPaneRegistration(target, process.pid, e)?.pid, process.pid);
+  const { readRequestRecord } = await import("../src/rex/state.js");
+  assert.equal(readRequestRecord(done.requestId, e)?.transcriptConfidence, "exact");
+});
+
 test("HIDDEN-9 a pane opened here is asked and read by its name where its folder is hidden, and only then", async t => {
   const { setPaneAlias } = await import("../src/rex/state.js");
   const { fake, registry, add, env } = mockConversation(t);
