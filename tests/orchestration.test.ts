@@ -1,6 +1,6 @@
 import "./support/own-home.js";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1318,6 +1318,66 @@ test("HIDDEN-10 a quick answer from Codex is read from its conversation, not off
   assert.equal(readPaneRegistration(target, process.pid, e)?.pid, process.pid);
   const { readRequestRecord } = await import("../src/rex/state.js");
   assert.equal(readRequestRecord(done.requestId, e)?.transcriptConfidence, "exact");
+});
+
+test("HIDDEN-11 a wait picked up later reads Codex's conversation from the folder of the account its pane was started on", async t => {
+  const { getAccountsPath } = await import("../src/core/accounts.js");
+  const { waitForPeerRequest } = await import("../src/core/ask.js");
+  const fake = new FakeRexClient();
+  const dir = mkdtempSync(join(tmpdir(), "rex-later-"));
+  // Stands in for Codex where Linux hides what a program was started with: started with nothing, so its
+  // own surroundings name no folder, and only the pane's lease says which account it is on.
+  const codex = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { env: {}, stdio: "ignore" });
+  t.after(() => {
+    codex.kill();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const pid = codex.pid!;
+  const registry = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  // Once with the pane's lease still running, and once after it has run out, when the record of what the pane
+  // was started with is what is left.
+  for (const by of ["lease", "record"]) {
+    const e = { REX_BLOCK: "block:caller", REX_AGENTS_STATE_DIR: join(dir, by, "state"), HOME: join(dir, by),
+      XDG_CONFIG_HOME: join(dir, by, ".config"), XDG_DATA_HOME: join(dir, by, ".data") };
+    const folder = join(dir, by, "personal");
+    mkdirSync(join(dir, by, ".config", "rex-agents"), { recursive: true });
+    writeFileSync(getAccountsPath(e), JSON.stringify({ version: 1, accounts: { personal: { label: "Home" } },
+      profiles: { codex: { personal: { home: folder, identity: null } } } }));
+    const target = "block:later-" + by;
+    fake.blocks.push({ block_id: target, creator_name: "com.superlogical.terminal" });
+    fake.processes.set(target, { foreground: { name: "codex", cwd: undefined, pid } });
+    fake.screens.set(target, editors.codex!);
+    fake.statuses.set(target, [{ state: "idle", app: "codex", owner: { pid } }]);
+    const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id,
+      sessionId: "session:1", harness: "codex", cwd: process.cwd(), ephemeral: false, account: "personal" }, e);
+    await updateLease(lease.leaseId, { status: "active", blockId: target, spawnedPid: pid, spawnedStartSig: getProcessStartSignature(pid) }, e);
+
+    let asked = "";
+    fake.onSubmit = (_block, text) => {
+      asked = text;
+      fake.screens.set(target, `${text}\n\n${editors.codex}`);
+    };
+    const sent = await askPeer(fake, registry, { target, prompt: "hello", noWait: true, env: e });
+    assert.equal(sent.status, "delivered");
+    // The answer comes after `ask` has gone: into the account's folder, and onto the screen.
+    const id = asked.match(/request_id=(\w+)/)![1]!;
+    const day = join(folder, "sessions", "2026", "12", "26");
+    mkdirSync(day, { recursive: true });
+    writeFileSync(join(day, "rollout-2026-12-26T10-00-00-01a00000-0000-7000-8000-00000000000b.jsonl"), [
+      { type: "session_meta", payload: { id: "01a00000-0000-7000-8000-00000000000b", cwd: process.cwd(), parent_thread_id: null } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: asked }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "from the account's conversation" }] } },
+      { type: "event_msg", payload: { type: "task_complete" } },
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    fake.screens.set(target, `${asked}\n\nBEGIN-${id}\nfrom the screen\nEND-${id}\n\n${editors.codex}`);
+    if (by === "record") {
+      await updateLease(lease.leaseId, { status: "released" }, e);
+      writeAccountBinding({ blockId: target, harness: "codex", account: "personal", folder, usual: false, identity: null, unchecked: true, pid }, e);
+    }
+
+    const done = await waitForPeerRequest(fake, registry, sent.requestId, { waitMs: 8_000, env: e });
+    assert.deepEqual([done.status, done.fidelity, done.replyMarkdown], ["completed", "structured_transcript", "from the account's conversation"], by);
+  }
 });
 
 test("HIDDEN-9 a pane opened here is asked and read by its name where its folder is hidden, and only then", async t => {

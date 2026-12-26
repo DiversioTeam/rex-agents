@@ -1407,3 +1407,42 @@ test("PASTE-6 mode-specific Aider prompts separate quoted history from multiline
     assert.equal(aiderAdapter.classifyScreen(draft).hasUnsentDraft, true);
   }
 });
+
+test("PASTE-6 a quote of two paragraphs above a named Aider editor is history, its bare `>` row included", async () => {
+  // Rows as Rex gives them from Aider 0.86.2 with plain output, trailing spaces gone. The row between two
+  // paragraphs of a quote is a bare `>`, which is also what an empty editor row in bare mode looks like.
+  const { confirmPaste } = await import("../src/core/paste.js");
+  const quote = "> sample quote, first paragraph\n>\n> sample quote, second paragraph";
+  for (const mode of ["ask", "code", "architect", "aider"]) {
+    // Named mode repeats its name on every row of a draft, blank ones too: a bare `>` there is never a draft.
+    for (const editor of [mode + "> ", mode + ">"]) {
+      const empty = aiderAdapter.readComposer!(quote + "\n" + editor);
+      assert.deepEqual([empty.text, empty.outside], ["", quote]);
+      assert.deepEqual(aiderAdapter.classifyScreen(quote + "\n" + editor), { state: "ready", hasUnsentDraft: false });
+    }
+    // A draft as it was captured: a quote, a blank row, and a blank last row.
+    const draft = [" first line", " > quoted", "", " last", ""].map((row) => mode + ">" + row).join("\n");
+    const held = aiderAdapter.readComposer!(quote + "\n" + draft);
+    assert.deepEqual([held.text, held.outside], ["first line\n> quoted\n\nlast\n", quote]);
+    assert.equal(aiderAdapter.classifyScreen(quote + "\n" + draft).hasUnsentDraft, true);
+    // A quote that does not sit right above the editor, as after a real answer, was never in question.
+    const answered = quote + "\n\nTokens: 1 sent, 1 received.\n\n" + mode + ">";
+    assert.deepEqual(aiderAdapter.classifyScreen(answered), { state: "ready", hasUnsentDraft: false });
+
+    // After a paste: what was pasted is the editor, the quote is not, and a change before Enter calls it off.
+    const text = "one\n\ntwo";
+    const pasted = quote + "\n" + [" one", "", " two"].map((row) => mode + ">" + row).join("\n");
+    const paste = { harness: "aider", text, before: quote + "\n" + mode + ">", capture: () => pasted, parseComposer: aiderAdapter.readComposer!, timeoutMs: 0 };
+    await confirmPaste({ ...paste, recheck: () => pasted });
+    await assert.rejects(confirmPaste({ ...paste, recheck: () => pasted + "\n" + mode + "> more" }), /changed/);
+  }
+  // Rows of other kinds between them, or a bare editor under them, are kept as a possible draft, as before.
+  for (const kept of [quote + "\n>", quote, "ask> keep\n>\nask>", "> keep\n>\ncode> x\nask>", ">\nask> keep\n>"]) {
+    assert.equal(aiderAdapter.classifyScreen(kept).hasUnsentDraft, true, kept);
+  }
+  // In bare mode the same draft and a quote look alike. Nothing is pasted over either.
+  const bare = "> first line\n> > quoted\n>\n> last\n>";
+  assert.equal(aiderAdapter.readComposer!(bare).text, "first line\n> quoted\n\nlast\n");
+  assert.equal(aiderAdapter.classifyScreen("Tokens: 1 sent, 1 received.\n\n" + bare).hasUnsentDraft, true);
+  assert.deepEqual(aiderAdapter.classifyScreen("> sample quote, second paragraph\n\nTokens: 1 sent, 1 received.\n\n>"), { state: "ready", hasUnsentDraft: false });
+});

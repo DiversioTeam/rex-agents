@@ -23,6 +23,8 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Say in `peek` that something is typed in a pane's editor and not sent, where there is no conversation yet, and report it as `unsentDraft`.
 - Give the command that closes a pane a `fanout` left open because its question did not finish, in the error and as `closeCommand`.
 - Give `peek` advice that works for `peek` when a pane's folder is hidden on another machine.
+- Read Codex's conversation from the account's folder also in `wait`, for a pane that was started on a named account, where Linux hides what Codex was started with.
+- Take the bare `>` between two paragraphs of a quote above Aider's named editor for history, not for something typed and not sent.
 - Send what an agent wants done after it moved its own conversation (`account move --self NAME --then TEXT`) also when the text is longer than one row of Claude Code's box. It was typed into the new tab and left there unsent. A draft with more rows than the box shows now counts as a draft.
 
 ## 0.7.0 - 2026-12-26
