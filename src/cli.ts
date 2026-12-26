@@ -20,6 +20,7 @@ import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
 import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -269,8 +270,12 @@ function noteAdvice(): string {
 }
 
 /** What an account's folders share with the usual ones, in words. Only what is news gets a line of its own. */
-function shareLines(rows: ReturnType<typeof shareAccount>, all: boolean): string[] {
+function shareLines(found: ReturnType<typeof shareAccount>, all: boolean): string[] {
   const lines: string[] = [];
+  // Folders are said the way people write them: from the home folder.
+  const mine = homedir();
+  const short = (path: string): string => (path === mine || path.startsWith(`${mine}/`) ? `~${path.slice(mine.length)}` : path);
+  const rows = found.map((row) => ({ ...row, hub: short(row.hub), home: short(row.home) }));
   for (const row of rows) {
     const who = `"${row.account}" on ${row.harness}`;
     if (row.usual) {
@@ -431,8 +436,9 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
   if (sub === "options") {
     const { accounts, unnamed } = accountOptions();
     const shown = harnesses.length ? accounts.filter((row) => harnesses.includes(row.harness)) : accounts;
-    const rows = [["harness", "account", "label", "here", "ready", "conversations", "takes over"],
-      ...shown.map((row) => [row.harness, row.account, row.label, row.here ? "yes" : "", row.ready ? "yes" : "NO", row.sharesConversations ? "shared" : "its own", row.takesOver ? "yes" : "ask first"])];
+    // The name is what a command takes. What screens call the account is in `account list`, and in --json.
+    const rows = [["harness", "account", "here", "ready", "conversations", "takes over"],
+      ...shown.map((row) => [row.harness, row.account, row.here ? "yes" : "", row.ready ? "yes" : "NO", row.sharesConversations ? "shared" : "its own", row.takesOver ? "yes" : "ask first"])];
     const width = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
     const table = rows.map((row) => row.map((cell, column) => cell.padEnd(width[column]!)).join("  ").trimEnd()).join("\n");
     const why = shown.filter((row) => !row.ready && row.why).map((row) => `${row.harness} ${row.account}: ${row.why}`);

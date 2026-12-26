@@ -408,6 +408,10 @@ start, so a skill or a setting added on one account is there on the others.
 rex-agents account share personal           # what each folder shares, and links what is missing
 ```
 
+![The personal account shares settings, skills and conversations on Claude and Codex](./docs/assets/sharing.gif)
+
+[Replay what is shared](./docs/assets/sharing.cast)
+
 - **Only names this version knows are linked.** A sign-in, an MCP sign-in, a database, a cache, and any file a newer
   harness adds stay the account's own. Pi shares nothing: who is signed in to Pi can't be checked.
 - **Nothing of yours is replaced.** A file that was already in the account's folder stays and is reported as its own. A
@@ -453,6 +457,10 @@ rex-agents account takeover personal on     # your word, typed at a terminal: ag
 rex-agents account move --self personal --then "Go on with the failing webhook test."   # typed by the agent
 rex-agents account move --status            # how it went
 ```
+
+![Both accounts are ready, neither takes over, and allowing it is refused without a person at a terminal](./docs/assets/takeover.gif)
+
+[Replay the refusal](./docs/assets/takeover.cast)
 
 `takeover NAME on` asks you to type the account's name at a terminal, and refuses a command that has none, as every
 command an agent runs. That is a threshold, not a lock: an agent that can write your files could write this one too.

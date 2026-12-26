@@ -1891,14 +1891,16 @@ test("what can be used is read fresh each time, and a sign-in without a name is 
   const cli = join(process.cwd(), "dist", "src", "cli.js");
   const run = (args: string[]) => spawnSync(process.execPath, [cli, "account", ...args], { encoding: "utf8", env: { PATH: process.env.PATH, ...home0(env) } });
   const screen = run(["options"]);
-  assert.match(screen.stdout, /harness\s+account\s+label\s+here\s+ready\s+conversations\s+takes over/);
-  assert.match(screen.stdout, /claude\s+company\s+Company\s+yes\s+yes\s+shared\s+ask first/);
+  assert.match(screen.stdout, /harness\s+account\s+here\s+ready\s+conversations\s+takes over/);
+  assert.match(screen.stdout, /claude\s+company\s+yes\s+yes\s+shared\s+ask first/);
+  // It fits a narrow terminal: the widest row of the table is under 64 characters.
+  assert.ok(Math.max(...screen.stdout.split("\n\n")[0]!.split("\n").map((row) => row.length)) < 64);
   assert.match(screen.stdout, /Somebody is signed in to codex in .*side, and that sign-in has no name\. Name it: rex-agents account add side --harness codex, then: rex-agents account adopt side codex/);
   // Allowing it is asked at a terminal. This command has none, as no command an agent runs has.
   assert.equal(run(["takeover", "company", "on"]).status, 1);
   assert.equal(row("claude", "company")!.takesOver, false);
   setTakesOver("company", true, env);
-  assert.match(run(["options"]).stdout, /claude\s+company\s+Company\s+yes\s+yes\s+shared\s+yes/);
+  assert.match(run(["options"]).stdout, /claude\s+company\s+yes\s+yes\s+shared\s+yes/);
   assert.equal(JSON.parse(run(["options", "--json"]).stdout).accounts.find((one: { harness: string; account: string }) => one.harness === "claude" && one.account === "company").takesOver, true);
   assert.match(run(["takeover", "company", "off"]).stdout, /Agents ask before moving anything to "company" again/);
   // --harness filters both lists, also as JSON.

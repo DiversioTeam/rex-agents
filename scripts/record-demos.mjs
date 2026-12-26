@@ -90,6 +90,16 @@ async function record(which) {
     await title("06", "A wrong sign-in starts nothing");
     await command(["rex-agents ask new:claude --account client \\", '--headless --read-only "Review the tests"'],
       /^claude for "client" is signed in as "personal", not as\sthe\sone recorded\. Nothing was started\./, true);
+  } else if (which === "sharing") {
+    await title("07", "Accounts share all but the sign-in");
+    await command(["rex-agents account share personal | fold -s -w 60"],
+      /^"personal" on claude shares with ~\/\.claude: settings\.json,[\s\S]*projects[\s\S]*"personal" on codex shares with ~\/\.codex:[\s\S]*sessions[\s\S]*"personal" on pi shares nothing/);
+  } else if (which === "takeover") {
+    await title("08", "Agents move only where you said so");
+    await command(["rex-agents account options --harness claude | fold -s -w 60"],
+      /^harness +account +here +ready +conversations +takes over\n(?=[\s\S]*claude +company +yes +yes +shared +ask first)(?=[\s\S]*claude +personal +yes +shared +ask first)/);
+    await command(["rex-agents account takeover personal on"],
+      /^Only a person at a terminal can allow that\. Type it\syourself in a terminal: rex-agents account takeover\spersonal on\. Nothing was changed\./, true);
   } else throw new Error("Unknown demo");
   await delay(800);
 }
@@ -128,11 +138,19 @@ if (scene === "--scene") {
     const kept = name => ({ claude: join(mine.XDG_DATA_HOME, "rex-agents", "accounts", "claude", name),
       codex: join(mine.XDG_DATA_HOME, "rex-agents", "accounts", "codex", name) });
     signIn({ claude: home, codex: join(home, ".codex") }, "1", "2");
+    // What somebody who has used both for a while has in the usual folders.
+    for (const folder of [".claude/skills", ".claude/projects", ".codex/skills", ".codex/sessions"]) mkdirSync(join(home, folder), { recursive: true });
+    writeFileSync(join(home, ".claude", "settings.json"), "{}\n");
+    writeFileSync(join(home, ".claude", "CLAUDE.md"), "Be brief.\n");
+    writeFileSync(join(home, ".codex", "config.toml"), 'model = "invented"\n');
     run("rex-agents", ["account", "add", "company", "--usual"], mine);
     run("rex-agents", ["account", "add", "personal"], mine);
     signIn(kept("personal"), "3", "4");
     run("rex-agents", ["account", "adopt", "personal"], mine);
     capture("accounts", mine);
+    capture("sharing", mine);
+    // Nobody is at a terminal in a recording, as nobody is when an agent runs the command.
+    capture("takeover", { ...mine, REX_BLOCK: "" });
     // A folder set up for a client, where the personal account signed in by mistake.
     run("rex-agents", ["account", "add", "client", "--harness", "claude"], mine);
     signIn(kept("client"), "3", "");

@@ -35,6 +35,7 @@ test("DOC-1 recordings are output-only, fit the frame and show the promised resu
     ["conversation", "Turn 2 | orbit"], ["resume", "Turn 3 | temoc"],
     ["adapter", "Turn 1 | olleh"], ["fanout", "codex  429"],
     ["accounts", "claude   personal  Personal  signed in"], ["wrong-sign-in", "Nothing was started."],
+    ["sharing", "on pi shares nothing"], ["takeover", "Only a person at a terminal can allow that."],
   ] as const) {
     const file = "./docs/assets/" + name;
     const cast = readFileSync(file + ".cast", "utf8");

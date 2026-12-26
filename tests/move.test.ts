@@ -40,7 +40,11 @@ class FakeRex {
   listSessions(): RexSessionSummary[] { return [{ session_id: "session:1", label: "main" }] as RexSessionSummary[]; }
   listWindows(): RexWindowSummary[] { return this.windows; }
   inspectSession(sessionId: string): RexSessionInspect { return { session_id: sessionId, active_window_id: "window:caller", windows: this.windows } as RexSessionInspect; }
-  listBlocks(): RexBlockSummary[] { return this.blocks.filter((one) => !this.closedBlocks.includes(one.block_id)); }
+  onList?: () => void;
+  listBlocks(): RexBlockSummary[] {
+    this.onList?.();
+    return this.blocks.filter((one) => !this.closedBlocks.includes(one.block_id));
+  }
   getBlockProcess(blockId: string): RexBlockProcess { return this.processes.get(blockId) ?? {}; }
   getBlockProgramStatus(blockId: string): Osc7501Record[] { return this.statuses.get(blockId) ?? []; }
   resumes = new Map<string, RexResumeRecord[]>();
@@ -1195,9 +1199,13 @@ test("what the fourth review found stays found", async (t) => {
       w.fake.statuses.set(block, [{ state: "idle", app: "codex", owner: { pid: child.pid! } }] as Osc7501Record[]);
       w.fake.screens.set(block, "› Ask Codex to do anything\n");
       const write = (id: string) => writeFileSync(join(w.day, `rollout-2026-01-01T00-00-05-${id}.jsonl`), JSON.stringify({ type: "session_meta", payload: { id, cwd: w.cwd, forked_from_id: OLD, timestamp: new Date().toISOString() } }) + "\n");
-      // Another move's copy is written first. This tab's own comes a moment later.
+      // Another move's copy is there when this tab is first looked at. This tab's own is written just after
+      // that look, and before the second one.
       write("33333333-3333-4444-8555-666666666666");
-      setTimeout(() => write(CHILD), 45);
+      w.fake.onList = () => {
+        w.fake.onList = undefined;
+        setTimeout(() => write(CHILD), 25);
+      };
     };
     const moved = await w.move();
     assert.equal(moved.verified, false);
