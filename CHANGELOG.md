@@ -4,6 +4,15 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- The skill now says in its first lines that it is for accounts too (which account a session is on, starting on another, moving a conversation, a plan that is running out), so an agent loads it for those. An agent that is answering another agent's request does not move itself: it tells its caller. The four rules for reviews without a pane that the marketplace copy had are in the source now.
+- Name the settings file that can't be read when a start on an account is refused for it: the account's own, the usual folder's, the project's or the machine's. Before, a torn file in a project was blamed on the account's settings.
+- Keep every tool a person took away from a Claude pane away from its copy on the other account, not only the right to start subagents. A rule in brackets, such as `Bash(git push *)`, stays whole, also on a Mac, where the words of a running command arrive split at every space.
+- Link nothing into an account's folders when `acct use` is refused for one of its harnesses. Before, the first harness was already linked when the second was refused.
+- Settle Codex's answer about hooks where the usual folder is named two ways with different answers, and write the shared settings under a lock, so two accounts started in the same moment both keep their answer.
+- Read who is signed in from inside a Claude folder that was named as a folder, also when it is the usual one, before answering Claude's question about copying a conversation.
+- Take keys out of a pane's start by the environment the start was given, and ask Rex which pane this is when `account move --status` finds the shell's own name for it empty.
+- Run the tests in the gate a second time as a fresh GitHub runner does: without Rex, with an empty home and a linked folder for temporary files.
+
 ## 0.7.0 - 2026-12-26
 
 - Read terminal styles written with colons as one group, so the last number of a colour is never taken for "faint", and make asking for a move of one's own pane one step when two ask at the same moment.

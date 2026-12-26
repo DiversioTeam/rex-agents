@@ -561,7 +561,21 @@ GitHub runs the tests where no Rex is installed, and on macOS, where the folder 
 | AA07 | Breaking | Two calls for a move of the same pane at the same moment each saw no request, and the second cleared away what the first had just written, and started a second waiter. (little-person) | Looking, clearing away and writing a request are one step, under a lock for that pane. |
 | AA08 | Hurts | The new tab was asked what it reports, not what is known of it for certain, as the file Codex has open. (little-person) | Both are asked. |
 
-Left open after it:
+### What that review left open (2026-12-26, after 0.7.0)
 
-- Other tools a person banned in a pane of their own (`--disallowedTools` with anything else) do not go along to the copy.
+Everything the two reviewers called non-blocking, and two things found while getting the pull request green. Thirteen deliberate breaks, one or more for each row with code in it: all caught.
+
+| Row | Class | What was wrong | Now |
+| --- | --- | --- | --- |
+| AB01 | Hurts | A settings file that can't be read was blamed on the account's own, also when the torn one was a project's or the machine's. | The file is named: the account's, the usual folder's, the project's or the machine's. A link is named by where it leads, once. |
+| AB02 | Hurts | `acct use` linked the first harness's folder before the second harness was checked, so a refused switch had changed a folder. | All are checked, then all are linked. |
+| AB03 | Hurts | Who is signed in to a Claude folder was read beside the folder whenever its path was the usual one, also when it was named as a folder and Claude keeps the sign-in inside. | Decided by how the account names the folder, as everywhere else. |
+| AB04 | Hurts | With two spellings of the usual folder and different answers about one hook, the second answer was written to a line that does not exist. Every start wrote the settings again. | What each name is to say is worked out first. The later spelling stands, and the second call writes nothing. |
+| AB05 | Hurts | The shared `config.toml` was written without a lock: two Codex starts on different accounts in the same moment could lose one of the two answers. | Written under the lock the record of shared names uses. Eight starts at once keep eight answers. |
+| AB06 | Minor | What a pane's start takes away was read from this program's environment, not from the one the start was given. | From the one it was given. |
+| AB07 | Minor | `account move --status` with an empty `REX_BLOCK` stopped at the empty text. | Rex is asked which pane this is. |
+| AB08 | Hurts | Tools a person took away from a pane of their own, other than Agent and Task, did not go along to the copy. (Codex) | Every one goes along, each rule as a word of its own: one in brackets can hold commas and spaces. |
+| AB09 | Test | `HOSTS-19` looked for the program the asker started right after the asker ended. In three of five runs on GitHub, one Ubuntu job failed on it. | It looks for two seconds, and for a program whose length is this run's own. |
+| AB10 | Gate | Two faults showed only on GitHub: where no Rex is installed, and where the folder for temporary files is a link. | The gate runs the tests a second time that way (`scripts/test-like-github.sh`). A Rex in a place that can't be hidden is said, and then only the linked folder is tried. |
+| AB11 | Hurts | On a Mac the words of a running command come from `ps`, which says nothing about where one word ended. A rule in brackets arrived in pieces, so `Bash(git push *)` was passed on as three rules that match nothing, and `Bash(rm -rf *)` ended the list at `-rf`. (little-person, on the pull request for AB01 to AB10) | The pieces are put together again until the bracket closes, also after `--disallowedTools=`. A bracket that never closes takes nothing after it along. |
 
