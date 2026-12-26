@@ -1150,7 +1150,7 @@ test("what the third review's second reader found stays found", async (t) => {
     for (const words of [["claude"], ["/opt/bin/codex", "resume"], ["node", "/x/lib/node_modules/@anthropic-ai/claude-code/cli.js"], ["node", "--no-warnings", "--enable-source-maps", "/x/@openai/codex/bin/codex.js"], ["node", "/x/pi-coding-agent/dist/cli.js"], ["bun", "/x/bin/pi"], ["agy", "--model", "x"]]) {
       assert.equal(isAgent(words), true, words.join(" "));
     }
-    for (const words of [["Code", "/Users/me/work/claude"], ["screen", "-S", "codex"], ["zsh"], ["node", "/srv/app/server.js"], ["vim", "notes-on-claude.md"], ["rex", "serve"], ["node", "/x/rex-agents/dist/src/cli.js", "account", "move", "claude"]]) {
+    for (const words of [["Code", "/work/claude"], ["screen", "-S", "codex"], ["zsh"], ["node", "/srv/app/server.js"], ["vim", "notes-on-claude.md"], ["rex", "serve"], ["node", "/x/rex-agents/dist/src/cli.js", "account", "move", "claude"]]) {
       assert.equal(isAgent(words), false, words.join(" "));
     }
   });
