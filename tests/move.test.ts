@@ -1574,6 +1574,17 @@ test("what the first real moves between two sign-ins found stays found", async (
     assert.deepEqual(w.fake.closedBlocks, []);
   });
 
+  await t.test("Enter is pressed only once the mark is seen on the answer that was meant", async () => {
+    const w = await asking("me@example.com");
+    // A tab that takes no arrow keys: the mark stays on "Exit Claude Code", and Enter there would leave.
+    const key = w.fake.onKey!;
+    w.fake.onKey = (block, pressed) => {
+      if (pressed === "enter") key(block, pressed);
+    };
+    await assert.rejects(w.move(), /could not be opened on "personal".*It stopped at this/s);
+    assert.equal(w.fake.keys.some((one) => one.key === "enter"), false);
+  });
+
   await t.test("a question that names another account than the one signed in to that folder is not answered, and is shown", async () => {
     const w = await asking("me@example.com", "other@example.com");
     await assert.rejects(w.move(), /could not be opened on "personal".*It stopped at this, which the move has no answer to:.*Copy to other@example\.com and continue.*was not touched/s);

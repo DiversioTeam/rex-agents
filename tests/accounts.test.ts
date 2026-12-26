@@ -2784,19 +2784,35 @@ test("the answer about Codex's hooks goes along to an account's folder", async (
     const second = folders();
     assert.equal(shareFolder("codex", second.hub, second.account, { dry: true }).hooks, undefined);
     assert.doesNotMatch(second.said(), /account\/hooks\.json/);
+    // Nor in a folder that is linked already and has an answer waiting to be said again.
+    symlinkSync(join(second.hub, "hooks.json"), join(second.account, "hooks.json"));
+    symlinkSync(join(second.hub, "config.toml"), join(second.account, "config.toml"));
+    assert.equal(shareFolder("codex", second.hub, second.account, { dry: true }).hooks, undefined);
+    assert.doesNotMatch(second.said(), /account\/hooks\.json/);
+  });
+
+  await t.test("an answer the usual folder does not have takes nothing away from the account's", () => {
+    const { hub, account, settings, said } = folders();
+    symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
+    symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
+    settings(`${said()}\n[hooks.state."${join(account, "hooks.json")}:session_start:0:0"]\ntrusted_hash = "sha256:ccc"\n`);
+    assert.equal(carryCodexHooks(account, hub), 1);
+    assert.match(said(), /session_start:0:0"\]\ntrusted_hash = "sha256:ccc"\n/);
+    assert.doesNotMatch(said(), /undefined/);
   });
 
   await t.test("a path that can't be written as a plain name is left alone", () => {
     const dir = tempDir("rex-agents-hooks-");
-    const hub = join(dir, 'us"ual');
-    const account = join(dir, "account");
+    const hub = join(dir, "usual");
+    const account = join(dir, 'acc"ount');
     mkdirSync(hub);
     mkdirSync(account);
     writeFileSync(join(hub, "hooks.json"), "{}");
-    writeFileSync(join(hub, "config.toml"), 'model = "gpt-demo"\n');
+    const rows = `model = "gpt-demo"\n\n[hooks.state."${join(hub, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n`;
+    writeFileSync(join(hub, "config.toml"), rows);
     symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
     symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
     assert.equal(carryCodexHooks(account, hub), 0);
-    assert.equal(readFileSync(join(hub, "config.toml"), "utf8"), 'model = "gpt-demo"\n');
+    assert.equal(readFileSync(join(hub, "config.toml"), "utf8"), rows);
   });
 });
