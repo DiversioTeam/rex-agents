@@ -70,7 +70,7 @@ function checkClip(raw: string): string[] {
     const [, command, ...rest] = typed.split(/\s+/);
     assert.ok(commands.includes(command!), `No such command: ${typed}`);
     const page = help(command);
-    for (const flag of rest.filter((word) => word.startsWith("--"))) assert.ok(new RegExp(`(^|[\\s,])${flag}([\\s=,.:]|$)`, "m").test(page), `${command} takes no ${flag}: ${typed}`);
+    for (const flag of rest.filter((word) => word.startsWith("--"))) assert.ok(new RegExp(`(^|[\\s,])${flag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([\\s=,.:]|$)`, "m").test(page), `${command} takes no ${flag}: ${typed}`);
   }
   return frames;
 }
@@ -91,8 +91,11 @@ test("DOC-1 recordings show whole frames, nothing private, and only commands thi
     const cast = readFileSync(file + ".cast", "utf8");
     const frames = checkClip(cast);
     assert.ok(frames.some((frame) => frame.replace(/│\s*│/g, "").includes(shows) || frame.includes(shows)), `${name} does not show ${shows}`);
-    // The bar of steps is under every frame, and its last step is lit by the end.
+    // The bar of steps is under every frame, and its last step is the one lit in the last picture.
     assert.ok(frames.every((frame) => /\n  1 [^\n]*→[^\n]*$/.test(frame)));
+    const steps = frames.at(-1)!.split("\n").at(-1)!.split("→").length;
+    const ending = cast.trimEnd().split("\n").map((line) => JSON.parse(line)[2]).filter((text) => typeof text === "string" && text).at(-1) as string;
+    assert.ok(ending.split("\r\n").at(-1)!.includes(`\x1b[1;38;2;103;219;213m${steps} `), `${name} does not end on its last step`);
     for (const extension of [".cast", ".gif"]) assert.ok(readme.includes(file + extension));
     const gif = readFileSync(file + ".gif");
     assert.equal(gif.subarray(0, 3).toString(), "GIF");

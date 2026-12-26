@@ -1,4 +1,4 @@
-// Clip 4: one account is nearly used up. The person says so, Claude Code moves its own conversation to the
+// Clip 3: one account is nearly used up. The person says so, Claude Code moves its own conversation to the
 // other account, and it goes on there in a new tab. Two real sign-ins, one real conversation. It starts on
 // --first-claude and moves to --second-claude. Which of the two has more of its plan left does not matter:
 // when little is left Claude Code says so with a number, and the number is drawn as `…`.
@@ -69,7 +69,7 @@ export async function record(stage) {
     const end = Date.now() + 90_000;
     let moved;
     while (!moved) {
-      if (!film.running) await film.loop;
+      await film.alive();
       if (Date.now() > end) throw new Error(`Waited 240s for the new tab. Claude shows:\n${film.texts[0]}`);
       await delay(400);
       let listed = [];

@@ -122,24 +122,30 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !SECRET.test(name) && !FOLDERS.includes(name)));
   const which = (tool) => execFileSync("/bin/sh", ["-c", `command -v ${tool}`], { encoding: "utf8", env }).trim();
   const shim = (name, line) => writeFileSync(join(bin, name), `#!/bin/sh\n${line}\n`, { mode: 0o755 });
-  shim("rex-agents", `exec ${process.execPath} ${cli} "$@"`);
+  // A path as one word of a shell, whatever is in it.
+  const sq = (value) => `'${String(value).replace(/'/g, `'\\''`)}'`;
+  shim("rex-agents", `exec ${sq(process.execPath)} ${sq(cli)} "$@"`);
   // A pane gets the Rex server's surroundings, not this shell's. Each agent is started with the invented home,
   // with `rex-agents` and `node` where its own shell finds them, and with this stage's names for panes.
   const tools = `${bin}:${dirname(process.execPath)}`;
   // A clip in which no agent runs is a machine with Claude Code and Codex on it and nothing else: its
   // terminal finds only this stage's own commands and the system's.
-  if (invented) shim("rex", `exec ${which("rex")} "$@"`);
-  const found = invented ? `${bin}:/usr/bin:/bin` : `${tools}:$PATH`;
+  if (invented) shim("rex", `exec ${sq(which("rex"))} "$@"`);
+  const found = invented ? sq(`${bin}:/usr/bin:/bin`) : `${sq(tools)}:"$PATH"`;
   const state = join(base, ".state");
   // Whatever the Rex server was started with, nothing that is named like a secret reaches a pane.
   const bare = `for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | grep -E 'KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL'); do unset "$v"; done`;
-  const own = `export HOME=${home} PATH=${found} REX_AGENTS_STATE_DIR=${state} XDG_CONFIG_HOME=${join(home, ".config")} XDG_DATA_HOME=${join(home, ".local", "share")}`;
+  // Nor a folder or an address that the server was started with for its own tools: a pane would use the real
+  // one. One that points into the invented home is this stage's own (a move names the account's folder so).
+  const apart = `for v in ${FOLDERS.join(" ")}; do eval "p=\\\${$v:-}"; case "$p" in ${sq(home)}/*) ;; *) unset "$v" ;; esac; done`;
+  const own = `export HOME=${sq(home)} PATH=${found} REX_AGENTS_STATE_DIR=${sq(state)} XDG_CONFIG_HOME=${sq(join(home, ".config"))} XDG_DATA_HOME=${sq(join(home, ".local", "share"))}`;
   for (const tool of ["claude", "codex"]) {
     // No grey guess at what the person types next: on film it reads as something they typed.
-    shim(tool, `${bare}\n${own} CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false\nexec ${which(tool)} "$@"`);
+    // Where no agent runs, the two are only there to be found: such a clip needs neither on this machine.
+    shim(tool, invented ? "exit 1" : `${bare}\n${apart}\n${own} CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false\nexec ${sq(which(tool))} "$@"`);
   }
   // A person's own terminal in the project: a short prompt, no history, nothing of this machine's setup.
-  shim("demo-shell", `${bare}\n${own}\ncd ${repo}\nPS1='\\[\\033[38;2;103;219;213m\\]${fixture}\\[\\033[0m\\] $ ' HISTFILE= exec /bin/bash --norc --noprofile -i`);
+  shim("demo-shell", `${bare}\n${apart}\n${own}\ncd ${sq(repo)}\nPS1='\\[\\033[38;2;103;219;213m\\]${fixture}\\[\\033[0m\\] $ ' HISTFILE= exec /bin/bash --norc --noprofile -i`);
   const rex = which("rex");
   Object.assign(env, { HOME: home, PATH: invented ? `${bin}:/usr/bin:/bin` : `${bin}:${env.PATH}`, REX_AGENTS_STATE_DIR: state,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), REX_BLOCK: "" });
@@ -163,8 +169,8 @@ async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src
     capture: (block, format = "vt") => run("rex", ["capture", "-s", sid, "-b", block, `--format=${format}`]),
     resize: (block, columns, rows) => void run("rex", ["api", "call", "-s", sid, "block.method", JSON.stringify({ block_id: block, method: "resize", args: { columns, rows } })]),
     key: (block, key) => void run("rex", ["send-key", "-s", sid, "-b", block, key]),
-    // After `--`: what is typed can begin with a dash.
-    send: (block, text) => void run("rex", ["send", "-s", sid, "-b", block, "--", text]),
+    // What is typed goes in on standard input, so that no list of running programs ever holds it.
+    send: (block, text) => void run("rex", ["send", "-s", sid, "-b", block], { input: text, stdio: ["pipe", "pipe", "pipe"] }),
     /** Types as a person does: a few characters at a time, not evenly. */
     async type(block, text, { perSecond = 28 } = {}) {
       for (let i = 0; i < text.length;) {

@@ -135,6 +135,10 @@ What two rounds of review by three models settled, so it is not argued again:
 - Two panes of 46 columns, 97 in all, at a 16-point font: 954 pixels, readable in the README without zooming. A third and fourth agent share the right column.
 - The row of steps stays. Step 2 names the tool. A step is lit when its picture shows it, not before.
 - The first picture already shows a conversation, so the clip starts on the person typing.
+- A pane gets the Rex server's surroundings, not the recorder's. Each tool is started through a small script that takes away everything named like a secret, and every folder or address the server was started with for its own tools (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` and the like) unless it points into the invented home. Without that, an agent in an `ask` or `fanout` take would have used the real folder.
+- What is typed into a pane goes to Rex on standard input, never as a word of a command, so no list of running programs holds it.
+- When a look at the panes fails, the filming stops and every wait on it ends at once with that reason (`film.alive()` for a clip's own loops). Before, a clip waited out its own time limit and reported that instead.
+- The panes are closed and the copied sign-ins removed also when writing `DEMO_KEEP`'s file fails.
 - A pane that closed keeps its answer in its place, greyed, from the first row, with "answered · closed" (`answered` in `film.mjs`). The input box is gone with the pane, and so are the rows only rex-agents reads: the request it typed and the marks around the answer. An answer that vanishes was the worst fault of the first takes, one that showed only its last rows the second.
 - The last picture stands four seconds, typing is fast, and waits are cut to 1.2 seconds.
 - The person talks as people do ("Ask the reviewer why…"). The command is the agent's.

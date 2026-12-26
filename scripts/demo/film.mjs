@@ -144,9 +144,14 @@ export class Film {
   start() {
     this.running = true;
     this.loop = (async () => {
-      while (this.running) {
-        this.snap();
-        await delay(1000 / this.perSecond);
+      try {
+        while (this.running) {
+          this.snap();
+          await delay(1000 / this.perSecond);
+        }
+      } finally {
+        // Also when a look fails: whoever waits on the film then hears why, and not a time limit of their own.
+        this.running = false;
       }
     })();
     // A take that fails says so where the clip waits for it, not as a rejection nobody holds.
@@ -161,11 +166,18 @@ export class Film {
   /** Waits until pane `i`, as it was last drawn, passes `test`. Fails when the filming has. */
   async until(i, test, { within = 120_000, what = "the pane" } = {}) {
     const end = Date.now() + within;
+    await this.alive();
     while (!test(this.texts[i] ?? "")) {
-      if (!this.running) await this.loop;
+      await this.alive();
       if (Date.now() > end) throw new Error(`Waited ${within / 1000}s for ${what}. It shows:\n${this.texts[i]}`);
       await Promise.race([delay(120), this.loop]);
     }
+  }
+
+  /** Fails with what stopped the filming, when it has stopped. For a clip's own waits. */
+  async alive() {
+    if (!this.running) await this.loop;
+    if (!this.running) throw new Error("The filming has stopped.");
   }
 
   /** Gives the picture that is on now `seconds` more: for a row that is gone again in a moment. */
@@ -179,6 +191,8 @@ export class Film {
   }
 
   async stop(hold = 3.5) {
+    // A look that failed since the last wait is heard here.
+    await this.alive();
     this.running = false;
     await this.loop;
     this.snap();

@@ -65,6 +65,7 @@ export async function record(stage) {
     await film.rest(1.5);
     const end = Date.now() + 120_000;
     while (placed.size < 2) {
+      await film.alive();
       if (Date.now() > end) throw new Error(`Waited 120s for the two agents to open. Claude shows:\n${film.texts[0]}`);
       place();
       await delay(300);
