@@ -164,7 +164,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         no_wait: { type: "boolean", description: "Return immediately after delivery with a resumable request_id (pane mode only; cannot combine with headless=true)." },
         allow_cross_repo: { type: "boolean", description: "Allow cross-repository targeting." },
         parent_request_id: { type: "string", description: "Continue a local request as its recipient, read-only." },
-        lease_id: { type: "string", description: "Pin an exact local block to its leased process." },
+        lease_id: { type: "string", description: "Pin an exact block you opened to its leased process." },
         max_depth: { type: "integer", minimum: 1, description: "Existing local peer consultation depth." },
         allow_privileged_target: { type: "boolean", description: "Explicit opt-in to send action requests to an unleased bypass-permissions pane." },
       },

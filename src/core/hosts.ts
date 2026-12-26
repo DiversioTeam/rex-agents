@@ -212,6 +212,9 @@ export function readLookAround(screen: string, mark: string): Look {
   };
 }
 
+/** Said to the person as it is. */
+class CannotLook extends Error {}
+
 class TooLong extends Error {
   override message = "it took too long";
 }
@@ -233,16 +236,15 @@ const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
 const ID = /^[a-z]+:[A-Za-z0-9.-]{1,80}$/;
 
-async function lookAround(rex: Rex, cleanUp: Rex, args: readonly string[], until: number): Promise<Look> {
-  const failed = (problem: string): Look => ({ report: null, problem, done: true });
+/** Runs a command on the other machine in a block no window shows, and reads its screen until `read` has all it needs. */
+async function runThere<T extends { done: boolean; worthKeeping?: boolean }>(rex: Rex, cleanUp: Rex, command: readonly string[], until: number, read: (screen: string) => T): Promise<T | undefined> {
   const sessions = (JSON.parse(await rex(["ls", "--json"])) as { sessions?: Array<{ session_id?: string }> }).sessions ?? [];
   const session = sessions[0]?.session_id;
-  if (!session) return failed("no Rex session is open there, so nothing can look around");
+  if (!session) throw new CannotLook("no Rex session is open there, so nothing can look around");
   // IDs go back to Rex as arguments, so they must not look like options.
-  if (!ID.test(session)) return failed("its Rex gave an answer that can't be used");
-  const mark = `look-${randomBytes(6).toString("hex")}`;
+  if (!ID.test(session)) throw new CannotLook("its Rex gave an answer that can't be used");
   const options = {
-    command: ["sh", "-c", LOOK_AROUND, "rex-agents", mark, ...args],
+    command,
     // Wide enough that a long answer isn't cut into thousands of rows.
     size: { columns: 1000, rows: 50 },
     exit: { on_completion: true, quick_exit_threshold_ms: 0 },
@@ -250,28 +252,65 @@ async function lookAround(rex: Rex, cleanUp: Rex, args: readonly string[], until
   const made = await rex(["api", "call", "session.new_block",
     JSON.stringify({ session_id: session, flavor: "com.superlogical.terminal.shell", label: BLOCK_LABEL, options })]);
   const block = (JSON.parse(made) as { block_id?: string }).block_id;
-  if (!block || !ID.test(block)) return failed("Rex there opened no block");
-  let best: Look = failed("it took too long to look around");
+  if (!block || !ID.test(block)) throw new CannotLook("Rex there opened no block");
+  let last: T | undefined;
   try {
     // A machine that is slow to answer is asked less and less often.
     for (let wait = 120; Date.now() < until; wait = Math.min(1_000, wait * 1.5)) {
-      let look: Look;
       try {
-        look = readLookAround(await rex(["capture", "-s", session, "-b", block, "--unwrap"]), mark);
+        last = read(await rex(["capture", "-s", session, "-b", block, "--unwrap"]));
       } catch (err) {
-        if (best.report) break;
+        if (last && last.worthKeeping) break;
         // The block ends without an answer when nothing there can run the commands, as on Windows without sh.
-        if (isConfirmedBlockMissingError(err)) return failed("nothing there could look around: it needs a Unix shell");
+        if (isConfirmedBlockMissingError(err)) throw new CannotLook("nothing there could look around: it needs a Unix shell");
         throw err;
       }
-      if (look.done) return look;
-      if (look.report) best = { ...look, problem: "it was too busy to say more in time" };
+      if (last.done) return last;
       await pause(wait);
     }
-    return best;
+    return last;
   } finally {
     // It would close by itself. This is only sooner.
     await cleanUp(["block", "close", block]).catch(() => {});
+  }
+}
+
+const newMark = () => `look-${randomBytes(6).toString("hex")}`;
+
+async function lookAround(rex: Rex, cleanUp: Rex, args: readonly string[], until: number): Promise<Look> {
+  const mark = newMark();
+  let best: Look = { report: null, problem: "it took too long to look around", done: true };
+  try {
+    await runThere(rex, cleanUp, ["sh", "-c", LOOK_AROUND, "rex-agents", mark, ...args], until, (screen) => {
+      const look = readLookAround(screen, mark);
+      if (look.done) best = look;
+      else if (look.report) best = { ...look, problem: "it was too busy to say more in time" };
+      return { ...look, worthKeeping: look.report !== null };
+    });
+  } catch (err) {
+    if (err instanceof CannotLook) return { report: null, problem: err.message, done: true };
+    if (!best.report) throw err;
+  }
+  return best;
+}
+
+const FIND_FOLDER = String.raw`mark=$1; self=$$; (sleep 45; kill -9 $self) >/dev/null 2>&1 & guard=$!
+if cd -- "$2" 2>/dev/null; then printf '%s yes ' "$mark"; pwd -P | base64 | tr -d '\r\n'; else printf '%s no ' "$mark"; fi
+printf ' %s\n' "$mark"; sleep 20; kill $guard 2>/dev/null; exit 0`;
+
+/** Where a folder on another machine really is, null when it can't be opened there, undefined when nothing could look. */
+export async function findFolderOnHost(label: string, folder: string, binary: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
+  const until = Date.now() + QUICK_MS;
+  const mark = newMark();
+  try {
+    const found = await runThere(rexOn(binary, label, env, until), rexOn(binary, label, env, until + 3_000), ["sh", "-c", FIND_FOLDER, "rex-agents", mark, folder], until, (screen) => {
+      const [, answer, packed = ""] = new RegExp(`${mark} (yes|no) ([A-Za-z0-9+/=]*) ${mark}`).exec(screen.replace(/\r?\n/g, "")) ?? [];
+      return { done: Boolean(answer), answer, path: Buffer.from(packed, "base64").toString("utf8").replace(/\n$/, "") };
+    });
+    if (found?.answer === "no") return null;
+    return found?.path.startsWith("/") && !/[\0-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069]/.test(found.path) ? found.path : undefined;
+  } catch {
+    return undefined;
   }
 }
 

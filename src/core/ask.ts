@@ -3,11 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { hasNestedMultiplexer } from "../adapters/helpers.js";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { HarnessAdapter, SubagentPolicy } from "../adapters/types.js";
-import { isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { describeExit, isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { confirmPaste, readComposer } from "./paste.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   DeliveryQueueTimeout,
+  isProcessInstanceAlive,
   getProcessStartSignature,
   getReplyFilePath,
   isRequestRecordDelivered,
@@ -33,6 +34,7 @@ import {
 import { frameUntrustedPeerOutput, redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
 import {
   discoverAgents,
+  hasLeasedStart,
   isWithinRemoteCwdScope,
   resolveTargetPeer,
   type DiscoveredAgentPane,
@@ -54,6 +56,8 @@ export interface AskOptions {
   maxDepth?: number;
   parentRequestId?: string;
   leaseId?: string;
+  /** Set by spawn and fanout for the pane they have just opened. Unlike `leaseId` it keeps the scope of the launch. */
+  ownLaunchLeaseId?: string;
   sessionId?: string | "all";
   redact?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -168,7 +172,7 @@ export function buildPeerRequestEnvelope(opts: {
 
   // Always start with a fixed bracket literal so prompts starting with `/`, `!`, `#`, or `@`
   // are never interpreted as TUI slash/shell commands.
-  return [
+  const build = (): string => [
     `[REX-AGENTS PEER REQUEST | request_id=${opts.requestId}]`,
     ...directives.map((d) => `- ${d}`),
     "",
@@ -176,6 +180,35 @@ export function buildPeerRequestEnvelope(opts: {
     opts.prompt.replace(/\r\n?/g, "\n").trim(),
     buildQuestionEndMarker(opts.requestId),
   ].join("\n");
+  // Two requests rarely get the same length, so an old one can't stand in for this one.
+  const wanted = CODEX_FOLDS_ABOVE + 100 + (parseInt(opts.requestId.slice(0, 6), 16) || 0) % 500;
+  const missing = opts.targetHarness === "codex" ? wanted - [...build()].length : 0;
+  if (missing > 0) directives.push(`${FOLD_NOTE} ${".".repeat(Math.max(0, missing - FOLD_NOTE.length - 4))}`.trimEnd());
+  return build();
+}
+
+/**
+ * Codex folds a longer paste into one item with its exact length, and nobody can edit inside it. A shorter one is drawn
+ * as text, with line breaks, tabs and spaces that the screen can't show faithfully, so Enter was withheld.
+ */
+const CODEX_FOLDS_ABOVE = 1000;
+const FOLD_NOTE = "LENGTH NOTE: This line only makes the message long enough for your editor to fold it into one item, so that it can be checked before it is sent. Ignore it and don't mention it.";
+
+function refuseTooDeep(depth: number, maxDepth: number): void {
+  if (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || !Number.isSafeInteger(depth) || depth < 0) {
+    throw new Error("Invalid peer depth. --max-depth must be a positive integer.");
+  }
+  if (depth < maxDepth) return;
+  throw new Error(
+    `Refusing nested peer request at REX_AGENTS_DEPTH=${depth} (max=${maxDepth}). This prevents recursive cross-harness fan-out loops. ` +
+      `An agent that was started to answer a question can't start others. Answer without them, or tell whoever asked you.`,
+  );
+}
+
+/** For launches that will ask something: before a pane opens, not after. */
+export function assertMayAsk(env: NodeJS.ProcessEnv): void {
+  const { depth, maxDepth } = parseDepthAndChain(env);
+  refuseTooDeep(depth, maxDepth);
 }
 
 function parseDepthAndChain(env: NodeJS.ProcessEnv): { depth: number; maxDepth: number; chain: string[] } {
@@ -214,7 +247,7 @@ function verifySendableNow(
     isForeignHost?: boolean;
     cwdFilter?: string;
     allowCrossRepo?: boolean;
-    pin?: { leaseId: string; instanceId: string };
+    pin?: { leaseId: string; instanceId: string; onlyIfHidden?: boolean };
     sibling?: { alias: string; instanceId: string };
     callerRepo?: RepoScopeIdentity;
     env?: NodeJS.ProcessEnv;
@@ -279,23 +312,31 @@ function verifySendableNow(
       : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
   let currentCwd = (harnessEntry?.cwd || "").trim();
   if (opts.pin) {
-    const { instanceId, leaseId } = opts.pin;
+    const { instanceId, leaseId, onlyIfHidden } = opts.pin;
+    // A directory that can be seen goes through the ordinary scope checks below. The process never does without this one.
+    const checkFolder = !(onlyIfHidden && currentCwd);
     const lease = listActiveLeases({ serverInstanceId: instanceId, blockId: peer.blockId }, opts.env)
       .find(l => l.leaseId === leaseId);
-    if (isForeignHost || !lease || lease.status !== "active" || lease.hostId !== peer.hostId ||
+    // Paths of another machine must not be resolved on this one.
+    const samePath = (a: string, b: string): boolean => isForeignHost
+      ? isWithinRemoteCwdScope(a, b) && isWithinRemoteCwdScope(b, a)
+      : safeRealpath(a) === safeRealpath(b);
+    if (!lease || lease.status !== "active" || lease.hostId !== peer.hostId ||
         lease.sessionId !== peer.sessionId || lease.harness !== peer.harness ||
-        lease.spawnedPid !== detected.harnessPid || !lease.spawnedStartSig || lease.spawnedStartSig === "alive" ||
-        getProcessStartSignature(detected.harnessPid) !== lease.spawnedStartSig ||
+        lease.spawnedPid !== detected.harnessPid ||
+        // Some systems have no `ps` to read a start time with. A launch that sees the folder does without it.
+        !(checkFolder || isForeignHost ? hasLeasedStart(lease, detected.harnessPid, isForeignHost) : isProcessInstanceAlive(detected.harnessPid, lease.spawnedStartSig)) ||
         rex.whoami().instance_id !== instanceId || !lease.cwd ||
-        safeRealpath(lease.cwd) !== safeRealpath(peer.cwd) ||
-        (currentCwd && safeRealpath(currentCwd) !== safeRealpath(lease.cwd))) {
-      return { ok: false, permanent: true, reason: "Target no longer matches the pinned local lease." };
+        (checkFolder && (!samePath(lease.cwd, peer.cwd) || (currentCwd && !samePath(currentCwd, lease.cwd))))) {
+      return { ok: false, permanent: true, reason: "Target no longer matches the pinned lease." };
     }
     currentCwd ||= lease.cwd;
   }
   if (isForeignHost) {
     if (!opts.allowCrossRepo) {
-      if (!opts.cwdFilter || !isWithinRemoteCwdScope(currentCwd, opts.cwdFilter)) {
+      // An explicit pin has just been compared with the folder this caller opened the pane in.
+      const inScope = opts.cwdFilter ? isWithinRemoteCwdScope(currentCwd, opts.cwdFilter) : opts.pin?.onlyIfHidden === false;
+      if (!inScope) {
         return {
           ok: false,
           permanent: true,
@@ -469,22 +510,15 @@ export async function askPeer(
       opts.maxDepth !== undefined || opts.allowCrossRepo || opts.allowPrivilegedTarget || opts.readOnly === false)) {
     throw new Error("Expected an active local --parent request with remaining depth. Follow-ups are scoped and read-only.");
   }
-  if (opts.leaseId !== undefined && (!opts.leaseId || rex.server || !opts.target.startsWith("block:") ||
+  if (opts.leaseId !== undefined && (!opts.leaseId || !opts.target.startsWith("block:") ||
       opts.allowCrossRepo || opts.cwdFilter)) {
-    throw new Error("--lease-id requires an exact local block without --cwd or --allow-cross-repo.");
+    throw new Error("--lease-id requires an exact block without --cwd or --allow-cross-repo.");
   }
+  const pinId = opts.leaseId ?? opts.ownLaunchLeaseId;
   const { depth, maxDepth, chain } = parent?.relay ?? parseDepthAndChain(env);
   const effectiveMaxDepth = opts.maxDepth ?? maxDepth;
   if (depth > 0 && effectiveMaxDepth > maxDepth) throw new Error("Cannot increase inherited --max-depth.");
-  if (!Number.isSafeInteger(effectiveMaxDepth) || effectiveMaxDepth < 1 ||
-      !Number.isSafeInteger(depth) || depth < 0) throw new Error("Invalid peer depth. --max-depth must be a positive integer.");
-
-  if (depth >= effectiveMaxDepth) {
-    throw new Error(
-      `Refusing nested peer request at REX_AGENTS_DEPTH=${depth} (max=${effectiveMaxDepth}). ` +
-        `This prevents recursive cross-harness fan-out loops.`,
-    );
-  }
+  refuseTooDeep(depth, effectiveMaxDepth);
 
   // A recipient can invoke the CLI from another checkout. Its shell cwd
   // must not move the boundary inherited from the delivered parent.
@@ -500,7 +534,8 @@ export async function askPeer(
     allowCrossRepo: opts.allowCrossRepo ?? false,
     allowSiblingWorktrees: false,
     siblingAlias: parent ? undefined : alias,
-    pinnedLease: opts.leaseId ? { blockId: opts.target, leaseId: opts.leaseId } : undefined,
+    namedBlock: opts.target,
+    pinnedLease: pinId ? { blockId: opts.target, leaseId: pinId } : undefined,
     includeSelf: true,
     resolveScreenUuid: true,
     env,
@@ -518,7 +553,7 @@ export async function askPeer(
     }
   }
   const peer = resolveTargetPeer(discovery, registry, opts.target);
-  if (opts.leaseId && (peer.blockId !== opts.target || peer.lease?.leaseId !== opts.leaseId)) {
+  if (pinId && (peer.blockId !== opts.target || peer.lease?.leaseId !== pinId)) {
     throw new Error("Target does not match --lease-id.");
   }
   if (chain.includes(peer.blockId)) {
@@ -569,7 +604,7 @@ export async function askPeer(
     targetBlockId: peer.blockId,
     targetHarness: peer.harness,
     targetCwd: peer.cwd,
-    screenReply: !isEffectivelyRemote && (["none", "shared_markdown"].includes(adapter.capabilities.structuredTranscript)
+    screenReply: isEffectivelyRemote ? adapter.capabilities.hidesHtmlComments === true : (["none", "shared_markdown"].includes(adapter.capabilities.structuredTranscript)
       || (peer.transcript.confidence === "none" && !peer.transcript.path)),
     transcriptSessionId: peer.transcript.sessionId,
     transcriptSecondaryPath: peer.transcript.secondaryPath,
@@ -617,7 +652,7 @@ export async function askPeer(
         isForeignHost: isEffectivelyRemote,
         cwdFilter: opts.cwdFilter,
         allowCrossRepo: opts.allowCrossRepo,
-        pin: opts.leaseId ? { leaseId: opts.leaseId, instanceId: discovery.serverInstanceId } : undefined,
+        pin: pinId ? { leaseId: pinId, instanceId: discovery.serverInstanceId, onlyIfHidden: !opts.leaseId } : undefined,
         sibling: !parent && !opts.allowCrossRepo && !isEffectivelyRemote && !peer.withinCallerRepo && peer.withinCallerWorktrees
           ? { alias, instanceId: discovery.serverInstanceId } : undefined,
         callerRepo: parentRepo ?? discovery.callerRepo,
@@ -907,7 +942,9 @@ export function extractFramedReply(text: string, requestId: string): string | nu
   if (start < 0) return null;
   const end = lines.findIndex((line, i) => i > start && line.trim() === "END-" + requestId);
   if (end < 0) return null;
-  return lines.slice(start + 1, end).join("\n").trim() || null;
+  const answer = lines.slice(start + 1, end).join("\n").trim();
+  // In a narrow pane the instruction itself can wrap so that each marker stands alone.
+  return /^on\s+a\s+line\s+by\s+itself,\s+then\s+your\s+answer,\s+then$/.test(answer) ? null : answer || null;
 }
 
 type RemoteScreenExtractResult =
@@ -927,6 +964,11 @@ function tryExtractRemoteScreenReply(
     );
   } catch {
     return { kind: "transient_error" };
+  }
+  if (record.screenReply) {
+    // Both markers name the request, so the question may have scrolled away.
+    const answer = extractFramedReply(rawScreen, record.requestId);
+    return answer ? { kind: "completed", replyMarkdown: answer } : { kind: "none" };
   }
   const sentinel = buildReplySentinel(record.requestId);
   const endMarker = buildQuestionEndMarker(record.requestId);
@@ -1175,7 +1217,7 @@ async function pollWithStatusWatch(
       }
 
       const safeExitErr = sanitizeDiagnostic(
-        `Target ${record.targetBlockId} (${record.targetHarness}) exited with status ${proc.last_exit} before completing the reply.`,
+        `Target ${record.targetBlockId} (${record.targetHarness}) ${describeExit(proc.last_exit)} before completing the reply.`,
         opts.redact,
       );
       record = {

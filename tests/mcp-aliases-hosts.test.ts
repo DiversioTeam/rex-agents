@@ -3768,7 +3768,7 @@ console.log("{}");
           cwdFilter: "/srv/resume-only",
           env,
         }),
-      /No peer agent panes found/,
+      /doesn't show the folder/,
     );
     remoteRex.captureBlock = origRemoteCapture;
     assert.equal(emptyLiveCaptures, 0, "peekPeer must record zero viewport captures when live cwd is empty");

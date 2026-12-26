@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { AdapterRegistry } from "../src/adapters/registry.js";
+import { buildPeerRequestEnvelope } from "../src/core/ask.js";
 import { confirmPaste } from "../src/core/paste.js";
 import { CliRexClient } from "../src/rex/client.js";
 
@@ -256,7 +258,7 @@ test("PASTE-2 Pi counts characters on single-line paste badges", async () => {
   }), /Could not verify/);
 });
 
-test("Native session batch passes IDs only via stdin and falls back on older Rex", t => {
+test("Native session batch names its session outside the script and falls back on older Rex", t => {
   const { client, calls } = stubRex(t, "batch");
   const batch = client.discoverSession(sessionId)!;
   assert.equal(batch.view.session_id, sessionId);
@@ -265,7 +267,9 @@ test("Native session batch passes IDs only via stdin and falls back on older Rex
   assert.deepEqual(batch.terminals.get(blockId)?.process.ancestors, []);
   const [call] = calls();
   assert.equal(call!.args[0], "do");
-  assert.ok(!call!.args.join(" ").includes(sessionId));
+  // Rex must be told the session by name. The script never contains it.
+  assert.equal(call!.args[call!.args.indexOf("-s") + 1], sessionId);
+  assert.ok(!call!.args[call!.args.indexOf("-e") + 1]!.includes(sessionId));
   assert.deepEqual(JSON.parse(call!.input), { session_id: sessionId });
   assert.equal(stubRex(t).client.discoverSession(sessionId), undefined);
 });
@@ -297,7 +301,7 @@ test("Codex wide layout accepts only a complete chip above the model footer", as
   const text = "hello".repeat(220);
   const screen = "────────\n› old\n────────\n› [Pasted Content 1100 chars]\n\n  GPT-6.3-Astra high · ~\n   ⚠ warnings";
   const capture = () => screen;
-  const opts = { harness: "codex", text, before: "› ", capture, recheck: capture, timeoutMs: 0 };
+  const opts = { harness: "codex", text, before: "› Ask Codex to do anything\n\n  GPT-6.3-Astra high · ~\n   ⚠ warnings", capture, recheck: capture, timeoutMs: 0 };
   await confirmPaste(opts);
   for (const edit of [screen.replace("1100", "1099"), screen.replace("chars]", "chars] edit"), screen + "\n› "]) {
     await assert.rejects(confirmPaste({ ...opts, capture: () => edit }), /verify/);
@@ -307,11 +311,67 @@ test("Codex wide layout accepts only a complete chip above the model footer", as
 test("PASTE-7 a non-GPT Codex footer must follow a complete chip in the current editor", async () => {
   const text = "hello".repeat(220);
   const screen = "› [Pasted Content 1100 chars]\n\n  o3 default · ~";
-  const opts = { harness: "codex", text, before: "› ", capture: () => screen, recheck: () => screen, timeoutMs: 0 };
+  const opts = { harness: "codex", text, before: "› Ask Codex to do anything\n\n  o3 default · ~", capture: () => screen, recheck: () => screen, timeoutMs: 0 };
   await confirmPaste(opts);
   for (const next of [screen + "\n› ", screen + "\nother", screen.replace("1100", "2000"),
     screen.replace("\n\n", "\n"), screen.replace("chars]", "chars] more"), screen.replace("o3", "!bad")]) {
     await assert.rejects(confirmPaste({ ...opts, capture: () => next, recheck: () => next }), /verify/);
   }
   await assert.rejects(confirmPaste({ ...opts, recheck: () => screen + "\n› draft" }), /changed/);
+});
+
+test("PASTE-8 every question to Codex is long enough to be folded, and only its own", () => {
+  const build = (targetHarness: string, prompt: string, requestId = "0".repeat(32)) => buildPeerRequestEnvelope({ requestId, callerHarness: "claude", callerBlockId: null, targetHarness,
+    isRemoteServer: true, depth: 0, maxDepth: 1, chain: [], readOnly: true, subagentPolicy: "allow", calleeSubagentHint: "", prompt });
+  // A tab, spaces at the end of a line and wide characters can't be checked on the screen, but in a folded paste they can.
+  for (const prompt of ["17*23?", "a\tb  \n\n界🐈 end", "x".repeat(400), "x".repeat(5000)]) {
+    const text = build("codex", prompt);
+    assert.ok([...text].length > 1000, String([...text].length));
+    assert.ok(text.includes(`--- PEER QUESTION ---\n${prompt}\n--- END PEER QUESTION`), "the question itself is as it was asked");
+    assert.ok(text.indexOf("LENGTH NOTE") < text.indexOf("--- PEER QUESTION ---"));
+    assert.ok(!build("claude", prompt).includes("LENGTH NOTE"));
+  }
+  assert.ok([...build("codex", "17*23?")].length < 1700);
+  const lengths = new Set(Array.from({ length: 50 }, (_, i) => build("codex", "17*23?", (i * 7919 + 1).toString(16).padStart(6, "0").padEnd(32, "0")).length));
+  assert.ok(lengths.size > 40, "the length tells requests apart");
+  assert.ok(!build("codex", "x".repeat(5000)).includes("LENGTH NOTE"));
+});
+
+test("PASTE-9 below a folded paste in wide Codex only the status lines from before may stand", async () => {
+  const text = "hello".repeat(220);
+  // Codex 0.180 with a status line of two rows. Dots move around the empty editor.
+  const status = "  GPT-6.3 Astra low · Context 100% left · ~/project · 1M window ·\n  0 in · 0 out · 01a2b052";
+  const before = `  do this · now\n\n› Ask Codex to do anything   ⠈\n        ⠐             ⢀      ⠄   ⠈\n${status}\n  ← for agents · ? for shortcuts     ⚠ 3 warnings · f2 to view`;
+  const after = `${status}\n                                     ⚠ 3 warnings · f2 to view`;
+  const chip = "› [Pasted Content 1100 chars]";
+  const check = (first: string, last = first, from = before) => confirmPaste({ harness: "codex", text, before: from, capture: () => first, recheck: () => last, timeoutMs: 0 });
+  await check(`${chip}\n\n${after}`);
+  await check(`${chip}\n\n${status}\n  ← for agents · ? for shortcuts     ⚠ 3 warnings · f2 to view`);
+  await check(chip);
+  for (const screen of [`${chip}\n\n  do this · now`, `${chip}\n\n  do this · now\n\n${after}`, `${chip}\n\n${status}\n\n${after}`, `${chip}\n  more\n\n${after}`,
+    `${chip} more\n\n${after}`, `› more\n  [Pasted Content 1100 chars]\n\n${after}`, `› more [Pasted Content 1100 chars]\n\n${after}`, `${chip.replace("1100", "1101")}\n\n${after}`,
+    `${chip}\n\n${after.replace("low", "high")}`, `${chip}\n\n${after}\n› `, `› ${text.slice(0, 60)}\n\n${after}`]) {
+    await assert.rejects(check(screen), /verify/, screen);
+    await assert.rejects(check(`${chip}\n\n${after}`, screen), /changed/, screen);
+  }
+  await assert.rejects(check(`${chip}\n\n  do this · now`, undefined, "› "), /verify/, "nothing is known about the status lines");
+  await assert.rejects(check(`${chip}\n\n  do this now`, undefined, "›\n\n  do this now"), /verify/, "a draft that starts with an empty line");
+  // Without warnings the whole row of shortcuts goes away.
+  const plain = "› Ask Codex to do anything\n\n  o3 default · ~\n  ← for agents · ? for shortcuts";
+  await check(`${chip}\n\n  o3 default · ~`, undefined, plain);
+  await check(`${chip}\n\n  o3 default · ~`, undefined, plain.replace(" · ? for shortcuts", ""));
+  await assert.rejects(check(`${chip}\n\n  ← for agents · ? for shortcuts`, undefined, plain), /verify/);
+  await assert.rejects(check(`${chip}\n\n  o3 default · ~`, undefined, before), /verify/);
+});
+
+test("PASTE-10 the dots Codex 0.180 moves around its empty editor hide neither the prompt nor a draft", () => {
+  const codex = new AdapterRegistry(undefined, { loadUserDeclarative: false }).get("codex")!;
+  const screen = (line: string) => `  Local  ⌃x b cycle\n\n    ⠈              ⠁ ⢀\n${line}\n      ⠠       ⠂  ⡀\n  GPT-6.3 Astra low · ~/project\n  ← for agents`;
+  for (const line of ["›⠁Ask Codex to do anything⡀      ⠁", "› Ask Codex to do anything", "› Ask Codex to do anything   ⠈", "›⠁⠄Ask Codex to do anything"]) {
+    assert.deepEqual(codex.classifyScreen(screen(line)), { state: "ready", hasUnsentDraft: false }, line);
+  }
+  assert.equal(codex.classifyScreen("  [Image #1]\n\n› Ask Codex to do anything\n\n  o3 default · ~").hasUnsentDraft, true, "a recalled image would be sent too");
+  assert.equal(codex.classifyScreen("• See this.\n  [Image #1] shows it.\n\n› Ask Codex to do anything").hasUnsentDraft, false, "an answer about an image");
+  // Braille can also be what a person writes.
+  for (const line of ["› fix the bug", "›⠁fix the bug", "› ⠓⠑⠇⠇⠕", "› Ask ⠓⠑⠇⠇⠕"]) assert.equal(codex.classifyScreen(screen(line)).hasUnsentDraft, true, line);
 });

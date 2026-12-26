@@ -1,4 +1,4 @@
-import { findHarnessOnHost } from "./hosts.js";
+import { findFolderOnHost, findHarnessOnHost } from "./hosts.js";
 import { requirePrompt } from "./prompt.js";
 import { spawn } from "node:child_process";
 import { existsSync, lstatSync, realpathSync, statSync } from "node:fs";
@@ -7,7 +7,7 @@ import { inspect } from "node:util";
 import { AdapterRegistry } from "../adapters/registry.js";
 import { checkEffort, getRemoteBinaryEnvVar, hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
 import type { HarnessAdapter, InteractiveLaunchPlan, PermissionProfile, SubagentPolicy } from "../adapters/types.js";
-import { CliRexClient, isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { CliRexClient, describeExit, isConfirmedBlockMissingError, isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { evaluateProgramStatusTree } from "../rex/osc.js";
 import {
   createPreSpawnLease,
@@ -25,7 +25,7 @@ import {
 } from "../rex/state.js";
 import { isWithinRepoScope, resolveRepoScope, safeRealpath } from "../security/policy.js";
 import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
-import { askPeer, type AskOutcome } from "./ask.js";
+import { askPeer, assertMayAsk, type AskOutcome } from "./ask.js";
 
 export interface SpawnOptions {
   harness: string;
@@ -44,6 +44,8 @@ export interface SpawnOptions {
   bootTimeoutMs?: number;
   allowCrossRepo?: boolean;
   initialPrompt?: string;
+  /** A question follows, so an editor that can't be read yet is worth waiting for. */
+  willAsk?: boolean;
   waitReplyMs?: number;
   noWait?: boolean;
   redact?: boolean;
@@ -55,6 +57,8 @@ export interface SpawnResult {
   writeDir?: string;
   lease: PaneLease;
   blockId: string;
+  /** The folder this launch asked for. Undefined when it named none. */
+  askedCwd?: string;
   windowId?: string;
   server?: string;
   alias?: string;
@@ -169,8 +173,8 @@ async function getRemoteStart(
   const found = rex instanceof CliRexClient ? await findHarnessOnHost(server, hostId, adapter.id, rex.binaryPath, env) : undefined;
   if (found) return found;
   throw new Error(
-    `Remote spawn on "${server}" requires an absolute executable path so --shell=none never relies on remote PATH or shell aliases. ` +
-      `${adapter.displayName} wasn't found there, or looking took too long. See \`rex-agents hosts ${server}\`, or set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
+    `${adapter.displayName} wasn't found on "${server}", or looking took too long. Nothing was started. ` +
+      `See \`rex-agents hosts ${server}\`. If it is installed there, set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
   );
 }
 
@@ -189,13 +193,21 @@ export interface OpenedPeerPane {
   serverInstanceId: string;
 }
 
+/** The first question goes to the pane that was opened for it, and only if it is in the folder that was asked for. */
+export function firstQuestionScope(opened: { blockId: string; lease: PaneLease; askedCwd?: string }) {
+  return { target: opened.blockId, ownLaunchLeaseId: opened.lease.leaseId, cwdFilter: opened.askedCwd };
+}
+
 export async function openPeerPaneInRex(
   rex: RexClient,
   registry: AdapterRegistry,
   opts: SpawnOptions,
 ): Promise<OpenedPeerPane> {
-  if (opts.initialPrompt !== undefined) requirePrompt(opts.initialPrompt);
   const env = opts.env ?? process.env;
+  if (opts.initialPrompt !== undefined) {
+    requirePrompt(opts.initialPrompt);
+    assertMayAsk(env);
+  }
   const isRemoteServer = Boolean(rex.server);
   const normalizedAlias = opts.alias ? normalizeAliasName(opts.alias) : undefined;
   const adapter = registry.get(opts.harness);
@@ -227,6 +239,12 @@ export async function openPeerPaneInRex(
       );
     }
     targetCwd = rawRemoteCwd || ".";
+    if (targetCwd !== "." && rex instanceof CliRexClient) {
+      // A link would look like another folder than the one the harness reports, and a missing one makes Rex start it elsewhere.
+      const folder = await findFolderOnHost(rex.server!, targetCwd, rex.binaryPath, env);
+      if (folder === null) throw new Error(`There is no folder "${targetCwd}" on "${rex.server}" that can be opened. Nothing was started.`);
+      targetCwd = folder ?? targetCwd;
+    }
   } else {
     targetCwd = safeRealpath(opts.cwd || process.cwd());
     assertWithinLaunchScope(targetCwd, adapter.id, opts.allowCrossRepo, "spawn");
@@ -387,6 +405,7 @@ export async function waitForOpenedPeerPane(
 
   // 3. Wait for positive TUI readiness (NEVER auto-press Enter on trust/login dialogs!).
   const bootDeadline = Date.now() + (opts.bootTimeoutMs ?? 45_000);
+  let idleSince: number | undefined;
   let spawnedPid: number | undefined;
   let reachedReady = false;
   let observedCwd = targetCwd;
@@ -414,7 +433,7 @@ export async function waitForOpenedPeerPane(
       const screen = stripTerminalControls(rex.captureBlock(blockId, { trim: true, maxChars: 4000 }));
       await updateLease(lease.leaseId, { status: "needs_human" }, env);
       throw new Error(
-        `Spawned ${adapter.displayName} pane (${blockId}) exited immediately with status ${proc.last_exit}:\n${screen}`,
+        `Spawned ${adapter.displayName} pane (${blockId}) ${describeExit(proc.last_exit)} right after it started:\n${screen}`,
       );
     }
 
@@ -482,18 +501,18 @@ export async function waitForOpenedPeerPane(
       const readyByScreen =
         (adapter.capabilities.osc7501Support === "none" ||
           (adapter.capabilities.screenWhenNoStatus === true && !statusRecords.length)) && classified.state === "ready";
-      if (readyByOsc || readyByScreen) {
+      // A harness can report idle a moment before it draws its editor.
+      if (readyByOsc) idleSince ??= Date.now();
+      const patience = classified.state === "unknown" ? (opts.willAsk || opts.initialPrompt ? 20_000 : 3_000) : adapter.editorDrawn?.(screen) === false ? 3_000 : 0;
+      const notDrawnYet = idleSince !== undefined && Date.now() < Math.min(idleSince + patience, bootDeadline - 1_000);
+      if ((readyByOsc || readyByScreen) && !notDrawnYet) {
         const harnessEntry =
           proc.foreground?.pid === detected.harnessPid
             ? proc.foreground
             : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
-        const procCwd =
-          harnessEntry?.cwd ||
-          (detected.isForegroundItself ? proc.foreground?.cwd : undefined) ||
-          resumeRecords.find((r) => (!r.owner?.pid || r.owner.pid === detected.harnessPid) && r.cwd)?.cwd;
-        if (procCwd?.trim()) {
-          observedCwd = procCwd.trim();
-        }
+        // Only what the running process says. Another machine's answer must at least be a path.
+        const procCwd = (harnessEntry?.cwd || (detected.isForegroundItself ? proc.foreground?.cwd : undefined) || "").trim();
+        if (procCwd && (!isEffectivelyRemote || (procCwd.startsWith("/") && !/[\0-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069]/.test(procCwd)))) observedCwd = procCwd;
         reachedReady = true;
         break;
       }
@@ -557,7 +576,8 @@ export async function waitForOpenedPeerPane(
       lease.leaseId,
       {
         status: "active",
-        cwd: observedCwd,
+        // A later --lease-id trusts this folder, so it is the one that was asked for, whatever the process says.
+        cwd: targetCwd === "." ? observedCwd : targetCwd,
         spawnedPid,
         spawnedStartSig: isEffectivelyRemote ? null : getProcessStartSignature(spawnedPid),
       },
@@ -592,18 +612,16 @@ export async function waitForOpenedPeerPane(
     );
   }
 
+  // The folder that was asked for, as it really is, or where the harness says it started.
+  const askedCwd = isEffectivelyRemote
+    ? targetCwd !== "." ? targetCwd : observedCwd
+    : opts.cwd?.trim() ? targetCwd : undefined;
   let initialAskOutcome: AskOutcome | undefined;
   if (opts.initialPrompt) {
+    const stillOpen = ` The new pane is still open.${cleanup}`;
     initialAskOutcome = await askPeer(rex, registry, {
-      target: blockId,
+      ...firstQuestionScope({ blockId, lease, askedCwd }),
       prompt: opts.initialPrompt,
-      cwdFilter: isEffectivelyRemote
-        ? targetCwd !== "."
-          ? targetCwd
-          : observedCwd
-        : opts.cwd?.trim()
-          ? targetCwd
-          : undefined,
       readOnly: permissionProfile === "read-only",
       subagents: subagentPolicy,
       allowCrossRepo: opts.allowCrossRepo,
@@ -611,12 +629,18 @@ export async function waitForOpenedPeerPane(
       noWait: opts.noWait,
       redact: opts.redact,
       env,
+    }).catch((err: unknown) => {
+      throw new Error((err instanceof Error ? err.message : String(err)) + stillOpen);
     });
+    if (initialAskOutcome.error && ["failed", "blocked", "timed_out"].includes(initialAskOutcome.status)) {
+      initialAskOutcome.error += stillOpen;
+    }
   }
 
   return {
     lease,
     blockId,
+    askedCwd,
     windowId,
     server: rex.server,
     alias: normalizedAlias,

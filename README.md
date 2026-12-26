@@ -262,7 +262,7 @@ rex-agents ask @tester --read-only --parent "$REQUEST_ID" "Which retry cases pas
 
 A waiting caller cannot also receive a synchronous callback. Return the answer in the current turn, then start another ask once both panes are idle. Use `wait` on a running request. Never replay a partial paste. The SDK equivalents on `askPeer` are `maxDepth`, `parentRequestId` and `leaseId`. MCP `ask_agent` accepts `max_depth`, `parent_request_id` and `lease_id`.
 
-**Hidden process directory.** Some Linux processes omit their current directory from Rex. Scoped discovery leaves them out. For a known local test pane, get the block and lease IDs from `spawn --json` or `leases --json`. Run `rex-agents ask "$BLOCK" --lease-id "$LEASE" --read-only "Question"` only if you trust its launch directory. This explicitly accepts the lease directory when the live directory is unavailable. Rex Agents checks the original process, server, session, lease and repository before delivery. It refuses a visible directory change, an expired lease or a replacement process. This option excludes remote hosts, aliases, `--cwd` and `--allow-cross-repo`.
+**Hidden process directory.** Some Linux processes, Codex among them, omit their current directory from Rex. The first question of a new agent still arrives: Rex Agents opened that pane itself and checks that it is the same block, session, server, harness and process, on this machine also the start time. Without `ps` on this machine there is no start time, and such an agent is left out. Every later scoped question needs more. `list` names the agents it left out, and an ask says why it was refused. For a pane you opened, get the block and lease IDs from `spawn --json` or `leases --json`, on another machine with the same `--host`. Run `rex-agents ask "$BLOCK" --lease-id "$LEASE" --read-only "Question"` only if you trust its launch directory. This explicitly accepts the lease directory when the live directory is unavailable. Rex Agents checks the original process, server, session, lease and, on this machine, the repository before delivery. It refuses a visible directory change, an expired lease or a replacement process. This option excludes aliases, `--cwd` and `--allow-cross-repo`.
 
 **Reply quality.** Check `fidelity` in JSON. For a local pane with no mapped transcript, Rex Agents requests a plain-text answer between unique markers. `screen_advisory` can contain terminal wrapping or decoration. Missing markers leave the request resumable. A harness needs shell or MCP access to initiate a consultation itself.
 
@@ -335,7 +335,8 @@ rex-agents alias set @backend block:01a28556-f4b6-7ae9-b1d1-273ca4fbf1d8
 rex-agents peek @backend --turns 6
 
 # See your other machines, then discover and consult agents across them
-# (Pass --cwd <remote-dir> or --allow-cross-repo since remote git roots aren't local)
+# (Pass --cwd <remote-dir> or --allow-cross-repo since remote git roots aren't local.
+#  For a new agent, a link is followed to the real folder, and a missing folder starts nothing.)
 rex-agents hosts                  # every machine: what it is for, what is free, how many agents
 rex-agents hosts linux-gpu        # one closely: tools, sign-ins, plan usage, this project
 rex-agents list --host all --allow-cross-repo

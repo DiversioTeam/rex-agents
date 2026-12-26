@@ -1,3 +1,4 @@
+import { CODEX_EMPTY, codexFooter, withoutDots } from "../core/paste.js";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -451,19 +452,24 @@ export const codexAdapter: HarnessAdapter = {
     if (/• Working\s*\(|esc to interrupt/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false };
     }
-    const promptLine = tail
-      .split(/\r?\n/)
-      .reverse()
-      .find((ln) => /^\s*›(?:\s|$)/.test(ln) && !/^\s*›\s*\d+\.\s+/.test(ln));
+    // Codex 0.180 moves dots (braille characters) through the spaces around its empty editor, also right after the prompt.
+    const rows = tail.split(/\r?\n/).reverse();
+    const promptLine = rows.find((ln) => /^\s*›(?:\s|$)/.test(withoutDots(ln)) && !/^\s*›\s*\d+\.\s+/.test(ln));
     if (promptLine !== undefined) {
       const after = promptLine.replace(/^\s*›\s*/, "").trim();
-      const isPlaceholder = /^Ask Codex to do anything/i.test(after);
+      const isPlaceholder = CODEX_EMPTY.test(withoutDots(promptLine)) || /^Ask Codex to do anything/i.test(after);
       return {
         state: "ready",
-        hasUnsentDraft: after.length > 0 && !isPlaceholder,
+        // A recalled image stands above an editor that looks empty, and would be sent too.
+        hasUnsentDraft: (after.length > 0 && !isPlaceholder) ||
+          /^\s+(?:\[Image #\d+\]\s*)+$/.test(rows.slice(rows.indexOf(promptLine) + 1).find((ln) => withoutDots(ln).trim()) ?? ""),
       };
     }
     return { state: "unknown", hasUnsentDraft: false };
+  },
+
+  editorDrawn(screenText: string): boolean {
+    return /^─{5,}$/m.test(screenText) || codexFooter(screenText).length > 0;
   },
 
   buildInteractiveLaunch(opts: InteractiveLaunchOptions): InteractiveLaunchPlan {
