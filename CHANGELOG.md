@@ -4,6 +4,8 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-26
+
 - Read terminal styles written with colons as one group, so the last number of a colour is never taken for "faint", and make asking for a move of one's own pane one step when two ask at the same moment.
 - Ask the program in the new tab of an `account move` once more what it runs before anything is handed over, and keep a Claude pane's ban on subagents on the copy.
 - Tell agents in the bundled skill what to write when they move themselves: only what the conversation does not show. What they stopped and how to start it again, then the exact next action.

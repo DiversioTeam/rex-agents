@@ -29,6 +29,10 @@
 - Checked multiline input in Aider 0.86.2 using its prompt renderer. The unmodified renderer separated a quote and prompt with a blank row. A fixture removed that row for the adjacent-quote case. Verified the Codex 0.179.0 wide editor with an o3 footer and a 1,100-character paste in a local terminal. No model turn was sent for either editor check.
 - Pi 1.10.0 passed the scoped output capability probe for both launch modes. Isolated Git remotes exercised a missing PR head, a squash merge and a tap whose default branch was stable/tap.
 
+### Accounts
+
+- On Linux with Claude Code 2.1 and Codex 0.179, between two real sign-ins: a Claude tab and a Codex tab were moved to another account by command, and one of each moved itself. Each copy answered with what it was told before the move. See [findings](quality/FINDINGS.md), rows Z.
+
 ## Not built
 
 - Directory-scoped writes on remote hosts or harnesses other than local Pi.
@@ -44,3 +48,4 @@
 - Arbitrary third-party adapter editors. Cross-machine delivery was run from macOS to Linux with Claude Code, Codex and Antigravity, not with Pi, OpenCode or Aider.
 - Empty Antigravity response handling and Pi reload ordering use controlled fixtures.
 - Permission bypass across every supported version and destructive setup on a real user configuration remain unverified.
+- Accounts on macOS and Windows: the tests pass on macOS, and no move was made there. An agent that decides by itself to move when its plan runs out was not seen.
