@@ -52,6 +52,8 @@ export interface SpawnOptions {
   forkOf?: string;
   permissionProfile?: PermissionProfile;
   subagentPolicy?: SubagentPolicy;
+  /** Tools the new peer may not use, in its harness's own words. Only what `account move` passes on. */
+  disallowedTools?: readonly string[];
   ephemeral?: boolean;
   focus?: boolean;
   bootTimeoutMs?: number;
@@ -361,6 +363,7 @@ export async function openPeerPaneInRex(
     permissionProfile,
     subagentPolicy,
     ...(opts.forkOf ? { forkOf: opts.forkOf } : {}),
+    ...(opts.disallowedTools?.length ? { disallowedTools: opts.disallowedTools } : {}),
     env,
   });
   // The pane inherits nothing from the caller, so the account's folder goes into the command itself.

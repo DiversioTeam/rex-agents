@@ -861,7 +861,7 @@ async function main(): Promise<void> {
         }
       }
       if (flags.booleans.has("--status")) {
-        const block = flags.positionals[1] ?? process.env.REX_BLOCK?.trim() ?? getRex().whoami().block_id;
+        const block = flags.positionals[1] ?? (process.env.REX_BLOCK?.trim() || getRex().whoami().block_id);
         const status = block ? readMoveStatus(block) : null;
         const told = status?.told === false ? ` What to go on with was not sent there (${String(status.note)}). Look at that tab before you type it yourself: it may stand in the input box, unsent.` : "";
         console.log(jsonOut ? JSON.stringify(status, null, 2) : !status ? "No move of its own was asked for in this pane."

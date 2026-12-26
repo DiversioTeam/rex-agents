@@ -840,6 +840,11 @@ export function sharesConversations(harness: string, hub: string, home: string):
  * yet come from the usual folder at that start, so they count before the start and not after it.
  */
 export function signInSettingsFor(harness: string, home: string, hub: string, keys: readonly string[], machineDir?: string): string[] {
+  return [...new Set(settingsRead(harness, home, hub, keys, machineDir).flatMap((one) => one.found))];
+}
+
+/** What each settings file that counts for an account's folder says, file by file. */
+function settingsRead(harness: string, home: string, hub: string, keys: readonly string[], machineDir?: string): { file: string; found: string[] }[] {
   const name = harness === "codex" ? "config.toml" : "settings.json";
   let own = signInSettings(harness, home, keys);
   // The account's link to the usual settings, where the usual folder has none: there are no settings, and none
@@ -848,8 +853,18 @@ export function signInSettingsFor(harness: string, home: string, hub: string, ke
   // Settings it doesn't have yet come at its next start. So do settings behind a link that leads nowhere yet.
   const coming = real(home) !== real(hub) && (kind(join(home, name)) === "none" || own.includes(UNREADABLE)) && (SHARED[harness] ?? []).some((one) => one.name === name) ? signInSettings(harness, hub, keys) : [];
   // What is set for the whole machine counts whatever the account's own settings are, or are not.
-  const machine = harness === "codex" ? codexMachineSettings(machineDir) : [];
-  return [...new Set([...own, ...coming, ...machine])];
+  const machine = harness === "codex" ? codexMachineRead(machineDir) : [];
+  return [{ file: join(home, name), found: own }, { file: join(hub, name), found: coming }, ...machine];
+}
+
+/**
+ * The settings files a start would read that can't be read, so that a refusal names the file to mend and not
+ * another one: the account's own, the usual folder's, the machine's, and the ones of the project it starts in.
+ */
+export function unreadableSettings(harness: string, home: string, hub: string, keys: readonly string[], cwd?: string, machineDir?: string): string[] {
+  const all = [...settingsRead(harness, home, hub, keys, machineDir), ...(cwd ? projectRead(harness, cwd, keys) : [])];
+  // Where it really is: an account's settings are a link to the usual ones, and the file to mend is said once.
+  return [...new Set(all.filter((one) => one.found.includes(UNREADABLE)).map((one) => real(one.file)))];
 }
 
 /**
@@ -859,8 +874,11 @@ export function signInSettingsFor(harness: string, home: string, hub: string, ke
  * there is nothing to look for.
  */
 export function projectSignInSettings(harness: string, cwd: string, keys: readonly string[]): string[] {
+  return [...new Set(projectRead(harness, cwd, keys).flatMap((one) => one.found))];
+}
+
+function projectRead(harness: string, cwd: string, keys: readonly string[]): { file: string; found: string[] }[] {
   if (harness !== "claude") return [];
-  const found: string[] = [];
   // Where the folder really is: a shortcut to it lies somewhere else, with other folders above it.
   const start = real(resolve(cwd));
   // The top of the project is where its own history is kept. A folder that lies in no project is one by itself:
@@ -875,10 +893,7 @@ export function projectSignInSettings(harness: string, cwd: string, keys: readon
     folders.push(above);
     folder = above;
   }
-  for (const folder of folders) {
-    for (const file of ["settings.json", "settings.local.json"]) found.push(...signInSettings(harness, join(folder, ".claude"), keys, file));
-  }
-  return [...new Set(found)];
+  return folders.flatMap((folder) => ["settings.json", "settings.local.json"].map((file) => ({ file: join(folder, ".claude", file), found: signInSettings(harness, join(folder, ".claude"), keys, file) })));
 }
 
 /**
@@ -887,18 +902,18 @@ export function projectSignInSettings(harness: string, cwd: string, keys: readon
  * one that is used.
  */
 export function codexMachineSettings(dir = "/etc/codex"): string[] {
-  const found: string[] = [];
+  return codexMachineRead(dir).flatMap((one) => one.found);
+}
+
+function codexMachineRead(dir = "/etc/codex"): { file: string; found: string[] }[] {
+  const read: { file: string; found: string[] }[] = [];
   for (const file of ["requirements.toml", "managed_config.toml"]) {
     const text = settingsText(join(dir, file));
     if (text === null) continue;
     const toml = text === undefined ? null : readToml(text);
-    if (!toml) {
-      found.push(UNREADABLE);
-      continue;
-    }
-    for (const entry of toml) for (const what of codexElsewhere(entry)) found.push(`${what} in ${join(dir, file)}`);
+    read.push({ file: join(dir, file), found: toml ? toml.flatMap((entry) => codexElsewhere(entry).map((what) => `${what} in ${join(dir, file)}`)) : [UNREADABLE] });
   }
-  return found;
+  return read;
 }
 
 /**
@@ -920,12 +935,8 @@ export function carryCodexHooks(home: string, hub: string): number {
   };
   if (!same("hooks.json") || !same("config.toml")) return 0;
   let path: string;
-  let text: string;
-  let mode: number;
   try {
     path = realpathSync(join(hub, "config.toml"));
-    text = readFileSync(path, "utf8");
-    mode = statSync(path).mode & 0o777;
   } catch {
     return 0;
   }
@@ -933,52 +944,67 @@ export function carryCodexHooks(home: string, hub: string): number {
   const paths = (folder: string): string[] => [...new Set([join(folder, "hooks.json"), join(real(folder), "hooks.json")])];
   const plain = (word: string): boolean => !/["\\\n\r]/.test(word);
   if (![...paths(home), ...paths(hub)].every(plain)) return 0;
-  const lines = text.split("\n");
-  const tables = new Map<string, { at: number; hash?: string; hashAt?: number }>();
-  let open: { at: number; hash?: string; hashAt?: number } | null = null;
-  lines.forEach((line, at) => {
-    if (/^\s*\[/.test(line)) {
-      const named = /^\[hooks\.state\."([^"\\]+)"\]\s*$/.exec(line);
-      open = named ? { at } : null;
-      if (named && open) tables.set(named[1]!, open);
+  let written = 0;
+  // One writer of the usual settings at a time: two accounts started in the same moment would each write the
+  // file as it was before the other's answer, and one of the two answers would be gone.
+  locked(dirname(path), () => {
+    let text: string;
+    let mode: number;
+    try {
+      text = readFileSync(path, "utf8");
+      mode = statSync(path).mode & 0o777;
+    } catch {
       return;
     }
-    const hash = /^trusted_hash\s*=\s*"([^"\\]+)"\s*$/.exec(line);
-    if (open && hash) {
-      open.hash = hash[1]!;
-      open.hashAt = at;
-    }
-  });
-  const added: string[] = [];
-  let written = 0;
-  for (const from of paths(hub)) {
-    for (const [key, table] of [...tables]) {
-      if (!key.startsWith(`${from}:`) || !table.hash) continue;
-      for (const to of paths(home)) {
-        const name = `${to}${key.slice(from.length)}`;
-        const there = tables.get(name);
-        if (there?.hash === table.hash) continue;
-        if (there && there.hashAt !== undefined) lines[there.hashAt] = `trusted_hash = "${table.hash}"`;
-        else if (there) lines[there.at] = `${lines[there.at]}\ntrusted_hash = "${table.hash}"`;
-        else added.push(`[hooks.state."${name}"]\ntrusted_hash = "${table.hash}"`);
-        tables.set(name, { at: -1, hash: table.hash });
-        written++;
+    const lines = text.split("\n");
+    const tables = new Map<string, { at: number; hash?: string; hashAt?: number }>();
+    let open: { at: number; hash?: string; hashAt?: number } | null = null;
+    lines.forEach((line, at) => {
+      if (/^\s*\[/.test(line)) {
+        const named = /^\[hooks\.state\."([^"\\]+)"\]\s*$/.exec(line);
+        open = named ? { at } : null;
+        if (named && open) tables.set(named[1]!, open);
+        return;
+      }
+      const hash = /^trusted_hash\s*=\s*"([^"\\]+)"\s*$/.exec(line);
+      if (open && hash) {
+        open.hash = hash[1]!;
+        open.hashAt = at;
+      }
+    });
+    // What each of the account's names for a hook is to say, worked out before a line is changed: the usual
+    // folder can be spelled two ways, and where the two say different things the later one is what stands.
+    const want = new Map<string, string>();
+    for (const from of paths(hub)) {
+      for (const [key, table] of tables) {
+        if (!key.startsWith(`${from}:`) || !table.hash) continue;
+        for (const to of paths(home)) want.set(`${to}${key.slice(from.length)}`, table.hash);
       }
     }
-  }
-  if (written === 0) return 0;
-  const body = lines.join("\n").replace(/\n*$/, "\n") + added.map((one) => `\n${one}\n`).join("");
-  const beside = `${path}.rex-agents-${process.pid}`;
-  try {
-    writeFileSync(beside, body, { mode });
-    renameSync(beside, path);
-  } catch {
-    try {
-      rmSync(beside, { force: true });
-    } catch {
-      // Nothing was changed, and nothing is left behind that matters.
+    const added: string[] = [];
+    let changed = 0;
+    for (const [name, hash] of want) {
+      const there = tables.get(name);
+      if (there?.hash === hash) continue;
+      if (there && there.hashAt !== undefined) lines[there.hashAt] = `trusted_hash = "${hash}"`;
+      else if (there) lines[there.at] = `${lines[there.at]}\ntrusted_hash = "${hash}"`;
+      else added.push(`[hooks.state."${name}"]\ntrusted_hash = "${hash}"`);
+      changed++;
     }
-    return 0;
-  }
+    if (changed === 0) return;
+    const body = lines.join("\n").replace(/\n*$/, "\n") + added.map((one) => `\n${one}\n`).join("");
+    const beside = `${path}.rex-agents-${process.pid}`;
+    try {
+      writeFileSync(beside, body, { mode });
+      renameSync(beside, path);
+      written = changed;
+    } catch {
+      try {
+        rmSync(beside, { force: true });
+      } catch {
+        // Nothing was changed, and nothing is left behind that matters.
+      }
+    }
+  });
   return written;
 }

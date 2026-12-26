@@ -20,7 +20,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, r
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
-import { type Seeded, type ShareReport, UNREADABLE, mendShare, projectSignInSettings, seedClaudeNote, shareFolder, sharesConversations, signInSettingsFor } from "./sharing.js";
+import { type Seeded, type ShareReport, UNREADABLE, mendShare, projectSignInSettings, seedClaudeNote, shareFolder, sharesConversations, signInSettingsFor, unreadableSettings } from "./sharing.js";
 
 export interface AccountProfile {
   /** The folder with the sign-in. `null` is the harness's usual folder. */
@@ -1240,7 +1240,7 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
   const held = (): LaunchDecision =>
     refused(
       (elsewhere.includes(UNREADABLE)
-        ? `The ${harness} settings of "${name}" can't be read (${settingsFile} in ${home}), so it can't be told whether they name another credential. Nothing was started. Mend that file.`
+        ? cantBeRead(harness, name, unreadableSettings(harness, home, usualHome(harness, env), known.overrides, ask.cwd)) + " Nothing was started."
         : inProject.length > 0
           ? `The project's own ${harness} settings in ${ask.cwd} name another credential (${inProject.filter((one) => one !== UNREADABLE).join(", ") || "they can't be read"}), so the sign-in of "${name}" is not what would be used there. Nothing was started.`
           : `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
@@ -1279,6 +1279,12 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
     default:
       return refused(`Can't tell who is signed in to ${harness} for "${name}". Nothing was started.`);
   }
+}
+
+/** Says which settings file can't be read: the account's own, the usual folder's, the machine's or the project's. */
+function cantBeRead(harness: string, account: string, files: readonly string[]): string {
+  const which = files.length === 0 ? `The ${harness} settings of "${account}" can't be read` : `${files.length === 1 ? "This settings file" : "These settings files"} can't be read: ${files.join(", ")}`;
+  return `${which}. So it can't be told whether ${files.length === 1 ? "it names" : "they name"} another credential than the sign-in of "${account}". Mend ${files.length > 1 ? "those files" : "that file"}.`;
 }
 
 /**
@@ -1383,7 +1389,9 @@ export function recheckAccount(harness: string, started: StartedWith | null | un
     const elsewhere = [...signInSettingsFor(harness, started.folder, usualHome(harness, env), known.overrides), ...(started.cwd ? projectSignInSettings(harness, started.cwd, known.overrides) : [])];
     if (elsewhere.length === 0) return;
     throw new Error(
-      `The ${harness} settings of "${started.account}" ${elsewhere.includes(UNREADABLE) ? "can't be read" : `name another credential now (${elsewhere.join(", ")})`}, so its sign-in is not what this peer would use. Nothing was sent.`,
+      elsewhere.includes(UNREADABLE)
+        ? cantBeRead(harness, started.account, unreadableSettings(harness, started.folder, usualHome(harness, env), known.overrides, started.cwd)) + " Nothing was sent."
+        : `The ${harness} settings of "${started.account}" name another credential now (${elsewhere.join(", ")}), so its sign-in is not what this peer would use. Nothing was sent.`,
     );
   }
   throw new Error(
@@ -1564,7 +1572,7 @@ export function paneLaunch(harness: string, ask: { account?: string; asIs?: bool
     case "as_is":
       warnUnchecked(decision.launch);
       topUp(decision.launch, env);
-      return { env: applyAccountLaunch(decision.launch, env), prefix: accountCommandPrefix(decision.launch), launch: decision.launch };
+      return { env: applyAccountLaunch(decision.launch, env), prefix: accountCommandPrefix(decision.launch, env), launch: decision.launch };
     case "unnamed":
       return { env, prefix: decision.prefix };
     default:
@@ -1586,9 +1594,9 @@ export function warnUnchecked(launch: AccountLaunch): void {
  * The words that start a program with that account's folder, for a pane that inherits nothing from the caller.
  * Whatever the Rex server's own environment carries that would be used instead of the sign-in is taken away too.
  */
-export function accountCommandPrefix(launch: AccountLaunch): string[] {
+export function accountCommandPrefix(launch: AccountLaunch, env: NodeJS.ProcessEnv = process.env): string[] {
   // Also what the caller's own shell carries under a newer name: the Rex server may well carry the same.
-  const without = stripped(launch.harness, process.env).flatMap((name) => ["-u", name]);
+  const without = stripped(launch.harness, env).flatMap((name) => ["-u", name]);
   // The usual folder is the usual folder of the caller's home, whatever home the Rex server was started with.
   // Every option of `env` comes before the first assignment: after one, `-u` would be taken for the program.
   const usual = ["-u", launch.variable, ...(launch.userHome ? [`HOME=${launch.userHome}`] : [])];
@@ -1623,17 +1631,29 @@ export function accountShellLines(nameIn: string | undefined, harnessesIn: reado
   // All of them are checked before one line is printed: half a switch is worse than none. And all that is wrong
   // is said at once, not only the first.
   const wrong: string[] = [];
-  const lines = harnesses.map((harness) => {
+  const said = (err: unknown): string => (err instanceof Error ? err.message : String(err)).replace(/ Nothing was started\./, "").replace(AS_IS_HINT, "");
+  const refuse = (): void => {
+    if (wrong.length > 0) throw new Error(`This shell was not moved to "${name}".\n${wrong.map((line) => `  ${line}`).join("\n")}`);
+  };
+  const launches: AccountLaunch[] = [];
+  for (const harness of harnesses) {
     try {
-      const launch = resolveAccountLaunch(harness, name, env, note);
-      topUp(launch, env);
-      return launch.home === null ? `unset ${launch.variable}` : `export ${launch.variable}=${quote(launch.home)}`;
+      launches.push(resolveAccountLaunch(harness, name, env, note));
     } catch (err) {
-      wrong.push((err instanceof Error ? err.message : String(err)).replace(/ Nothing was started\./, "").replace(AS_IS_HINT, ""));
-      return "";
+      wrong.push(said(err));
     }
-  });
-  if (wrong.length > 0) throw new Error(`This shell was not moved to "${name}".\n${wrong.map((line) => `  ${line}`).join("\n")}`);
+  }
+  refuse();
+  // Only now is anything linked: a switch that is refused for one harness has changed no folder of another.
+  for (const launch of launches) {
+    try {
+      topUp(launch, env);
+    } catch (err) {
+      wrong.push(said(err));
+    }
+  }
+  refuse();
+  const lines = launches.map((launch) => (launch.home === null ? `unset ${launch.variable}` : `export ${launch.variable}=${quote(launch.home)}`));
   // A key or token in this shell would be used instead of the account, so the switch takes it out of this shell.
   const keys = [...new Set(harnesses.flatMap((harness) => accountOverrides(harness, env)))];
   return [...lines, ...keys.map((key) => `unset ${key}`)];

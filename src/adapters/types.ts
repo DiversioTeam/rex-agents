@@ -114,6 +114,11 @@ export interface InteractiveLaunchOptions {
   writeDir?: string;
   permissionProfile: PermissionProfile;
   subagentPolicy: SubagentPolicy;
+  /**
+   * Tools the peer may not use, in the harness's own words for them, on top of what the permissions take away.
+   * Only Claude Code has such a list. `account move` passes on what the pane it copies was started without.
+   */
+  disallowedTools?: readonly string[];
   env?: NodeJS.ProcessEnv;
 }
 

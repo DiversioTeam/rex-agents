@@ -392,13 +392,21 @@ test("HOSTS-18 an old look doesn't undo a newer one", async (t) => {
 test("HOSTS-19 a program asked about its plan ends together with the one that asked", async (t) => {
   const w = world(t, []);
   const slow = join(w.root, "slow-codex");
-  writeFileSync(slow, "#!/bin/sh\n: > \"$FAKE_ROOT/started\"\nexec sleep 61.9\n", { mode: 0o755 });
+  // A length of its own, so that two runs of these tests at once never see each other's program.
+  const nap = `61.9${process.pid}`;
+  writeFileSync(slow, `#!/bin/sh\n: > "$FAKE_ROOT/started"\nexec sleep ${nap}\n`, { mode: 0o755 });
   const asker = spawn(process.execPath, [resolve("dist/src/cli.js"), "hosts", "--here", "--full", "--json"], { stdio: "ignore", env: { ...w.env, CODEX_CLI_PATH: slow } });
   const ended = new Promise((done) => asker.on("exit", (_code, signal) => done(signal)));
   for (let i = 0; i < 100 && !existsSync(join(w.root, "started")); i++) await new Promise((done) => setTimeout(done, 50));
   asker.kill("SIGTERM");
   assert.equal(await ended, "SIGTERM");
-  assert.equal(spawnSync("pgrep", ["-f", "sleep 61.9"]).status, 1);
+  // The signal reaches the program a moment after the asker is gone, so it is looked for over a second.
+  let gone = false;
+  for (let i = 0; i < 40 && !gone; i++) {
+    gone = spawnSync("pgrep", ["-f", `sleep ${nap}`]).status === 1;
+    if (!gone) await new Promise((done) => setTimeout(done, 50));
+  }
+  assert.ok(gone, "the program it started was still there two seconds after the asker ended");
 });
 
 test("HOSTS-20 when an address leads to a wrong machine, the second way to the right one is used", (t) => {
