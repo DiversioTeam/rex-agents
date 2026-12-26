@@ -302,7 +302,12 @@ export function shareFolder(harness: string, hub: string, home: string, opts: { 
   if (!opts.dry && report.made.length > 0) {
     // Read again just before writing: another launch may have linked other names meanwhile, and its record must
     // not be lost. What was linked once stays on the record: that is how "written over" is told from "its own".
-    locked(home, () => record(home, [...recorded(home), ...before, ...report.made]));
+    try {
+      locked(home, () => record(home, [...recorded(home), ...before, ...report.made]));
+    } catch {
+      // The links are made. A record that can't be written, as on a full disk, only means that a link written
+      // over later is taken for a file of the account's own.
+    }
   }
   return report;
 }
@@ -508,10 +513,11 @@ function decodeBasic(raw: string, lines = false): string | null {
       continue;
     }
     const next = raw[++j];
-    const plain: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+    // (`e` for escape and `x` with two digits are newer TOML, and Codex's reader takes them.)
+    const plain: Record<string, string> = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", e: "\x1b", '"': '"', "\\": "\\" };
     if (next !== undefined && next in plain) out += plain[next];
-    else if (next === "u" || next === "U") {
-      const size = next === "u" ? 4 : 8;
+    else if (next === "u" || next === "U" || next === "x") {
+      const size = next === "x" ? 2 : next === "u" ? 4 : 8;
       const hex = raw.slice(j + 1, j + 1 + size);
       if (!new RegExp(`^[0-9a-fA-F]{${size}}$`).test(hex)) return null;
       const point = Number.parseInt(hex, 16);
@@ -697,7 +703,7 @@ function readToml(input: string): TomlEntry[] | null {
     if (time) i += time[0].length;
     return true;
   };
-  let elements = 0;
+  const lists = new Map<string, number>();
   let within: string[] = [];
   const nested: string[][] = [];
   while (i < s.length) {
@@ -714,8 +720,11 @@ function readToml(input: string): TomlEntry[] | null {
       // The same table twice is not TOML. A list of tables may have many of one name.
       // Each entry of a list of tables has tables and names of its own: what stood under an earlier one is not
       // "the same table twice".
-      if (many) elements++;
-      scope = `${elements}\0${path.join("\0")}`;
+      const name = path.join("\0");
+      if (many) lists.set(name, (lists.get(name) ?? 0) + 1);
+      // The entry of a list of tables this one stands under, if any: the longest such name that it begins with.
+      const under = [...lists.keys()].filter((one) => name === one || name.startsWith(`${one}\0`)).sort((x, y) => y.length - x.length)[0];
+      scope = under ? `${under}#${lists.get(under)}\0${name}` : name;
       if (!many) {
         if (tables.has(scope)) return null;
         tables.add(scope);

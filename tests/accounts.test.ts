@@ -2671,3 +2671,22 @@ test("what the fourth review found in sharing stays found", async (t) => {
     }
   });
 });
+
+test("what the fifth review found in sharing stays found", () => {
+  const env = { ...process.env, ...home() };
+  const usual = lived(env);
+  addAccount("company", { usual: true, harnesses: ["codex"] }, env);
+  const kind = () => decideLaunch("codex", { account: "company", how: "pane" }, env).kind;
+  for (const [config, refused] of [
+    // Escapes that newer TOML has, as in a command that prints in colour.
+    ['notify = ["printf", "\\e[32mDone\\e[0m"]\ntitle = "\\x1b[1mx"\n', false],
+    ['title = "\\xZZ"\n', true],
+    // The same table twice is not TOML, also with a list of tables between the two.
+    ['[tui]\ntheme = "dark"\n[[hooks.stop]]\ncommand = ["a"]\n[tui]\nnotifications = true\n', true],
+    // Each entry of a list of tables has tables of its own, and a table elsewhere stands once.
+    ['[tui]\ntheme = "dark"\n[[hooks.stop]]\ncommand = ["a"]\n[hooks.stop.env]\nA = "1"\n[[hooks.stop]]\ncommand = ["b"]\n[hooks.stop.env]\nA = "2"\n[history]\npersistence = "none"\n', false],
+  ] as const) {
+    writeFileSync(join(usual.codex, "config.toml"), config);
+    assert.equal(kind(), refused ? "refused" : "proven", JSON.stringify(config));
+  }
+});

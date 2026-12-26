@@ -780,14 +780,24 @@ function leftPath(blockId: string, env?: NodeJS.ProcessEnv): string {
 }
 
 /** A pane whose conversation was moved to another account, and whose names went with it. */
-export function markMovedAway(blockId: string, to: { blockId: string; account: string }, env?: NodeJS.ProcessEnv): void {
+export function markMovedAway(blockId: string, to: { blockId: string; account: string; aliases?: string[] }, env?: NodeJS.ProcessEnv): void {
   ensurePrivateDir(join(getStateRoot(env), "moves"));
   writePrivateJson(leftPath(blockId, env), { ...to, at: new Date().toISOString() });
 }
 
-export function readMovedAway(blockId: string, env?: NodeJS.ProcessEnv): { blockId: string; account: string } | null {
-  const left = readJsonIfExists<{ blockId?: unknown; account?: unknown }>(leftPath(blockId, env));
-  return left && typeof left.blockId === "string" && typeof left.account === "string" ? { blockId: left.blockId, account: left.account } : null;
+/** The tab the conversation went to is gone: the pane it came from is the conversation's only place again. */
+export function clearMovedAway(blockId: string, env?: NodeJS.ProcessEnv): void {
+  try {
+    unlinkSync(leftPath(blockId, env));
+  } catch {
+    // Not there.
+  }
+}
+
+export function readMovedAway(blockId: string, env?: NodeJS.ProcessEnv): { blockId: string; account: string; aliases: string[] } | null {
+  const left = readJsonIfExists<{ blockId?: unknown; account?: unknown; aliases?: unknown }>(leftPath(blockId, env));
+  if (!left || typeof left.blockId !== "string" || typeof left.account !== "string") return null;
+  return { blockId: left.blockId, account: left.account, aliases: Array.isArray(left.aliases) ? left.aliases.filter((one): one is string => typeof one === "string") : [] };
 }
 
 /**

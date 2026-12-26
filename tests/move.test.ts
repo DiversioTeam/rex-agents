@@ -58,10 +58,15 @@ class FakeRex {
     return screen;
   }
   typed: { block: string; text: string }[] = [];
+  /** The text stands in the input box, and Enter was not pressed yet. */
+  onPaste?: () => void;
   /** What a pane does with a paste: it shows it in its input, and takes it when Enter is allowed. */
   async submitText(block: string, text: string, delivery: { confirmPaste: () => Promise<void> }): Promise<void> {
     const before = this.screens.get(block) ?? "";
-    this.screens.set(block, before.replace(/❯ \n$/, `❯ ${text}\n`));
+    // Claude's input box stands between two rules. Where a test drew one, the text goes into it.
+    const boxed = /\n❯ \n(─{5,}\n)/;
+    this.screens.set(block, boxed.test(before) ? before.replace(boxed, (_all, rule: string) => `\n❯ ${text}\n${rule}`) : before.replace(/❯ \n$/, `❯ ${text}\n`));
+    this.onPaste?.();
     await delivery.confirmPaste();
     this.screens.set(block, before);
     this.typed.push({ block, text });
@@ -149,7 +154,9 @@ async function world(opts: { leased?: boolean } = {}): Promise<World> {
     fake.resumes.set(block, [{ program: "claude", rule: "claude", command: ["claude", "--resume", command[command.indexOf("--session-id") + 1]!] }] as RexResumeRecord[]);
     fake.processes.set(block, { foreground: { pid, name: "claude", cwd } });
     fake.statuses.set(block, [{ state: "idle", app: "claude-code", owner: { pid } }] as Osc7501Record[]);
-    fake.screens.set(block, "❯ Fix the billing webhook\n● Done.\n❯ \n");
+    // As Claude draws it: what was said, then the input box between two rules, then its footer.
+    const rule = "─".repeat(40);
+    fake.screens.set(block, `❯ Fix the billing webhook\n● Done.\n${rule}\n❯ \n${rule}\n  ? for shortcuts\n`);
   };
   const real = new AdapterRegistry(undefined, { loadUserDeclarative: false });
   // The harness itself is this test's node: nothing here may depend on what is installed on this machine.
@@ -564,7 +571,8 @@ test("an agent moves its own conversation only where the person allowed it, and 
     const queued = ask(w);
     let said = 0;
     const talking = setInterval(() => {
-      if (said++ < 4) appendFileSync(w.talk, JSON.stringify({ type: "user", message: { role: "user", content: `more ${said}` } }) + "\n");
+      // The agent goes on writing its own answer for a while.
+      if (said++ < 4) appendFileSync(w.talk, JSON.stringify({ type: "assistant", cwd: w.cwd, message: { role: "assistant", content: [{ type: "text", text: `more ${said}` }] } }) + "\n");
     }, 50);
     t.after(() => clearInterval(talking));
     const started = Date.now();
@@ -1241,5 +1249,120 @@ test("what the fourth review found stays found", async (t) => {
     w.env.REX_BLOCK = "block:work";
     assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: "/nonexistent", env: w.env }),
       /This pane is closed by whoever started it as soon as it has answered, so there would be nothing left to move\. Say in your answer that the account is running out/);
+  });
+});
+
+test("what the fifth review found stays found", async (t) => {
+  const own = async () => {
+    const w = await world();
+    w.env.REX_BLOCK = "block:work";
+    setTakesOver("personal", true, w.env);
+    return w;
+  };
+  const ask = (w: World, extra: Record<string, unknown> = {}) => {
+    const waiter = join(w.env.HOME!, "waiter.mjs");
+    writeFileSync(waiter, "setTimeout(() => {}, 1200);");
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", cli: waiter, env: w.env, ...extra });
+    delete w.env.REX_BLOCK;
+    return queued;
+  };
+  const wait = (w: World, id: string) => waitAndMove(w.rex, w.registry, { blockId: "block:work", requestId: id, pollMs: 60, settleMs: 20, bootTimeoutMs: 8000, env: w.env });
+
+  await t.test("a name that moved away is not found by a title, with or without the @, whatever else is in that tab", async () => {
+    const w = await world({ leased: true });
+    w.fake.windows = [{ window_id: "window:work", label: "@billing" }, { window_id: "window:caller", label: "Lead" }] as RexWindowSummary[];
+    // Another agent sits in a split of the same tab.
+    w.fake.blocks.push({ block_id: "block:split", window_id: "window:work", creator_name: "com.superlogical.terminal" } as RexBlockSummary);
+    const other = w.stand();
+    w.fake.processes.set("block:split", { foreground: { pid: other, name: "claude", cwd: w.cwd } });
+    w.fake.statuses.set("block:split", [{ state: "idle", app: "claude-code", owner: { pid: other } }] as Osc7501Record[]);
+    w.fake.screens.set("block:split", "❯ \n");
+    await w.move();
+    const { discoverAgents, resolveTargetPeer } = await import("../src/core/discovery.js");
+    const { closeLeasedPanes } = await import("../src/core/spawn.js");
+    await closeLeasedPanes(w.rex, { blockIds: ["block:new1"], registry: w.registry, env: w.env });
+    const look = () => discoverAgents(w.rex, w.registry, { sessionId: "all", allowCrossRepo: true, includeSelf: true, env: w.env });
+    for (const name of ["@billing", "billing"]) {
+      assert.throws(() => resolveTargetPeer(look(), w.registry, name), /"@billing" went with its conversation to block:new1 on "personal"/, name);
+    }
+  });
+
+  await t.test("a conversation that already continues in another tab is moved from there, and one move of it at a time", async () => {
+    const w = await world({ leased: true });
+    await w.move();
+    await assert.rejects(w.move({ target: "block:work" }), /That pane's conversation already continues in block:new1 on "personal"\. Move that one, or close it first\. Nothing was changed/);
+    assert.equal(w.fake.opened.length, 1);
+    // The copy is closed: the way back is open again.
+    const { closeLeasedPanes } = await import("../src/core/spawn.js");
+    await closeLeasedPanes(w.rex, { blockIds: ["block:new1"], registry: w.registry, env: w.env });
+    assert.equal((await w.move({ target: "block:work" })).verified, true);
+
+    const held = await world({ leased: true });
+    const moves = join(held.env.REX_AGENTS_STATE_DIR!, "moves");
+    mkdirSync(moves, { recursive: true });
+    writeFileSync(join(moves, `claim-${OLD}.json`), JSON.stringify({ pid: process.pid, startedAt: getProcessStartSignature(process.pid), at: Date.now() }));
+    await assert.rejects(held.move(), /Another move of that conversation is under way\. Nothing was changed/);
+    assert.equal(held.fake.opened.length, 0);
+    // A claim that a command left behind when it died is nobody's.
+    writeFileSync(join(moves, `claim-${OLD}.json`), JSON.stringify({ pid: process.pid, startedAt: getProcessStartSignature(process.pid), at: Date.now() - 600_000 }));
+    assert.equal((await held.move()).verified, true);
+    assert.equal(existsSync(join(moves, `claim-${OLD}.json`)), false, "the claim is let go when the move is over");
+  });
+
+  await t.test("something said to the agent after it asked calls the move off; what the agent itself goes on to say does not", async () => {
+    const w = await own();
+    const queued = ask(w, { then: "Go on implementing." });
+    // The agent finishes its answer: that is its own.
+    appendFileSync(w.talk, JSON.stringify({ type: "assistant", cwd: w.cwd, message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Asked to move to personal." }] } }) + "\n");
+    const moved = await wait(w, queued.id);
+    assert.equal(moved.told, true);
+
+    const stopped = await own();
+    const second = ask(stopped, { then: "Go on implementing." });
+    // The person says something else before the pane rests.
+    appendFileSync(stopped.talk, JSON.stringify({ type: "user", cwd: stopped.cwd, message: { role: "user", content: "Stop implementing, review only." } }) + "\n");
+    await assert.rejects(wait(stopped, second.id), /Something was said in that pane after the move was asked for, so the move was called off/);
+    assert.equal(stopped.fake.opened.length, 0);
+    assert.deepEqual(stopped.fake.typed, []);
+  });
+
+  await t.test("the person's word taken back while the text stands in the input box: Enter is not pressed", async () => {
+    const w = await own();
+    const queued = ask(w, { then: "Go on implementing." });
+    w.fake.onPaste = () => setTakesOver("personal", false, w.env);
+    const moved = await wait(w, queued.id);
+    assert.equal(moved.told, false);
+    assert.match(moved.toldNote!, /not marked as an account that takes over|Enter withheld/);
+    assert.deepEqual(w.fake.typed, []);
+  });
+
+  await t.test("ordinary words in what is told are not taken for a question on the screen", async () => {
+    const w = await own();
+    const text = "Update the parser to allow names to contain spaces. Do you want to proceed? Press Enter to confirm is the label to fix.";
+    const queued = ask(w, { then: text });
+    const moved = await wait(w, queued.id);
+    assert.equal(moved.told, true, moved.toldNote);
+    assert.deepEqual(w.fake.typed, [{ block: "block:new1", text }]);
+  });
+
+  await t.test("a tab that somebody put to work before it was seen to be ready is not closed when the move is undone", async () => {
+    const w = await world({ leased: true });
+    w.fake.onOpen = (block) => {
+      const pid = w.stand();
+      w.fake.processes.set(block, { foreground: { pid, name: "claude", cwd: w.cwd } });
+      // Never seen idle: the person typed into it at once, and it works.
+      w.fake.statuses.set(block, [{ state: "working", app: "claude-code", owner: { pid } }] as Osc7501Record[]);
+      w.fake.screens.set(block, "● Working…\n");
+    };
+    await assert.rejects(w.move({ bootTimeoutMs: 1500 }), /could not be opened on "personal".*was left open \(it is at work\)\. Close it yourself/s);
+    assert.deepEqual(w.fake.closedBlocks, []);
+  });
+
+  await t.test("Codex told to be read-only by a setting on its command line gets a read-only copy", async () => {
+    const w = await codexWorld();
+    w.fake.onOpen = () => { throw new Error("far enough"); };
+    await assert.rejects(w.move({ wordsOf: () => ["codex", "-c", 'sandbox_mode="read-only"'] }), /far enough/);
+    const command = w.fake.opened[0]!.command;
+    assert.deepEqual(command.slice(command.indexOf("-s"), command.indexOf("-s") + 2), ["-s", "read-only"], command.join(" "));
   });
 });

@@ -476,3 +476,25 @@ Left open after it:
 - A program that puts its own file into an empty account folder in the moment `add` fills it can lose that file when `add` then fails.
 - `tui.theme = "dark"` followed by a `[tui]` table with `theme` is read as two settings, not refused.
 - Carbon has not read the code after the third review's fixes.
+
+### Fifth hard review (Astra at extra high; "would not merge")
+
+Twelve findings. Fixed, each with a test under "what the fifth review found stays found":
+
+| # | Was | Found | Fixed |
+| --- | --- | --- | --- |
+| X01 | Breaking | A name that moved away was still found by the old tab's title when written without `@`, or when another agent sat in a split of that tab. | The name is asked first, in both spellings, before any title. |
+| X02 | Breaking | Two moves of one Codex conversation seconds apart: one could take the other's copy for its own. | One move of a conversation at a time. A pane whose conversation already continues in another tab is moved from there. |
+| X03 | Breaking | A conversation resumed inside the program while its copy opened got past the last look; so could one resumed in the new tab before the text was typed. | What the program reports is asked at every look, on both ends. |
+| X04 | Breaking | The person said "stop, review only" before the pane rested. The waiter copied that and then told the copy the older "go on implementing". | Something said to the agent after it asked calls the move off. What the agent itself goes on to say does not. |
+| X05 | Breaking | A tab somebody put to work before it was seen to be ready was closed when its start timed out. | A tab that is at work is never closed. |
+| X06 | Breaking | Codex made read-only by a setting on its command line got a writable copy. | Read as read-only. |
+| X07 | Breaking | Who is signed in was asked before the seconds spent looking for a Codex copy, not after; the person's word was not asked again before Enter. | Both asked again at the last moment. |
+| X08 | Hurts | Ordinary words in what is told ("allow names to contain", "Enter to confirm") were taken for a question on the screen, and Enter was withheld. | After the paste only what stands outside the input box is asked. |
+| X09 | Hurts | A record that could not be written stopped the links; escapes of newer TOML were refused; the same table twice passed when a list of tables stood between. | Each fixed. |
+
+Left open after it:
+
+- For Codex there is still nothing that ties a copy's file to the program in the new tab. One move at a time removes the case of two moves; a person who forks the same conversation by hand in the same seconds can still be taken for it.
+- Rolling back a failed `add` or `share` is not a journal of every single change: a failure in the middle of filling a folder on a full disk can leave an empty folder in the usual folder behind.
+- The skill's hand-over to another harness is refused by `ask` for an agent that was itself started by another agent; the skill now says to answer the caller instead.

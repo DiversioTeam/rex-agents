@@ -81,7 +81,7 @@ export interface DiscoveredAgentPane {
   title: string;
   privilege: PrivilegePosture;
   /** Its conversation was moved to another account, and its names went with it. It answers to no name any more. */
-  movedTo?: { blockId: string; account: string };
+  movedTo?: { blockId: string; account: string; aliases: string[] };
   transcript: TranscriptRef;
   lease: PaneLease | null;
   isCaller: boolean;
@@ -607,10 +607,10 @@ export function resolveTargetPeer(
     );
     // A pane whose conversation moved to another account still has its old title. Its name went with the
     // conversation: it must not come back to the old pane, and with it to the old account, by its title.
-    const labelHits = titled.filter((p) => !p.movedTo);
+    const left = titled.find((p) => p.movedTo) ?? peers.find((p) => p.movedTo?.aliases.includes(alias));
+    const labelHits = left ? [] : titled;
     if (labelHits.length === 1) return labelHits[0]!;
     if (labelHits.length > 1) throw new AmbiguousTargetError(query, labelHits);
-    const left = titled.find((p) => p.movedTo);
     if (left) {
       throw new Error(
         `"@${alias}" went with its conversation to ${left.movedTo!.blockId} on "${left.movedTo!.account}", and that tab is closed or out of reach. ` +
@@ -683,7 +683,15 @@ export function resolveTargetPeer(
     }
   }
 
-  // 5. Window label exact match, then unique case-insensitive substring.
+  // 5. Window label exact match, then unique case-insensitive substring. A name that went with its conversation
+  // to another account is not found again by the title its old tab still has.
+  const gone = peers.find((p) => p.movedTo?.aliases.includes(qLower));
+  if (gone) {
+    throw new Error(
+      `"@${qLower}" went with its conversation to ${gone.movedTo!.blockId} on "${gone.movedTo!.account}", and that tab is closed or out of reach. ` +
+        `The pane it came from is ${gone.blockId}: address it by that, or give it a name again with \`rex-agents alias set @${qLower} ${gone.blockId}\`.`,
+    );
+  }
   const exactWindow = peers.filter((p) => p.windowLabel.toLowerCase() === qLower);
   if (exactWindow.length === 1) return exactWindow[0]!;
   if (exactWindow.length > 1) throw new AmbiguousTargetError(query, exactWindow);
