@@ -1,3 +1,4 @@
+import "./support/own-home.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -1994,4 +1995,17 @@ test("what the review of sharing found stays found", async (t) => {
     assert.equal(existsSync(getAccountHome("claude", "personal", env)), false, "Claude's folder was made before Codex's was looked at");
     assert.equal(existsSync(join(env.HOME!, ".claude", "todos")), false);
   });
+});
+
+test("no test reads the accounts of whoever runs it", () => {
+  // Five older tests started peers with the machine's own environment. They passed until somebody signed in to
+  // another account on that machine, and then failed for a reason that had nothing to do with them.
+  const files = readdirSync(join(process.cwd(), "tests")).filter((name) => name.endsWith(".test.ts"));
+  assert.ok(files.length >= 10);
+  for (const name of files) {
+    const first = readFileSync(join(process.cwd(), "tests", name), "utf8").split("\n").find((line) => line.startsWith("import "));
+    assert.equal(first, 'import "./support/own-home.js";', `${name} must load its own home before anything else`);
+  }
+  assert.ok(getAccountsPath(process.env).startsWith(tmpdir()), getAccountsPath(process.env));
+  assert.deepEqual(Object.keys(readAccounts(process.env).accounts), []);
 });

@@ -1,3 +1,4 @@
+import "./support/own-home.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
