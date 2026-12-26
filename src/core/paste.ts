@@ -167,15 +167,84 @@ function matchesPaste(editor: string, text: string, harness: string, piScroll?: 
   }
   if (!agyScroll && !codexScroll && !piScroll && !claudeAbove) return end === 0;
   const marker = expected.match(/--- END PEER QUESTION \| request_id=[a-f0-9]+ ---$/)?.[0];
-  if (marker && end <= expected.length - marker.length) return true;
+  if (marker && !claudeAbove && end <= expected.length - marker.length) return true;
   if (!claudeAbove || end <= 0) return false;
   // Claude Code says how many rows stand above its box. They are the start of this text, and nothing more,
-  // when they are as many as that start needs at the box's width: a wrap moves a word down, so somewhat more
-  // than the fewest, never fewer. The rows shown must be a real part of the text, not its last word.
-  const wide = Math.max(1, [...claudeScroll!].length - 2);
-  const least = expected.slice(0, end).split("\n").reduce((n, line) => n + Math.max(1, Math.ceil([...line].length / wide)), 0);
-  const shown = expected.length - end;
-  return shown >= Math.min(40, Math.ceil(expected.length / 4)) && claudeAbove >= least && claudeAbove <= least + Math.ceil(least / 2) + 1;
+  // when the text drawn as Claude Code draws it ends in exactly the rows that are shown and has exactly that
+  // many before them. One row more is something else that stands there. The rows shown must be a real part
+  // of the text, not its last word.
+  const drawn = claudeRows(expected, [...claudeScroll!].length - 4);
+  return !!drawn && expected.length - end >= Math.min(40, Math.ceil(expected.length / 4))
+    && drawn.length === claudeAbove + rows.length
+    && rows.every((row, i) => row.slice(2).trimEnd() === drawn[claudeAbove + i]!.trimEnd());
+}
+
+// Columns a word takes, or nothing when it holds a character whose width is not known here for sure.
+function columnsOf(word: string): number | undefined {
+  let columns = 0;
+  for (const char of word) {
+    const code = char.codePointAt(0)!;
+    const wide = (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) || (code >= 0xff01 && code <= 0xff60);
+    const narrow = code >= 0x20 && code < 0x2e80 && code !== 0x7f && !(code >= 0x300 && code <= 0x36f) && !(code >= 0x1100 && code <= 0x11ff)
+      && !(code >= 0x1ab0 && code <= 0x1aff) && !(code >= 0x1dc0 && code <= 0x1dff) && !(code >= 0x200b && code <= 0x200f)
+      && !(code >= 0x2028 && code <= 0x202e) && !(code >= 0x2060 && code <= 0x206f) && !(code >= 0x20d0 && code <= 0x20ff)
+      && !(code >= 0x2300 && code <= 0x23ff) && !(code >= 0x2600 && code <= 0x27bf) && !(code >= 0x2b00 && code <= 0x2bff);
+    if (!wide && !narrow) return undefined;
+    columns += wide ? 2 : 1;
+  }
+  return columns;
+}
+
+/**
+ * The rows Claude Code's input box makes of a text, without the two columns before each, as measured in a real
+ * pane: the box holds four columns fewer than its rule, a row takes as many whole words as fit, a wrap takes
+ * the one space it falls on, and a word longer than a row starts where it stands when that costs no more rows
+ * and is cut at the edge. Nothing is returned where that is not known: two spaces at a wrap, or a character
+ * of unsure width.
+ */
+export function claudeRows(text: string, columns: number): string[] | undefined {
+  if (columns < 1) return undefined;
+  const out: string[] = [];
+  for (const line of text.split("\n")) {
+    let row = "";
+    let used = 0;
+    for (const [at, word] of line.split(" ").entries()) {
+      const size = columnsOf(word);
+      if (size === undefined) return undefined;
+      const gap = at ? 1 : 0;
+      if (size > columns) {
+        const left = columns - used - gap;
+        if (left <= 0 || Math.floor((size - 1) / columns) < 1 + Math.floor((size - left - 1) / columns)) {
+          if (at) out.push(row);
+          row = "";
+          used = 0;
+        } else if (at) {
+          row += " ";
+          used++;
+        }
+        for (const char of word) {
+          const one = columnsOf(char)!;
+          if (used + one > columns) {
+            out.push(row);
+            row = "";
+            used = 0;
+          }
+          row += char;
+          used += one;
+        }
+      } else if (at && used + 1 + size > columns) {
+        if (!word || row.endsWith(" ")) return undefined;
+        out.push(row);
+        row = word;
+        used = size;
+      } else {
+        row += (at ? " " : "") + word;
+        used += gap + size;
+      }
+    }
+    out.push(row);
+  }
+  return out;
 }
 
 export async function confirmPaste(opts: {

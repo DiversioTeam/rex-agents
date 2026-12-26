@@ -284,12 +284,35 @@ test("PASTE-11 a line longer than a row of Claude Code's box is read whole, also
   assert.deepEqual(claudeAdapter.classifyScreen(box(5, shown)), { state: "ready", hasUnsentDraft: true });
   // Another word in a row that is shown.
   await assert.rejects(check(box(5, shown.map((row) => row.replace("No files", "Two files")))), /Could not verify/);
-  // More rows above than the start of this text fills: something else stands there before it.
+  // One row more above than the start of this text fills: something else stands there before it.
+  await assert.rejects(check(box(6, shown)), /Could not verify/);
   await assert.rejects(check(box(11, shown)), /Could not verify/);
   // Fewer than it needs: not this text.
-  await assert.rejects(check(box(3, shown)), /Could not verify/);
+  await assert.rejects(check(box(4, shown)), /Could not verify/);
   // Only its last words in the box prove nothing about the rest.
   await assert.rejects(check(box(9, shown.slice(-1))), /Could not verify/);
+
+  // A second text as Claude Code drew it whole in a pane 46 columns wide: a row that would fill the rule's 44
+  // does not fit, a word longer than a row starts where it stands and is cut at 42, two spaces inside a row
+  // stay, and a wide character takes two columns.
+  const { claudeRows } = await import("../src/core/paste.js");
+  const second = "1234567890 1234567890 1234567890 1234567890X next " + "W".repeat(50) + " two  spaces here and then some more words to fill "
+    + "abcdefghij abcdefghij abcdefghij abcdefghijk exactly43 then 1234567890 1234567890 1234567890 12345678901 x "
+    + "1234567890 1234567890 1234567890 1234567890X  doubled after a full row, ending in a wide one: 日本語のテキスト and done.";
+  const real = ["1234567890 1234567890 1234567890", "1234567890X next " + "W".repeat(25), "W".repeat(25) + " two  spaces here", "and then some more words to fill",
+    "abcdefghij abcdefghij abcdefghij", "abcdefghijk exactly43 then 1234567890", "1234567890 1234567890 12345678901 x", "1234567890 1234567890 1234567890",
+    "1234567890X  doubled after a full row,", "ending in a wide one: 日本語のテキスト and", "done."];
+  assert.deepEqual(claudeRows(second, 42), real);
+  const later = (above: number, from: number) => confirmPaste({
+    harness: "claude", text: second, before: "❯ ", timeoutMs: 0,
+    capture: () => box(above, real.slice(from).map((row) => "  " + row)), recheck: () => box(above, real.slice(from).map((row) => "  " + row)),
+  });
+  await later(6, 6);
+  await assert.rejects(later(7, 6), /Could not verify/);
+  await assert.rejects(later(5, 6), /Could not verify/);
+  // What is not known is not guessed: two spaces where a row ends, a character of unsure width.
+  assert.equal(claudeRows("1234567890 1234567890 1234567890 123456789  and more", 42), undefined);
+  assert.equal(claudeRows("a picture \u{1f600} in it", 42), undefined);
 });
 
 test("PASTE-2 Pi counts characters on single-line paste badges", async () => {
