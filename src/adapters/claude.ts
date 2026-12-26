@@ -6,6 +6,7 @@ import { evaluateProgramStatusTree } from "../rex/osc.js";
 import { foldersOf } from "../core/accounts.js";
 import { claudeConversationOf } from "../core/claude-note.js";
 import {
+  claudeScrollFrame,
   isShellProcessName,
   isSshForeground,
   matchesActiveBinaryOverride,
@@ -359,7 +360,9 @@ export const claudeAdapter: HarnessAdapter = {
   },
 
   classifyScreen(screenText: string): ScreenClassification {
-    const tail = screenTail(screenText, 20);
+    // A draft with more rows than the box shows: the prompt's own row stands above it, out of sight.
+    const scrolled = claudeScrollFrame(screenText.split(/\r?\n/));
+    const tail = screenTail(screenText, 20, scrolled?.top);
     if (
       /Do you trust the files in this folder\?|Quick safety check|Choose the text style|Press Enter to continue|Allow .* to|Yes, proceed|Enter to confirm/i.test(
         tail,
@@ -370,8 +373,7 @@ export const claudeAdapter: HarnessAdapter = {
     if (/esc to interrupt/i.test(tail)) {
       return { state: "working", hasUnsentDraft: false };
     }
-    // A draft with more rows than the box shows: the prompt's own row stands above it, out of sight.
-    if (/^─+ ↑ \d+ more ─+$/m.test(tail)) return { state: "ready", hasUnsentDraft: true };
+    if (scrolled) return { state: "ready", hasUnsentDraft: true };
     const promptLine = tail
       .split(/\r?\n/)
       .reverse()

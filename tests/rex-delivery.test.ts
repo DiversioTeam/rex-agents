@@ -310,9 +310,25 @@ test("PASTE-11 a line longer than a row of Claude Code's box is read whole, also
   await later(6, 6);
   await assert.rejects(later(7, 6), /Could not verify/);
   await assert.rejects(later(5, 6), /Could not verify/);
-  // What is not known is not guessed: two spaces where a row ends, a character of unsure width.
-  assert.equal(claudeRows("1234567890 1234567890 1234567890 123456789  and more", 42), undefined);
-  assert.equal(claudeRows("a picture \u{1f600} in it", 42), undefined);
+  // What was not measured is not guessed. Two spaces where a row ends, also before a word longer than a row;
+  // a wrap at the start of a row; a long word that begins a line, or needs more than the rest of its row and
+  // one more; a character wider than the box.
+  for (const unsure of [
+    "1234567890 1234567890 1234567890 123456789  and more", "1234567890 1234567890 1234567890 123456789  " + "W".repeat(50),
+    " " + "x".repeat(42), " " + "W".repeat(84), "W".repeat(50), "foo " + "W".repeat(81) + " hello",
+  ]) assert.equal(claudeRows(unsure, 42), undefined, unsure);
+  assert.equal(claudeRows("日", 1), undefined);
+  // Characters whose width is not sure: a picture, a mark that joins the letter before it (also inside the
+  // range of wide letters), a hyphen that is only shown at a break, a control character, a wide square.
+  for (const unsure of ["a picture \u{1f600} in it", "か\u3099", "e\u0301", "a\u00adb", "a\u0085b", "a\u200db", "\u25fd", "\u303f"]) assert.equal(claudeRows(unsure, 42), undefined, JSON.stringify(unsure));
+
+  // A rule like the box's, quoted further up in the output, is not the box: the box under it is empty.
+  const quoted = ["  const top = (above) => ...", top(5), "  and so on", "", rule, "❯ ", rule, "  ⏸ manual mode on"].join("\n");
+  assert.deepEqual(claudeAdapter.classifyScreen(quoted), { state: "ready", hasUnsentDraft: false });
+  await assert.rejects(confirmPaste({ harness: "claude", text, before: "❯ ", capture: () => quoted, recheck: () => quoted, timeoutMs: 0 }), /Could not verify/);
+  // What stands outside a scrolled box still says that a draft is there.
+  const { readComposer } = await import("../src/core/paste.js");
+  assert.deepEqual(claudeAdapter.classifyScreen(readComposer(box(5, shown), "claude").outside), { state: "ready", hasUnsentDraft: true });
 });
 
 test("PASTE-2 Pi counts characters on single-line paste badges", async () => {
