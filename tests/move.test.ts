@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test, { after } from "node:test";
 import { extractResumeUuidFromCommand } from "../src/adapters/claude.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
-import { addAccount, adoptAccount, getAccountHome } from "../src/core/accounts.js";
+import { addAccount, adoptAccount, getAccountHome, getAccountsPath } from "../src/core/accounts.js";
 import { conversationCwd, moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "../src/core/move.js";
 import { readdirSync, statSync, utimesSync } from "node:fs";
 import { setTakesOver } from "../src/core/accounts.js";
@@ -1221,10 +1221,59 @@ test("what the third review's second reader found stays found", async (t) => {
       const said = command[command.indexOf("--disallowedTools") + 1] ?? "";
       assert.ok(said.split(",").includes("Agent") && said.split(",").includes("Task"), command.join(" "));
     }
-    // One of the two alone is some other wish, and is not read as this one.
+    // One of the two alone is some other wish. It is not read as this one, and it still goes along as it was.
     const half = await world();
     await half.move({ wordsOf: () => ["claude", "--disallowedTools", "Task"] });
-    assert.equal(half.fake.opened[0]!.command.includes("--disallowedTools"), false);
+    assert.deepEqual(half.fake.opened[0]!.command.slice(half.fake.opened[0]!.command.indexOf("--disallowedTools")), ["--disallowedTools", "Task"]);
+    const none = await world();
+    await none.move({ wordsOf: () => ["claude", "--model", "demo"] });
+    assert.equal(none.fake.opened[0]!.command.includes("--disallowedTools"), false);
+  });
+
+  await t.test("asking how a move went works in a pane whose own name is empty in the shell", async () => {
+    const w = await world();
+    const moves = join(w.env.REX_AGENTS_STATE_DIR!, "moves");
+    mkdirSync(moves, { recursive: true });
+    writeFileSync(join(moves, "block_work.json"), JSON.stringify({ blockId: "block:work", state: "moved", account: "personal", to: "block:new1" }));
+    // Rex is asked which pane this is, as it is when the shell does not say at all.
+    const rex = join(w.env.HOME!, "rex");
+    writeFileSync(rex, `#!/bin/sh\n[ "$1" = whoami ] && { echo '{"block_id":"block:work","instance_id":"instance-1","host_id":"host-local"}'; exit 0; }\nexit 1\n`, { mode: 0o755 });
+    for (const block of ["", "  ", undefined]) {
+      const env = { ...w.env, REX_CLI_PATH: rex, ...(block === undefined ? {} : { REX_BLOCK: block }) };
+      if (block === undefined) delete (env as NodeJS.ProcessEnv).REX_BLOCK;
+      const said = spawnSync(process.execPath, [resolve("dist/src/cli.js"), "account", "move", "--status"], { encoding: "utf8", env });
+      assert.equal(said.stdout.trim(), 'Moved to "personal" in block:new1.', `${JSON.stringify(block)}: ${said.stderr}`);
+    }
+  });
+
+  await t.test("whatever else a person took away from a pane stays away from its copy", async () => {
+    const { toolsIn } = await import("../src/core/move.js");
+    // Names are parted by commas or spaces. A rule in brackets holds both and stays whole.
+    assert.deepEqual(toolsIn("Bash(git push *),WebFetch Edit"), ["Bash(git push *)", "WebFetch", "Edit"]);
+    assert.deepEqual(toolsIn(" Bash(npm run a, b) ,, mcp__shop__refund "), ["Bash(npm run a, b)", "mcp__shop__refund"]);
+    assert.deepEqual(toolsIn(""), []);
+    for (const words of [
+      ["claude", "--disallowedTools", "Bash(git push *),WebFetch", "--model", "demo"],
+      ["claude", "--disallowed-tools", "Bash(git push *)", "WebFetch"],
+      ["claude", "--disallowedTools=Bash(git push *) WebFetch"],
+    ]) {
+      const w = await world();
+      await w.move({ wordsOf: () => words });
+      const command = w.fake.opened[0]!.command;
+      // Each rule is a word of its own, and the list is the last thing said: no word after it is taken for a tool.
+      assert.deepEqual(command.slice(command.indexOf("--disallowedTools")), ["--disallowedTools", "Bash(git push *)", "WebFetch"], command.join(" "));
+    }
+    // With what the copy's own permissions take away: those first, in one word, then the person's own.
+    const both = await world();
+    await both.move({ wordsOf: () => ["claude", "--permission-mode", "plan", "--disallowedTools", "Agent,Task,Edit,Bash(rm *)"] });
+    const command = both.fake.opened[0]!.command;
+    assert.deepEqual(command.slice(command.indexOf("--disallowedTools")), ["--disallowedTools", "Edit,Write,NotebookEdit,Agent,Task", "Bash(rm *)"], command.join(" "));
+    // A word that looks like an option is never passed on as a tool.
+    const { BUILTIN_ADAPTERS } = await import("../src/adapters/registry.js");
+    const claude = BUILTIN_ADAPTERS.find((one) => one.id === "claude")!;
+    const plan = Object.assign(Object.create(claude) as typeof claude, { resolveBinary: () => ({ executable: "claude", prefixArgs: [], source: "path" as const }) })
+      .buildInteractiveLaunch({ cwd: process.cwd(), permissionProfile: "default", subagentPolicy: "allow", disallowedTools: ["--dangerously-skip-permissions", "", "WebFetch", "WebFetch"] });
+    assert.deepEqual(plan.command.slice(plan.command.indexOf("--disallowedTools")), ["--disallowedTools", "WebFetch"]);
   });
 
   await t.test("the one-hop rule is about a conversation, not about a tab", async () => {
@@ -1645,6 +1694,22 @@ test("what the first real moves between two sign-ins found stays found", async (
     assert.deepEqual(w.fake.keys, ["down", "down", "enter", "up", "enter"].map((key) => ({ block: "block:new1", key })));
     assert.match(moved.answered!, /may be copied to me@example\.com: its history goes to that account\. The move answered yes/);
     assert.deepEqual(w.fake.closedBlocks, []);
+  });
+
+  await t.test("who is signed in is read inside a folder that was named as a folder, also when it is the usual one", async () => {
+    const w = await asking("me@example.com");
+    // "personal" is the usual Claude folder, named by its path. Claude then keeps its sign-in inside that folder.
+    // The note beside it is the one of whoever uses the folder without naming it: somebody else.
+    const usual = join(w.env.HOME!, ".claude");
+    const path = getAccountsPath(w.env);
+    const note = JSON.parse(readFileSync(path, "utf8"));
+    note.profiles.claude.personal.home = usual;
+    writeFileSync(path, JSON.stringify(note));
+    writeFileSync(join(usual, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-personal", emailAddress: "me@example.com" } }));
+    writeFileSync(join(w.env.HOME!, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-company", emailAddress: "boss@example.com" } }));
+    const moved = await w.move();
+    assert.equal(moved.verified, true, moved.oldPaneNote);
+    assert.match(moved.answered!, /may be copied to me@example\.com/);
   });
 
   await t.test("Enter is pressed only once the mark is seen on the answer that was meant", async () => {
