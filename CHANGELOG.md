@@ -32,6 +32,21 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Collect request-marked advisory replies when no private transcript is mapped. Recognize OpenCode’s editor and collapsed paste, plus Aider’s repeated prompt and startup dialog. Refuse unknown editors.
 - Add editor parsing and request correlation to the adapter SDK, model and effort options to JSON manifests, and reasoning effort to Aider. Preserve session IDs and secondary transcript paths across waits.
 
+## Unreleased
+
+### Added
+
+- `rex-agents hosts` asks every machine Rex knows, at the same time, what it is for, what is free there and how many agents work or wait there. `rex-agents hosts NAME` looks closely at one: tools, sign-ins by name, what is left of each plan, whether both machines use the same login and whether this project is there. It only reads, opens no window, and gives no machine new access. MCP clients get the same from `list_hosts` with `look` or `name`.
+- `rex-agents hosts describe "TEXT"` says what a machine is for. The others show it.
+- Help lists the names of your machines, from memory, and `rex-agents manual hosts` says how to work on another one.
+- A misspelt `--host` name suggests the right one and lists the names there are.
+- `spawn` and `ask new:` with `--host` find where the harness is installed on that machine. `REX_AGENTS_REMOTE_BIN_*` still decides when it is set.
+
+### Fixed
+
+- Read the machine list of Rex 1.0, which wraps each entry. `hosts` showed every machine as "(unnamed)", and `list --host all` visited none of them.
+- `list` no longer suggests options that were already given, and shows one readable line for a machine that doesn't answer.
+
 ## 0.5.0 - 2026-12-19
 
 ### Added

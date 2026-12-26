@@ -334,13 +334,29 @@ rex-agents close @reviewer   # closes the leased pane and removes @reviewer auto
 rex-agents alias set @backend block:01a28556-f4b6-7ae9-b1d1-273ca4fbf1d8
 rex-agents peek @backend --turns 6
 
-# Inspect configured remote Rex hosts and discover/consult agents across machines
+# See your other machines, then discover and consult agents across them
 # (Pass --cwd <remote-dir> or --allow-cross-repo since remote git roots aren't local)
-rex-agents hosts
+rex-agents hosts                  # every machine: what it is for, what is free, how many agents
+rex-agents hosts linux-gpu        # one closely: tools, sign-ins, plan usage, this project
 rex-agents list --host all --allow-cross-repo
 rex-agents peek @gpu-trainer --host linux-gpu --allow-cross-repo --turns 6
 rex-agents ask @gpu-trainer "Summarize the latest eval metrics." --host linux-gpu --allow-cross-repo --read-only
 ```
+
+### Several machines
+
+Every machine in `rex hosts` can be named with `--host`. Run `rex-agents hosts describe "GPU box for long tests"` once on each, and the others know what it is for.
+
+`rex-agents hosts` runs a short, read-only look around on each machine, over whatever connection Rex already uses. It opens no window there, and closes when it is done. A machine without rex-agents still gives its system, processor, memory, disk and NVIDIA card. Your agents get the facts and judge themselves whether another machine suits the job better. The help tells them to ask you before they move work, copy data or use a login on another machine.
+
+Things to know:
+
+- **Whoever Rex lets in can do everything there.** `hosts` adds no access and takes none away.
+- **Logins are listed by name only.** It looks for Claude Code, Codex, Antigravity, GitHub and AWS, not at browsers. No address, token or key is read out. Whether two machines use the same login is compared with a code that is new every time and isn't kept.
+- **Your project's name isn't sent.** The other machine gets a code made the same way, and says whether it has a checkout that matches. It could test its own guesses against that code, but can't read a name from it.
+- **It changes nothing there.** `hosts NAME` also asks Claude Code, Codex and Antigravity on that machine who is signed in and what is left of the plan, without a model request.
+- **What a machine says about itself is a claim.** Facts are numbers and known words. Free text is cut to one line and shown in quotes, and never appears in the help.
+- **Windows** machines are listed, but looking around needs a Unix shell, such as the one in WSL.
 
 ---
 
@@ -388,7 +404,8 @@ Use `--json` for machine-readable command results. Help, version and the offline
 ```bash
 # Discover live agent panes (local or across all configured remote Rex hosts)
 rex-agents list [--cwd <dir>] [--host <label|all>] [--session <id|all>] [--harness <id>] [--idle-only] [--allow-cross-repo] [--json]
-rex-agents hosts [--json]
+rex-agents hosts [NAME] [--json]
+rex-agents hosts describe "What this machine is for"
 
 # Manage friendly @name pane aliases (scoped per Rex server)
 rex-agents alias <set <@name> [target|self] | list | rm <@name>> [--host <label>] [--json]
