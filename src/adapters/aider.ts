@@ -32,13 +32,16 @@ function aiderComposer(screen: string) {
   while (first && prompt.test(lines[first - 1]!)) first--;
   if (first === lines.length) return { text: "", outside: screen };
   // Aider repeats the active mode on every continuation, including lines
-  // containing Markdown quotes. Only bare quotes before a named editor
-  // are history. Keep bare-mode and interleaved rows as possible drafts.
+  // containing Markdown quotes and blank ones (seen in 0.86.2: `ask> > quoted`,
+  // then `ask>`). So bare quotes before a named editor are history, and so is
+  // the bare `>` between two paragraphs of a quote, which Rex gives without
+  // its trailing space. Keep bare-mode and interleaved rows as possible drafts:
+  // in bare mode a quote and a continuation look the same.
   const mode = /^(?:ask|code|architect|aider)>/i.exec(lines.at(-1)!)?.[0];
   if (mode) {
     let start = lines.length - 1;
     while (start > first && lines[start - 1]!.startsWith(mode)) start--;
-    if (lines.slice(first, start).every(row => row.startsWith("> "))) first = start;
+    if (lines.slice(first, start).every(row => row === ">" || row.startsWith("> "))) first = start;
   }
   return {
     text: lines.slice(first).map(row => row.replace(prompt, "")).join("\n"),
