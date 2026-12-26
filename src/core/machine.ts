@@ -45,8 +45,11 @@ export interface MachineReport {
   gpus: Array<{ name: string; freeGb: number | null }> | null;
   power: { onBattery: boolean; percent: number | null } | null;
   tools: string[];
-  /** Where each installed harness starts there, so a peer can be opened on that machine without guessing. */
-  harnesses: Record<string, string>;
+  /**
+   * How each installed harness starts there, so a peer can be opened on that machine without guessing: a program, and
+   * the script it runs when the harness is one, as in ["/usr/bin/node", "/opt/pi/cli.js"].
+   */
+  harnesses: Record<string, string[]>;
   agents: AgentCounts | null;
   /** Only when asked for one machine: these take a few seconds to find out. */
   signIns: SignIn[] | null;
@@ -289,7 +292,11 @@ export function findProject(salt: string, mark: string, places: readonly string[
       } catch {
         continue;
       }
-      if (entries.some((entry) => entry.name === ".git") && isIt(folder)) return { found: true, folder };
+      if (entries.some((entry) => entry.name === ".git")) {
+        if (isIt(folder)) return { found: true, folder };
+        // Another project. Its own folders would only use up the time. A home folder can be one too, and holds the rest.
+        if (folder !== home) continue;
+      }
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.name.startsWith(".") || NOT_PROJECTS.has(entry.name)) continue;
         if (folder === home && platform() === "darwin" && PRIVATE_ON_MAC.has(entry.name)) continue;
@@ -359,10 +366,10 @@ export interface DescribeOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-function startable(opts: DescribeOptions): Record<string, string> {
+function startable(opts: DescribeOptions): Record<string, string[]> {
   return Object.fromEntries(opts.registry.list().flatMap((adapter) => {
     const found = adapter.capabilities.interactiveTui ? adapter.resolveBinary(opts.env ?? process.env) : null;
-    return found && !found.prefixArgs.length ? [[adapter.id, found.executable] as const] : [];
+    return found ? [[adapter.id, [found.executable, ...found.prefixArgs]] as const] : [];
   }));
 }
 
@@ -416,20 +423,21 @@ export async function readThisMachineApart(opts: DescribeOptions & { cli: string
   });
   try {
     const report = checkReport(JSON.parse(text));
-    if (report?.detail === "full") return report;
+    // Its own harnesses, custom ones included, are known here without asking.
+    if (report?.detail === "full") return { ...report, harnesses: startable(opts) };
   } catch {
     // Said below.
   }
   // It took too long or failed, so only what can't make this process wait as well.
   return {
-    version: 1, takenAt: new Date().toISOString(), detail: "basic", toolVersion: opts.toolVersion, ...readCard(opts.env), os: platform() === "darwin" ? "macOS" : "Linux",
+    version: 1, takenAt: new Date().toISOString(), detail: "basic", toolVersion: opts.toolVersion, ...readCard(opts.env), os: ({ darwin: "macOS", win32: "Windows" } as Record<string, string>)[platform()] ?? "Linux",
     arch: arch(), cores: availableParallelism(), load: platform() === "win32" ? null : round(loadavg()[0] ?? 0), memoryGb: null, diskFreeGb: null, notes: [], gpus: null,
     power: null, tools: [], harnesses: startable(opts), agents: null, signIns: null, usage: null, project: null,
   };
 }
 
 function line(value: unknown, chars: number): string {
-  return typeof value === "string" ? redactSecrets(sanitizeSingleLine(value.slice(0, 2_000), chars)) : "";
+  return typeof value === "string" ? sanitizeSingleLine(redactSecrets(sanitizeSingleLine(value.slice(0, 2_000), 2_000)), chars) : "";
 }
 
 function amount(value: unknown, most = 1e6): number | null {
@@ -498,8 +506,9 @@ export function checkReport(value: unknown): MachineReport | null {
     tools: known(raw.tools, TOOLS),
     // Started there without a shell. Still, only a plain full path is one.
     harnesses: Object.fromEntries(AGENTS.flatMap((id) => {
-      const path = harnesses && Object.hasOwn(harnesses, id) ? harnesses[id] : undefined;
-      return typeof path === "string" && /^\/[A-Za-z0-9 ._@+:/-]{1,300}$/.test(path) ? [[id, path] as const] : [];
+      const start = harnesses && Object.hasOwn(harnesses, id) ? harnesses[id] : undefined;
+      const isPath = (part: unknown): part is string => typeof part === "string" && /^\/[A-Za-z0-9 ._@+:/-]{1,300}$/.test(part);
+      return Array.isArray(start) && start.length > 0 && start.length <= 3 && start.every(isPath) ? [[id, start] as const] : [];
     })),
     agents: counts.includes(null) ? null : (Object.fromEntries(states.map((state, at) => [state, Math.round(counts[at]!)])) as unknown as AgentCounts),
     signIns: list(raw.signIns, 40, (login) => {

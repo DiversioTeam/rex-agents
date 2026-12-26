@@ -51,7 +51,8 @@ export function sanitizeSingleLine(input: string | undefined | null, maxChars = 
 export function quotable(value: unknown, chars: number): string {
   if (typeof value !== "string") return "";
   const plain = sanitizeSingleLine(value.slice(0, 2_000).replace(ANSI_ESCAPE_RE, ""), 2_000).replace(/[^\p{L}\p{M}\p{N}\s.,:;!?()/+&%#@_=*~'-]/gu, "'").replace(/\s+/g, " ");
-  return redactSecrets(sanitizeSingleLine(plain, chars));
+  // Before the text is cut: half a secret isn't recognised as one.
+  return sanitizeSingleLine(redactSecrets(plain), chars);
 }
 
 /**

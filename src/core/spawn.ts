@@ -144,12 +144,12 @@ export function checkedWriteDir(adapter: HarnessAdapter, opts: {
   return root;
 }
 
-async function getRemoteAbsoluteBinaryPath(
+async function getRemoteStart(
   adapter: HarnessAdapter,
   rex: RexClient,
   hostId: string,
   env: NodeJS.ProcessEnv,
-): Promise<string> {
+): Promise<string[]> {
   const server = rex.server!;
   const envKey = getRemoteBinaryEnvVar(adapter.id);
   const override = env[envKey]?.trim();
@@ -161,10 +161,10 @@ async function getRemoteAbsoluteBinaryPath(
         `Invalid ${envKey}="${override}": remote launches require an absolute POSIX executable path without control characters (for example /usr/local/bin/${basename(preferredName)}).`,
       );
     }
-    return override;
+    return [override];
   }
   if (preferredName.startsWith("/") && !hasDisallowedControlChar(preferredName)) {
-    return preferredName;
+    return [preferredName];
   }
   const found = rex instanceof CliRexClient ? await findHarnessOnHost(server, hostId, adapter.id, rex.binaryPath, env) : undefined;
   if (found) return found;
@@ -256,14 +256,14 @@ export async function openPeerPaneInRex(
   }
 
   const subagentPolicy: SubagentPolicy = opts.subagentPolicy ?? "allow";
-  const remoteAbsBin = isEffectivelyRemote
-    ? await getRemoteAbsoluteBinaryPath(adapter, rex, who.host_id, env)
+  const remoteStart = isEffectivelyRemote
+    ? await getRemoteStart(adapter, rex, who.host_id, env)
     : undefined;
   const launchAdapter: HarnessAdapter = isEffectivelyRemote
     ? Object.assign(Object.create(adapter) as HarnessAdapter, {
         resolveBinary: () => ({
-          executable: remoteAbsBin!,
-          prefixArgs: [] as string[],
+          executable: remoteStart![0]!,
+          prefixArgs: remoteStart!.slice(1),
           source: "env_override" as const,
         }),
       })
@@ -278,7 +278,7 @@ export async function openPeerPaneInRex(
     env,
   });
   const launchCommand = isEffectivelyRemote
-    ? [remoteAbsBin!, ...plan.command.slice(1)]
+    ? [remoteStart![0]!, ...plan.command.slice(1)]
     : plan.command;
 
   const placement = opts.placement ?? {

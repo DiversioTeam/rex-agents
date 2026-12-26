@@ -155,7 +155,7 @@ export function readBasicAnswer(basic: string, more = "", takenAt = new Date().t
     // Inside Windows this figure isn't the space there really is.
     diskFreeGb: wsl ? null : gb(number(rows("disk")[0])), notes: wsl ? [IN_WINDOWS] : [],
     gpus: gpus.includes("looked") ? gpusFromNvidia(gpus.join("\n")) : null, power: null,
-    tools: tools.map(([tool]) => tool), harnesses: Object.fromEntries(tools), agents: null, signIns: null, usage: null, project: null,
+    tools: tools.map(([tool]) => tool), harnesses: Object.fromEntries(tools.map(([tool, path]) => [tool, [path]])), agents: null, signIns: null, usage: null, project: null,
   });
   return usable(report) ? report : null;
 }
@@ -409,7 +409,7 @@ export async function readHosts(rex: RexClient, opts: ReadHostsOptions): Promise
  * Where a harness starts on another machine. Known from the last look around if it is still the same machine,
  * otherwise one look finds out. Undefined when it isn't installed there or nothing could look.
  */
-export async function findHarnessOnHost(label: string, hostId: string, harness: string, binary: string, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+export async function findHarnessOnHost(label: string, hostId: string, harness: string, binary: string, env: NodeJS.ProcessEnv = process.env): Promise<string[] | undefined> {
   const known = [...rememberedHosts(env)].find(([name]) => name.toLowerCase() === label.toLowerCase())?.[1];
   // A day later the program may have moved.
   if (known?.hostId && known.hostId === hostId && Date.now() - Date.parse(known.seenAt) < 24 * 3_600_000 && known.report.harnesses[harness]) return known.report.harnesses[harness];
