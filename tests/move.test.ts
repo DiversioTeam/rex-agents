@@ -289,7 +289,7 @@ test("when the copy does not come up, the pane it came from is not touched", asy
       w.fake.processes.set(block, { last_exit: 1 } as RexBlockProcess);
       w.fake.screens.set(block, "No conversation found with session ID\n");
     };
-    await assert.rejects(w.move(), /could not be opened on "personal": Spawned Claude Code pane \(block:new1\) exited immediately with status 1\. The pane it was moving from was not touched\. The new tab block:new1 is closed\./);
+    await assert.rejects(w.move(), /could not be opened on "personal": Spawned Claude Code pane \(block:new1\) exited with status 1 right after it started\. The pane it was moving from was not touched\. The new tab block:new1 is closed\./);
     assert.deepEqual(w.fake.closedBlocks, ["block:new1"], "only the new pane is closed");
     assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
     assert.equal(readAccountBinding("block:new1", w.env).state, "none");

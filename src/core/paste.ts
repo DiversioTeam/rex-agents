@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 // Use only the current editor. A previous turn or a paste badge in scrollback
 // must never authorize Enter. Pi has a ruled editor without a prompt glyph.
-export function readComposer(screen: string, harness: string): { text: string; outside: string; piScroll?: string } {
+export function readComposer(screen: string, harness: string, footer?: readonly string[]): { text: string; outside: string; piScroll?: string } {
   const lines = screen.trimEnd().split(/\r?\n/);
   const glyph = harness === "claude" ? /^❯/ : harness === "codex" ? /^›/
     : harness === "agy" ? /^>/ : /^(?:ask|architect|code|aider)?>/i;
@@ -22,17 +22,14 @@ export function readComposer(screen: string, harness: string): { text: string; o
     };
   }
   if (harness === "codex") {
-    // Wide Codex layouts omit rules. Match only a standalone chip followed
-    // by the empty separator and a model footer at the end of the viewport.
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (!glyph.test(lines[i]!)) continue;
-      if (i + 2 < lines.length && i + 4 >= lines.length && !lines[i+1] &&
-          /^  [a-z0-9][\w.:\/-]{0,127} [\w-]+(?: [\w-]+)* · \S/i.test(lines[i+2]!) &&
-          (!lines[i+3] || /^\s+(?:⚠|←|\?)/.test(lines[i+3]!)) &&
-          /^› \[Pasted Content \d+ chars\]$/.test(lines[i]!)) {
-        return { text: stripPrompt(lines[i]!), outside: [...lines.slice(0, i), ...lines.slice(i+1)].join("\n") };
+    // Wide layouts omit rules. Then only a folded paste can be told from what is around it: nothing may
+    // follow it but an empty row and the status lines that were there before.
+    const chip = lines.map((line) => glyph.test(line)).lastIndexOf(true);
+    if (chip >= 0 && /^› \[Pasted Content \d+ chars\]$/.test(lines[chip]!)) {
+      const below = lines.slice(chip + 1);
+      if (!below.length || (!below[0] && isFooter(below.slice(1), footer))) {
+        return { text: stripPrompt(lines[chip]!), outside: [...lines.slice(0, chip), ...below].join("\n") };
       }
-      break;
     }
   }
   const bottom = lines.map((line) => /^─{5,}$/.test(line)).lastIndexOf(true);
@@ -48,16 +45,16 @@ export function readComposer(screen: string, harness: string): { text: string; o
   }
   // A Codex session in which nothing was said yet has no rules around its input box, and draws drifting dots in
   // the cells the box leaves empty: blanks and braille marks after the text of a row, and whole rows of them.
-  // Under the box stand the model's line and, at times, a line of hints. None of that was typed.
-  const shown = harness === "codex" ? lines.map((line) => line.replace(/[ \u00a0\u2800-\u28ff]+$/, "")) : lines;
+  // Under the box, after an empty row, stand its status lines. Only the ones that stood under the empty box
+  // before count as that: anything else there is a row of the box.
+  const bare = (line: string) => line.replace(/[ \u00a0\u2800-\u28ff]+$/, "");
+  const shown = harness === "codex" ? lines.map(bare) : lines;
   let end = shown.length;
   if (harness === "codex") {
     while (end > 0 && !shown[end - 1]) end--;
-    let model = end;
-    if (model > 0 && /^\s+(?:⚠|←|\?)/.test(shown[model - 1]!)) model--;
-    // The model's line stands apart from the box by an empty row. Without one, it is a row of the box.
-    if (model > 1 && !shown[model - 2] && /^  [a-z0-9][\w.:\/-]{0,127} [\w-]+(?: [\w-]+)* · \S/i.test(shown[model - 1]!)) {
-      end = model - 1;
+    const gap = shown.lastIndexOf("", end - 1);
+    if (gap > 0 && isFooter(shown.slice(gap + 1, end), footer?.map(bare))) {
+      end = gap;
       while (end > 0 && !shown[end - 1]) end--;
     }
   }
@@ -69,6 +66,31 @@ export function readComposer(screen: string, harness: string): { text: string; o
     }
   }
   return { text: screen.trim(), outside: screen };
+}
+
+/**
+ * The status lines below Codex's empty editor. Only its own words in the editor prove that it is empty: below a bare
+ * prompt a draft that starts with an empty line looks like status lines. Dots move there in 0.180.
+ */
+export function codexFooter(screen: string): string[] {
+  const lines = screen.trimEnd().split(/\r?\n/);
+  const prompt = lines.map((line) => line.startsWith("›")).lastIndexOf(true);
+  if (prompt < 0 || !CODEX_EMPTY.test(withoutDots(lines[prompt]!))) return [];
+  const below = lines.slice(prompt + 1);
+  return below.slice(below.map((line) => !withoutDots(line).trim()).lastIndexOf(true) + 1);
+}
+
+const SHORTCUTS = /^\s+(?:← for agents(?: · \? for shortcuts)?|\? for shortcuts)\s*$/;
+export const CODEX_EMPTY = /^\s*›\s*Ask Codex to do anything\s*$/i;
+export const withoutDots = (line: string): string => line.replace(/[\u2800-\u28ff]/g, " ");
+
+/** The same lines in the same order. Codex takes the shortcuts out of the last one, or that line away, once there is text. */
+function isFooter(rows: readonly string[], known: readonly string[] = []): boolean {
+  const last = known.at(-1);
+  if (last === undefined) return false;
+  if (rows.length === known.length - 1) return SHORTCUTS.test(last) && rows.every((row, i) => row === known[i]);
+  return rows.length === known.length && rows.every((row, i) => row === known[i] ||
+    (i === rows.length - 1 && row.length === last.length && last.endsWith(row.trimStart())));
 }
 
 function matchesPaste(editor: string, text: string, harness: string, piScroll?: string): boolean {
@@ -135,7 +157,8 @@ export async function confirmPaste(opts: {
   timeoutMs?: number;
   parseComposer?: (screen: string) => ComposerSnapshot;
 }): Promise<void> {
-  const parse = opts.parseComposer ?? ((screen: string) => readComposer(screen, opts.harness));
+  const footer = opts.harness === "codex" ? codexFooter(opts.before) : undefined;
+  const parse = opts.parseComposer ?? ((screen: string) => readComposer(screen, opts.harness, footer));
   const before = parse(opts.before).text;
   const deadline = Date.now() + (opts.timeoutMs ?? 2000);
   do {

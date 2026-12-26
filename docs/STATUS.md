@@ -41,6 +41,6 @@
 - Remote trust advice, cleanup transport failures, older Pi controls and malformed provider session IDs use fixtures. The tap and tag rehearsals did not publish a release.
 
 - All 36 ordered built-in combinations passed simulated routing and out-of-order reply tests. The full matrix has not run against authenticated providers. The latest Pi, OpenCode and Aider terminal exercises used a local stand-in for the provider.
-- Cross-machine delivery and arbitrary third-party adapter editors.
+- Arbitrary third-party adapter editors. Cross-machine delivery was run from macOS to Linux with Claude Code, Codex and Antigravity, not with Pi, OpenCode or Aider.
 - Empty Antigravity response handling and Pi reload ordering use controlled fixtures.
 - Permission bypass across every supported version and destructive setup on a real user configuration remain unverified.

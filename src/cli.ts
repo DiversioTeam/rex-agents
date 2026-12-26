@@ -15,7 +15,7 @@ import {
   signInHint,
   whichAccounts,
 } from "./core/accounts.js";
-import { redactSecrets } from "./security/redact.js";
+import { redactSecrets, sanitizeSingleLine } from "./security/redact.js";
 import { requirePrompt } from "./core/prompt.js";
 import { terminalFields, terminalText } from "./terminal.js";
 import { help, validateFlags } from "./help.js";
@@ -32,6 +32,9 @@ import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./
 import { moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "./core/move.js";
 import { startedByAnAgent } from "./core/ancestry.js";
 import { fanoutPeers } from "./core/fanout.js";
+import { hostsText, hostText, knownMachines } from "./core/host-text.js";
+import { forAgents, readHosts, UnknownHostError } from "./core/hosts.js";
+import { currentProject, describeMachine, localAgents, readThisMachine, readThisMachineApart } from "./core/machine.js";
 import { peekPeer } from "./core/peek.js";
 import { inspectSetupStatus, resolvePackageRoot, runDoctor, runRemove, runSetup } from "./core/setup.js";
 import { closeLeasedPanes, formatSanitizedError, runHeadlessPeer, spawnPeerInRex } from "./core/spawn.js";
@@ -87,6 +90,7 @@ const VALUE_FLAGS = new Set([
   "--then",
   "--then-file",
   "--request",
+  "--salt", "--project",
 ]);
 
 const HYPHEN_VALUE_FLAGS = new Set(["--search"]);
@@ -148,6 +152,29 @@ function parseArgs(argv: readonly string[]): ParsedFlags {
 function sessionHint(id: unknown): string {
   return typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(id) && redactSecrets(id) === id
     ? ` (session=${id})` : "";
+}
+
+/**
+ * Rex takes any word after --server for an address, so a misspelt name fails as a network error. Undefined when the
+ * error is about something else, or the word is an address or a name Rex knows.
+ */
+function misspeltHost(argv: readonly string[], message: string): UnknownHostError | undefined {
+  // Only what Rex said when it was asked for that server.
+  if (!/^(?:Command failed:.*--server|rex \S+ failed)/.test(message) || !/no such host|could not resolve|name resolution|nodename nor servname|name or service not known/i.test(message)) return undefined;
+  try {
+    const end = argv.indexOf("--");
+    const { values } = parseArgs(end === -1 ? argv.slice(1) : argv.slice(1, end));
+    const host = (values.get("--host") ?? values.get("--server") ?? values.get("-H"))?.trim();
+    if (!host || /[:/.]/.test(host) || ["local", "all"].includes(host.toLowerCase())) return undefined;
+    const labels = (new CliRexClient().listHosts().hosts ?? []).map((entry) => entry.label);
+    return labels.some((label) => label.toLowerCase() === host.toLowerCase()) ? undefined : new UnknownHostError(host, labels);
+  } catch {
+    return undefined;
+  }
+}
+
+function ownVersion(): string {
+  return (JSON.parse(readFileSync(join(resolvePackageRoot(), "package.json"), "utf8")) as { version?: string }).version ?? "0.0.0";
 }
 
 function readPromptArg(flags: ParsedFlags, positionalStartIdx: number): string {
@@ -495,7 +522,7 @@ async function main(): Promise<void> {
   let jsonOut = hasPreSeparatorJsonFlag(subArgv);
   try {
     if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help" || cmd === "manual") {
-      console.log(terminalText(help(subArgv[0], cmd === "manual")));
+      console.log(terminalText(help(subArgv[0], cmd === "manual", !subArgv[0] || subArgv[0] === "hosts" ? knownMachines() : "")));
       return;
     }
     const flags = parseArgs(subArgv);
@@ -777,37 +804,46 @@ async function main(): Promise<void> {
     }
 
     if (cmd === "hosts") {
-      const localRex = getLocalRex();
-      const who = localRex.whoami();
-      const hostsResp = localRex.listHosts();
-      if (jsonOut) {
-        console.log(
-          JSON.stringify(
-            {
-              local: {
-                hostId: who.host_id,
-                serverInstanceId: who.instance_id,
-                rexVersion: who.rex_version,
-                endpoint: who.endpoint,
-              },
-              ...hostsResp,
-            },
-            null,
-            2,
-          ),
-        );
-      } else {
-        console.log(`local      | ${who.endpoint ?? "unix"} | rex=${who.rex_version ?? "unknown"} [THIS MACHINE]`);
-        for (const h of hostsResp.hosts ?? []) {
-          const status = h.reached === false ? "unreachable" : "configured ";
-          console.log(
-            `${(h.label || "(unnamed)").padEnd(10)} | ${h.endpoint ?? h.address ?? ""} | ${status}${h.this_machine ? " [THIS MACHINE]" : ""}`,
-          );
-        }
-        if ((hostsResp.hosts ?? []).length === 0) {
-          console.log("(No remote Rex hosts configured. Run `rex hosts add` to connect remote machines.)");
-        }
+      const [first, ...words] = flags.positionals;
+      if (first === "describe") {
+        if (!words.length) throw new Error('Usage: rex-agents hosts describe "What this machine is for". An empty text "" takes it away.');
+        const card = await describeMachine(words.join(" ").trim());
+        console.log(jsonOut ? JSON.stringify(card, null, 2)
+          : card.purpose ? `Saved for this machine: "${card.purpose}"\nThe others show it the next time they look.` : "This machine has no description now.");
+        return;
       }
+      if (words.length || first?.trim() === "" || (first && flags.booleans.has("--here"))) throw new Error("hosts takes one machine's name, or --here, or neither for all of them.");
+      const localRex = getLocalRex();
+      const about = { registry, toolVersion: ownVersion(), agents: () => localAgents(localRex, registry) };
+      const salt = flags.values.get("--salt");
+      const project = flags.values.get("--project");
+      if (flags.booleans.has("--here")) {
+        const report = await readThisMachine({ ...about, full: flags.booleans.has("--full"), ...(salt ? { salt } : {}), ...(project ? { project } : {}) });
+        console.log(jsonOut ? JSON.stringify(report) : hostText({
+          label: "local", thisMachine: true, state: "up", endpoints: [], report, seenAt: report.takenAt }, null));
+        return;
+      }
+      if (flags.booleans.has("--full") || salt || project) throw new Error("--full, --salt and --project go with --here. For another machine: rex-agents hosts NAME");
+      const list = localRex.listHosts();
+      const cli = join(resolvePackageRoot(), "dist", "src", "cli.js");
+      const { machines, self } = await readHosts(localRex, {
+        hosts: list.hosts ?? [],
+        // Looked at closely, a machine is compared with this one: which logins are the same.
+        self: (mark) => readThisMachineApart({ ...about, cli, full: first !== undefined, salt: mark }),
+        ...(first ? { only: first, project: currentProject() } : {}),
+      });
+      if (jsonOut) {
+        const who = localRex.whoami();
+        console.log(JSON.stringify({
+          local: { hostId: who.host_id, serverInstanceId: who.instance_id, rexVersion: who.rex_version, endpoint: who.endpoint },
+          ...list,
+          machines: machines.map((view) => ({ ...view, report: forAgents(view.report) })),
+          ...(first ? { thisMachine: forAgents(self) } : {}),
+        }, null, 2));
+      } else {
+        console.log(terminalText(first ? machines.map((view) => hostText(view, self)).join("\n\n") : hostsText(machines)));
+      }
+      if (first && machines.every((view) => view.state === "away")) process.exitCode = 1;
       return;
     }
 
@@ -1053,9 +1089,11 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(res, null, 2));
       } else {
         if (res.agents.length === 0) {
-          console.log(
-            "No agent panes found in current repository scope. (Pass --allow-cross-repo or --host all to see panes in other repositories/hosts.)",
-          );
+          const wider = [flags.booleans.has("--allow-cross-repo") ? "" : "--allow-cross-repo for other repositories", hostOpt ? "" : "--host all for other machines"].filter(Boolean);
+          const where = isAllHosts ? "on any machine" : hostOpt ? `on ${hostOpt}` : "on this machine";
+          console.log(flags.booleans.has("--allow-cross-repo")
+            ? `No agents found ${where}.${wider.length ? ` Pass ${wider.join(" or ")}.` : ""}`
+            : `No agent panes found in current repository scope. (Pass ${wider.join(" or ")}.)`);
         } else {
           for (const a of res.agents) {
             const aliasTag = a.aliases && a.aliases.length > 0 ? ` [${a.aliases.map((al) => `@${al}`).join(",")}]` : "";
@@ -1069,9 +1107,14 @@ async function main(): Promise<void> {
             }
           }
         }
+        if (res.hiddenDirectory?.length) {
+          const names = res.hiddenDirectory.map((p) => `${p.harness}${"host" in p && p.host ? ` on ${sanitizeSingleLine(String(p.host), 60)}` : ""}${p.leaseId ? ` (yours, ${p.blockId})` : ""}`);
+          console.error(`Left out, because the folder can't be seen: ${names.join(", ")}. To see them, ${flags.booleans.has("--allow-cross-repo") ? "leave out --cwd" : "pass --allow-cross-repo and no --cwd"}.`);
+        }
+        if ("hostWarnings" in res) for (const { host, warning } of res.hostWarnings) console.error(`Warning: ${host}: ${warning}`);
         if ("hostErrors" in res && res.hostErrors.length > 0) {
           for (const he of res.hostErrors) {
-            console.error(`Warning: host "${he.host}" unreachable (${he.error})`);
+            console.error(`Warning: host "${he.host}" unreachable or gave no list (${he.error})`);
           }
         }
       }
@@ -1465,8 +1508,12 @@ async function main(): Promise<void> {
       process.exitCode = 2;
       return;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    const code = (err as { code?: string })?.code ?? "ERROR";
+    const whole = err instanceof Error ? err.message : String(err);
+    const misspelt = misspeltHost(argv, whole);
+    // Node repeats the whole command before what went wrong.
+    const raw = whole.replace(/^Command failed:[^\n]*\n(?:Error: )?(?=\S)/, "");
+    const msg = misspelt?.message ?? raw;
+    const code = misspelt?.code ?? (err as { code?: string })?.code ?? "ERROR";
     if (jsonOut) {
       console.log(JSON.stringify({ ok: false, code, error: msg }, null, 2));
     } else {

@@ -1,6 +1,6 @@
 ---
 name: rex-agents
-description: "Discover, read, message, spawn, fan out across, alias (@mentions), bridge over MCP or remote Rex hosts, and safely close peer AI coding agents (Claude Code, Codex, Antigravity CLI, Pi, OpenCode, Aider) running inside Rex panes and tabs, including subagent delegation and opt-in autonomous (--dangerous) launches."
+description: "Discover, read, message, spawn, fan out across, alias (@mentions), bridge over MCP or remote Rex hosts, and safely close peer AI coding agents (Claude Code, Codex, Antigravity CLI, Pi, OpenCode, Aider) running inside Rex panes and tabs. Also use when the user names another of their machines, or asks where work should run: shows what each machine is for, what is free and what is signed in there. Includes subagent delegation and opt-in autonomous (--dangerous) launches."
 ---
 
 # Rex Peer Agents (`rex-agents`)
@@ -18,6 +18,8 @@ Use `rex-agents` whenever the user wants you to inspect, read from, talk to, spi
 | What the user asks | What to run |
 | --- | --- |
 | *"What other agents/tabs are open in this repo (or across my remote Rex hosts)?"* | `rex-agents list --json` (`--allow-cross-repo` across repos; `--host all` or `--host <label>` across remote Rex hosts) |
+| *"Run this on tower."* or any machine by name | `rex-agents hosts` to find it, then `--host tower` on `list`, `ask`, `spawn` or `peek` |
+| *"Which of my machines should do this?"*, or this machine is busy or lacks a tool, graphics card or sign-in | `rex-agents hosts`, then `rex-agents hosts <name>`. Recommend one with the reason and **wait for the user's yes** (`rex-agents manual hosts`) |
 | *"See what the Belka tab decided without interrupting it."* | `rex-agents peek "Belka" --turns 6 [--search "<regex>"]` (or `rex-agents peek @belka`) |
 | *"Ask @reviewer (or the HRIS Claude tab) what dataset split it used."* | `rex-agents ask @reviewer "<question>" --read-only` (or `rex-agents list --json` -> `rex-agents ask block:<uuid> ...`) |
 | *"Spin up a persistent Claude reviewer pane named @reviewer and close it later."* | `rex-agents spawn claude --as @reviewer --read-only` -> `rex-agents ask @reviewer "..."` -> `rex-agents close @reviewer` |
@@ -42,7 +44,8 @@ Always prefer `--json` when parsing results programmatically, and address existi
 # 1. Discover running peer agents (local or across remote Rex hosts) & inspect capabilities
 rex-agents list --json
 rex-agents list --session all --allow-cross-repo --json
-rex-agents hosts --json
+rex-agents hosts                   # other machines: purpose, free resources, how many agents (reads only)
+rex-agents hosts mac-mini          # one closely: tools, sign-ins, plan usage, this project
 rex-agents list --host all --allow-cross-repo --json
 rex-agents adapters --json
 rex-agents doctor                  # check local pane delivery without typing

@@ -3,7 +3,7 @@ import { posix as posixPath } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import { hasNestedMultiplexer, isShellProcessName } from "../adapters/helpers.js";
 import type { BlockInspectionSnapshot, HarnessCapabilities, TranscriptRef } from "../adapters/types.js";
-import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
+import { hasOtherWay, isRexClientSameAsLocal, type RexClient, type RexHostEntry, sameMachineAs, shortProblem } from "../rex/client.js";
 import { evaluateProgramStatusTree, type EvaluatedStatusTree } from "../rex/osc.js";
 import {
   getProcessStartSignature,
@@ -50,6 +50,33 @@ export function isWithinRemoteCwdScope(paneCwd: string, cwdFilter: string): bool
   if (!normPane || !normFilter) return false;
   if (normFilter === "/") return normPane.startsWith("/");
   return normPane === normFilter || normPane.startsWith(`${normFilter}/`);
+}
+
+/**
+ * The start time proves that a local PID was not reused. Another machine's
+ * start times cannot be read from here, so a remote pin rests on the block,
+ * server instance, session, harness and PID that spawn has just recorded.
+ */
+export function hasLeasedStart(lease: PaneLease, pid: number, isForeignHost: boolean): boolean {
+  if (isForeignHost) return true;
+  return Boolean(lease.spawnedStartSig) && lease.spawnedStartSig !== "alive" &&
+    getProcessStartSignature(pid) === lease.spawnedStartSig;
+}
+
+export interface HiddenAgent {
+  harness: string;
+  /** Only for a pane this person opened with rex-agents, or the one that was asked for by its ID. */
+  blockId?: string;
+  /** Only when the lease still holds, so --lease-id works. */
+  leaseId?: string;
+}
+
+function describeHiddenDirectory(pane: HiddenAgent, server?: string): string {
+  const host = server ? ` --host ${sanitizeSingleLine(server, 60)}` : "";
+  return `${pane.blockId ?? `An agent here`} runs ${pane.harness}, but its machine doesn't show the folder it works in, so it can't be checked against your scope. ` +
+    (pane.blockId && pane.leaseId
+      ? `You opened it: use rex-agents ask ${pane.blockId}${host} --lease-id ${pane.leaseId} without --cwd, or --allow-cross-repo without --cwd.`
+      : "If you may work outside this repository, use --allow-cross-repo without --cwd.");
 }
 
 export interface DiscoveredAgentPane {
@@ -109,12 +136,19 @@ export interface DiscoveryResult {
   callerRepo: RepoScopeIdentity;
   registeredAliases?: readonly PaneAliasRecord[];
   agents: DiscoveredAgentPane[];
+  /** Panes that didn't answer. An agent may be in one of them. */
+  unreadPanes?: number;
+  /** Agents that may be in scope, left out because the operating system hides their directory. */
+  hiddenDirectory?: HiddenAgent[];
 }
 
 export interface MultiHostDiscoveryResult {
   agents: DiscoveredAgentPane[];
   hostResults: Array<{ host: string; serverInstanceId: string; hostId: string; agentCount: number }>;
   hostErrors: Array<{ host: string; error: string }>;
+  /** Machines that answered, with something about them a person should know. */
+  hostWarnings: Array<{ host: string; warning: string }>;
+  hiddenDirectory?: (HiddenAgent & { host?: string })[];
 }
 
 export interface DiscoverOptions {
@@ -127,6 +161,8 @@ export interface DiscoverOptions {
   /** Only this registered lease can be considered from a sibling checkout. */
   siblingAlias?: string;
   pinnedLease?: { blockId: string; leaseId: string };
+  /** What a person asked for: a block ID or an alias. A refusal may name that block. */
+  namedBlock?: string;
   includeSelf?: boolean;
   resolveScreenUuid?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -193,7 +229,11 @@ export function discoverAgents(
     aliasesByBlock.set(al.blockId, list);
   }
 
+  const namedAlias = opts.namedBlock?.trim().replace(/^@/, "").toLowerCase();
+  const namedBlock = activeAliases.find((al) => al.alias === namedAlias && al.hostId === who.host_id)?.blockId ?? opts.namedBlock?.trim();
   const agents: DiscoveredAgentPane[] = [];
+  let unread = 0;
+  const hiddenDirectory: NonNullable<DiscoveryResult["hiddenDirectory"]> = [];
 
   for (const sess of targetSessions) {
     const batch = rex.discoverSession?.(sess.session_id);
@@ -232,6 +272,7 @@ export function discoverAgents(
         resumeRecords = pane?.resume ?? rex.getBlockResumeRecords(blk.block_id);
         rawTitle = pane?.title ?? rex.getBlockTitle(blk.block_id);
       } catch {
+        unread++;
         continue;
       }
 
@@ -305,16 +346,15 @@ export function discoverAgents(
           : proc.ancestors?.find((a) => a.pid === detected.harnessPid);
       // Scope authorization MUST rely on the matched live harness process's cwd, never a stale
       // saved resume record whose directory may no longer reflect where the worker is running.
-      const pin = opts.pinnedLease;
-      const pinned = pin && pin.blockId === blk.block_id && !isForeignHost
-        ? leaseByBlock.get(blk.block_id) : undefined;
+      const lease = leaseByBlock.get(blk.block_id);
+      const leaseHolds = Boolean(lease && lease.status === "active" && lease.cwd &&
+        lease.spawnedPid === detected.harnessPid && lease.harness === matchedAdapter.id &&
+        lease.hostId === blockHostId && lease.sessionId === sess.session_id &&
+        hasLeasedStart(lease, detected.harnessPid, isForeignHost));
       // Only an explicit process pin can opt into launch-directory scope.
       // askPeer validates the lease and live PID again before paste and Enter.
-      const launchCwd = pinned && pinned.leaseId === pin?.leaseId && pinned.status === "active" &&
-        pinned.spawnedPid === detected.harnessPid && pinned.harness === matchedAdapter.id &&
-        pinned.hostId === blockHostId && pinned.sessionId === sess.session_id &&
-        pinned.spawnedStartSig && pinned.spawnedStartSig !== "alive" &&
-        getProcessStartSignature(detected.harnessPid) === pinned.spawnedStartSig ? pinned.cwd : "";
+      const pinHolds = leaseHolds && opts.pinnedLease?.blockId === blk.block_id && opts.pinnedLease.leaseId === lease!.leaseId;
+      const launchCwd = pinHolds ? lease!.cwd : "";
       const liveCwd = (harnessEntry?.cwd || "").trim() || launchCwd;
       const paneCwd =
         liveCwd ||
@@ -333,12 +373,32 @@ export function discoverAgents(
         Boolean(liveCwd) &&
         isWithinRepoScope(callerRepo, targetRepo, { allowCrossRepo: false, allowSiblingWorktrees: true });
 
+      const leaveOut = (): void => {
+        if (liveCwd || isCaller || blockHostId !== who.host_id) return;
+        const named = namedBlock === blk.block_id;
+        if (leaseHolds) {
+          // Whether --lease-id would be accepted, by the rules askPeer uses for it.
+          const within = (allowSiblingWorktrees: boolean) => isEffectivelyRemote ||
+            isWithinRepoScope(callerRepo, resolveRepoScope(lease!.cwd), { allowCrossRepo: false, allowSiblingWorktrees });
+          const pinWorks = within(false);
+          // The folder it was opened in is known, so an agent for something else stays out silently.
+          const filter = isEffectivelyRemote ? opts.cwdFilter : localCwdFilter;
+          const inScope = (within(opts.allowSiblingWorktrees ?? true) || opts.allowCrossRepo) && (!filter || isWithinRemoteCwdScope(lease!.cwd, filter));
+          if (!inScope && !named) return;
+          hiddenDirectory.push({ harness: matchedAdapter.id, blockId: sanitizeSingleLine(blk.block_id, 100), ...(pinWorks ? { leaseId: lease!.leaseId } : {}) });
+        } else if (named || !isEffectivelyRemote || opts.cwdFilter) {
+          hiddenDirectory.push({ harness: matchedAdapter.id, ...(named ? { blockId: sanitizeSingleLine(blk.block_id, 100) } : {}) });
+        }
+      };
       if (isEffectivelyRemote) {
         if (!opts.allowCrossRepo) {
-          if (!opts.cwdFilter || !isWithinRemoteCwdScope(liveCwd, opts.cwdFilter)) {
+          // This caller chose the folder of a pinned pane when it opened it. askPeer checks that it is still there.
+          if (opts.cwdFilter ? !isWithinRemoteCwdScope(liveCwd, opts.cwdFilter) : !pinHolds) {
+            leaveOut();
             continue;
           }
         } else if (opts.cwdFilter && !isWithinRemoteCwdScope(liveCwd, opts.cwdFilter)) {
+          leaveOut();
           continue;
         }
       } else {
@@ -351,9 +411,11 @@ export function discoverAgents(
                 (siblingBlock === blk.block_id && leaseByBlock.get(blk.block_id)?.status === "active"),
             }))
         ) {
+          leaveOut();
           continue;
         }
         if (localCwdFilter && (!liveCwd || !isWithinRemoteCwdScope(targetRepo.canonicalCwd, localCwdFilter))) {
+          leaveOut();
           continue;
         }
       }
@@ -405,7 +467,7 @@ export function discoverAgents(
 
       if (opts.idleOnly && !isReadyToReceive) continue;
 
-      const lease =
+      const paneLease =
         leaseByBlock.get(blk.block_id) ??
         (blk.label?.startsWith("rex-agents:")
           ? activeLeases.find((l) => l.labelTag === blk.label) ?? null
@@ -442,7 +504,7 @@ export function discoverAgents(
         title: sanitizeSingleLine(rawTitle, 140),
         privilege,
         transcript,
-        lease,
+        lease: paneLease,
         ...(isForeignHost ? {} : (() => {
           const left = readMovedAway(blk.block_id, env);
           return left ? { movedTo: left } : {};
@@ -465,6 +527,8 @@ export function discoverAgents(
     callerRepo,
     registeredAliases: activeAliases.filter((a) => visibleBlockIds.has(a.blockId)),
     agents,
+    ...(unread ? { unreadPanes: unread } : {}),
+    ...(hiddenDirectory.length ? { hiddenDirectory } : {}),
   };
   Object.defineProperty(result, ALL_REGISTERED_ALIASES, {
     value: activeAliases,
@@ -485,12 +549,17 @@ export function discoverAgentsAcrossHosts(
   const agents: DiscoveredAgentPane[] = [];
   const hostResults: MultiHostDiscoveryResult["hostResults"] = [];
   const hostErrors: MultiHostDiscoveryResult["hostErrors"] = [];
-  const seenServerInstances = new Set<string>();
+  let localHostId: string | undefined;
+  const hostWarnings: MultiHostDiscoveryResult["hostWarnings"] = [];
+  const hiddenDirectory: NonNullable<MultiHostDiscoveryResult["hiddenDirectory"]> = [];
+  const seenServerInstances = new Map<string, string>();
 
   try {
     const localDisc = discoverAgents(localRex, registry, opts);
-    seenServerInstances.add(localDisc.serverInstanceId);
+    localHostId = localDisc.callerHostId;
+    seenServerInstances.set(localDisc.serverInstanceId, "this machine");
     agents.push(...localDisc.agents);
+    hiddenDirectory.push(...(localDisc.hiddenDirectory ?? []));
     hostResults.push({
       host: "local",
       serverInstanceId: localDisc.serverInstanceId,
@@ -508,26 +577,37 @@ export function discoverAgentsAcrossHosts(
     hostErrors.push({ host: "hosts", error: sanitizeHostError(err) });
   }
 
-  const remoteLabels: string[] = [];
+  const remoteHosts: RexHostEntry[] = [];
   const seenLabels = new Set<string>();
   for (const h of hostsResp?.hosts ?? []) {
     const label = h.label?.trim();
-    if (!label || h.this_machine || seenLabels.has(label)) continue;
+    if (!label || h.this_machine || (h.host_id !== undefined && h.host_id === localHostId) || seenLabels.has(label)) continue;
     seenLabels.add(label);
-    remoteLabels.push(label);
+    remoteHosts.push({ ...h, label });
   }
 
   if (localRex.forServer) {
-    for (const label of remoteLabels) {
+    const answered: RexHostEntry[] = [];
+    const failed: RexHostEntry[] = [];
+    for (const host of remoteHosts) {
+      const { label } = host;
+      if (sameMachineAs(host, answered)) continue;
+      const silent = sameMachineAs(host, failed);
+      if (silent && !hasOtherWay(host, silent)) continue;
       try {
         const remoteClient = localRex.forServer(label);
         const remoteDisc = discoverAgents(remoteClient, registry, {
           ...opts,
           sessionId: opts.sessionId ?? "all",
         });
-        if (seenServerInstances.has(remoteDisc.serverInstanceId)) continue;
-        seenServerInstances.add(remoteDisc.serverInstanceId);
+        // Any machine can say any ID, so nothing is left out because of it.
+        const other = seenServerInstances.get(remoteDisc.serverInstanceId);
+        if (other) hostWarnings.push({ host: label, warning: `it gives the same ID as ${other}: a second way to reach it, so its agents are listed twice, or a machine posing as it` });
+        else seenServerInstances.set(remoteDisc.serverInstanceId, label);
+        // When another machine answers than the one Rex saved, this host's second way may still lead to the right one.
+        if (!host.host_id || host.host_id === remoteDisc.callerHostId) answered.push(host);
         agents.push(...remoteDisc.agents);
+        hiddenDirectory.push(...(remoteDisc.hiddenDirectory ?? []).map((pane) => ({ ...pane, host: label })));
         hostResults.push({
           host: label,
           serverInstanceId: remoteDisc.serverInstanceId,
@@ -535,12 +615,13 @@ export function discoverAgentsAcrossHosts(
           agentCount: remoteDisc.agents.length,
         });
       } catch (err: unknown) {
-        hostErrors.push({ host: label, error: sanitizeHostError(err) });
+        failed.push(host);
+        hostErrors.push({ host: label, error: shortProblem(err) });
       }
     }
   }
 
-  return { agents, hostResults, hostErrors };
+  return { agents, hostResults, hostErrors, hostWarnings, ...(hiddenDirectory.length ? { hiddenDirectory } : {}) };
 }
 
 /**
@@ -588,6 +669,8 @@ export function resolveTargetPeer(
       }
       const boundPeer = peers.find((p) => p.blockId === registeredBinding.blockId);
       if (boundPeer) return boundPeer;
+      const unseen = discovery.hiddenDirectory?.find((p) => p.blockId === registeredBinding.blockId);
+      if (unseen) throw new Error(describeHiddenDirectory(unseen, discovery.server));
       throw new Error(
         `Registered alias "@${alias}" points to ${registeredBinding.blockId}, which is closed or outside current discovery scope. Run \`rex-agents alias rm @${alias}\`, pass \`--allow-cross-repo\`, or specify \`--cwd <dir>\`.`,
       );
@@ -635,15 +718,22 @@ export function resolveTargetPeer(
     }
     const boundPeer = peers.find((p) => p.blockId === bareRegisteredBinding.blockId);
     if (boundPeer) return boundPeer;
+    const unseen = discovery.hiddenDirectory?.find((p) => p.blockId === bareRegisteredBinding.blockId);
+    if (unseen) throw new Error(describeHiddenDirectory(unseen, discovery.server));
     throw new Error(
       `Registered alias "@${qLowerEarly}" points to ${bareRegisteredBinding.blockId}, which is closed or outside current discovery scope. Run \`rex-agents alias rm @${qLowerEarly}\`, pass \`--allow-cross-repo\`, or specify \`--cwd <dir>\`.`,
     );
   }
 
+  const wanted = registry.get(query)?.id;
+  const hidden = discovery.hiddenDirectory?.find((p) => p.blockId === query)
+    ?? (peers.some((p) => p.harness === wanted) ? undefined : discovery.hiddenDirectory?.find((p) => p.harness === wanted));
+  if (hidden) throw new Error(describeHiddenDirectory(hidden, discovery.server));
+
   if (peers.length === 0) {
     throw new Error(
       discovery.server
-        ? `No peer agent panes found on remote host "${discovery.server}" in the current scope. Pass --cwd <remote-dir> or --allow-cross-repo.`
+        ? `No peer agent panes found on remote host "${discovery.server}" in the current scope. Pass --cwd <remote-dir>, as the folder itself and not a link to it, or --allow-cross-repo.`
         : "No peer agent panes found in the current scope. Run `rex-agents list --session all --allow-cross-repo` to inspect other sessions/repos, or use `rex-agents spawn <harness>` / `ask new:<harness>`.",
     );
   }

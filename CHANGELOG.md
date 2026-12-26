@@ -39,33 +39,62 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 - Remove a pane's account record when the pane is closed. Read a forked Claude pane as its own conversation, not the one it was copied from.
 - Tell agents in the bundled skill when to use `--account`, what to do when their account is running out, and that they never sign in, adopt or allow a take-over on their own.
 - Read a peer's conversation from the folder that peer itself uses, also when the caller's shell is on another account (Linux; leased peers everywhere).
+
+## 0.6.0 - 2026-12-25
+
+### Added
+
+- `rex-agents hosts` asks every machine Rex knows, at the same time, what it is for, what is free there and how many agents work or wait there. `rex-agents hosts NAME` looks closely at one: tools, sign-ins by name, what is left of each plan, whether both machines use the same login and whether this project is there. It changes nothing there, opens no window, and gives no machine new access. MCP clients get the same from `list_hosts` with `look` or `name`.
+- `rex-agents hosts describe "TEXT"` says what a machine is for. The others show it.
+- Help lists the names of your machines, from memory, and `rex-agents manual hosts` says how to work on another one.
+- A misspelt `--host` name suggests the right one and lists the names there are.
+- `spawn` and `ask new:` with `--host` find where the harness is installed on that machine. `REX_AGENTS_REMOTE_BIN_*` still decides when it is set.
+- `--lease-id` also works with `--host`, for another question to a pane you opened on another machine.
+- Show a safe session ID on headless ask and fanout failures when the provider supplies one.
+- Accept the advertised `spawn -s ID` shortcut and reject it with a split.
+- Add replayable terminal walkthroughs and a local Rex gate with six concurrent requests to one peer.
+- Add `adapters --check FILE`, SDK `checkAdapterFile` and a working example with headless and live Rex tests. Support one-shot tools with `interactiveTui: false`. Reject unknown manifest fields, invalid flag arrays, name collisions and malformed JSON replies. Binary overrides require an absolute file path.
+- Let an existing local peer consult another pane with an explicit depth budget and a parent request ID. Support process-pinned local asks when the operating system hides a leased process’s working directory.
+- Collect request-marked advisory replies when no private transcript is mapped. Recognize OpenCode’s editor and collapsed paste, plus Aider’s repeated prompt and startup dialog. Refuse unknown editors.
+- Add editor parsing and request correlation to the adapter SDK, model and effort options to JSON manifests, and reasoning effort to Aider. Preserve session IDs and secondary transcript paths across waits.
+
+### Changed and fixed
+
+- Give a new Codex on Linux its first question. Linux hides the folder Codex works in, so `spawn`, `ask new:codex` and `fanout` in panes opened it and then said "No peer agent matched", on the same machine and on another one.
+- Deliver short questions to Codex. Drawn as text, they often couldn't be verified and Enter was withheld. Every request to Codex is now long enough for Codex to fold it into one item with its exact length. A line in the request says why.
+- Verify that item also with a status line of several rows, and refuse text below it that wasn't there before.
+- Recognise the empty editor of Codex 0.180, which moves dots around it. By chance a question failed with "Cannot verify a ready editor".
+- Wait until a new agent has drawn its editor before asking. When the first question of `spawn` or `ask new:` fails, say that the pane is still open and how to close it.
+- Read all panes of a session at once in every session, not only in the default one. On another machine with 23 panes that took 18 seconds before each question, and takes one now.
+- Refuse a launch with a question from an agent that may not ask others before a pane opens. The pane stayed open.
+- Follow a link in `--cwd` on another machine to the real folder, and refuse a missing folder before anything opens.
+- Find the answer of Antigravity on another machine. It hides the end marker that was used.
+- Say which agents `list` leaves out because their folder can't be seen, and why an ask to one is refused.
+- Say how a program ended in words, not as `[object Object]`.
+- Read the machine list of Rex 1.0, which wraps each entry. `hosts` showed every machine as "(unnamed)", and `list --host all` visited none of them.
+- `list` no longer suggests options that were already given, and shows one readable line for a machine that doesn't answer.
 - Reduce lock contention when several callers wait to ask the same pane. Only a locked queue check can grant permission to send.
 - Report a headless delivery failure when a worker exits successfully with part of the prompt still queued.
 - Honor `register-session -c DIR` when a harness hook specifies its working directory.
 - Verify wide Codex paste chips with model footers such as `o3 default`.
 - Separate leading Markdown quotes from named Aider editors while preserving ambiguous drafts.
-- Show a safe session ID on headless ask and fanout failures when the provider supplies one.
 - Match repeated @ prefixes consistently when a registered alias targets a leased sibling worktree.
 - Require exact Pi control flags for scoped output. Exclude subagents once when explicit restrictions overlap.
-- Accept the advertised `spawn -s ID` shortcut and reject it with a split.
 - Reject blank launch options consistently and name the conflicting permissions in the error.
 - Verify Homebrew updates on the same branch the tap clone selected, including taps whose default branch has changed.
-
 - Restore the default depth of one for an empty `REX_AGENTS_MAX_DEPTH`. Explicit zero and invalid numeric limits remain errors.
 - Keep nested consultations in the original recipient’s repository, including after a directory change.
 - Keep approval and busy indicators visible to the OpenCode delivery check on tall terminals.
 - Recover an earlier marked answer with `wait` even if a later turn is running or waiting for approval.
-
 - Reject empty questions before starting a worker. Check linked adapter manifests by file identity and wrap terminal help at the available width.
-- Add replayable terminal walkthroughs and a local Rex gate with six concurrent requests to one peer.
-
-- Add `adapters --check FILE`, SDK `checkAdapterFile` and a working example with headless and live Rex tests. Support one-shot tools with `interactiveTui: false`. Reject unknown manifest fields, invalid flag arrays, name collisions and malformed JSON replies. Binary overrides require an absolute file path.
 - Exclude nested HERDR panes, check the foreground PID for marked screen replies and persist queue timeouts. Release the delivery queue if initial request storage fails.
-
-- Let an existing local peer consult another pane with an explicit depth budget and a parent request ID. Support process-pinned local asks when the operating system hides a leased process’s working directory.
 - Group discovery reads through Rex Lua and wake waiting callers on native status events. Older Rex clients retain individual reads and polling.
-- Collect request-marked advisory replies when no private transcript is mapped. Recognize OpenCode’s editor and collapsed paste, plus Aider’s repeated prompt and startup dialog. Refuse unknown editors.
-- Add editor parsing and request correlation to the adapter SDK, model and effort options to JSON manifests, and reasoning effort to Aider. Preserve session IDs and secondary transcript paths across waits.
+
+### Upgrade notes
+
+- The other machines need 0.6.0 too before `hosts` can say more about them than system, processor, memory, disk and graphics card.
+- In `list --host all --json`, `hostErrors` quotes what Rex said, and `hostWarnings` is new. A machine that gives the ID of another is listed with a warning. It was left out before.
+- Empty questions, unknown fields in adapter manifests and blank launch options are now refused before anything starts.
 
 ## 0.5.0 - 2026-12-19
 

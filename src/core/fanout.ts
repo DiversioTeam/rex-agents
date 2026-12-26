@@ -6,11 +6,12 @@ import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "../adapters/types.js";
 import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { safeRealpath } from "../security/policy.js";
-import { askPeer } from "./ask.js";
+import { askPeer, assertMayAsk } from "./ask.js";
 import {
   assertWithinLaunchScope,
   checkedWriteDir,
   closeLeasedPanes,
+  firstQuestionScope,
   formatSanitizedError,
   openPeerPaneInRex,
   runHeadlessPeer,
@@ -241,6 +242,7 @@ export async function fanoutPeers(
     };
   }
 
+  assertMayAsk(env);
   const launchAdvisory = permissionProfile === "default" && opts.harnesses.length >= 2
     ? "Interactive write-capable fanout may pause on a permission prompt. Inspect the panes for pending requests."
     : undefined;
@@ -310,6 +312,7 @@ export async function fanoutPeers(
         ephemeral: !opts.keepPanes,
         focus: false,
         allowCrossRepo: opts.allowCrossRepo,
+        willAsk: true,
         env,
       };
       const opened = await openPeerPaneInRex(rex, registry, spawnOpts);
@@ -386,15 +389,9 @@ export async function fanoutPeers(
       emitProgress(`${sp.harness} ready (${sp.blockId}); sending prompt`);
       try {
         const askRes = await askPeer(rex, registry, {
-          target: sp.blockId,
+          // Without --cwd the caller's repository is the scope, as for a single launch.
+          ...firstQuestionScope({ ...sp, askedCwd: isEffectivelyRemote || opts.cwd?.trim() ? sp.askedCwd : undefined }),
           prompt: opts.prompt,
-          cwdFilter: isEffectivelyRemote
-            ? targetCwd !== "."
-              ? targetCwd
-              : sp.cwd || targetCwd
-            : opts.cwd?.trim()
-              ? targetCwd
-              : undefined,
           readOnly: permissionProfile === "read-only",
           subagents,
           allowCrossRepo: opts.allowCrossRepo,

@@ -57,6 +57,7 @@ export const agyAdapter: HarnessAdapter = {
     headlessExec: true,
     structuredTranscript: "dual_jsonl",
     osc7501Support: "native",
+    hidesHtmlComments: true,
     sameCwdDisambiguation: "exact",
     enforcesReadOnlyFlags: true,
     enforcesSubagentFlags: false,

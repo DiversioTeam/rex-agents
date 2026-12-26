@@ -9,6 +9,7 @@ The CLI owns text, JSON and exit status. Rex owns the terminal, and each harness
 | F003 | Set up, inspect or remove skills in core/setup.ts | Missing, installed, shared, foreign, dry run | scripts/check-constraints.sh installation rehearsal, manual setup review |
 | F004 | Diagnose a server with doctor in core/setup.ts and rex/client.ts | Missing binary, offline, denied, unsupported input, healthy, selected host | rex-delivery |
 | F005 | List hosts and discover panes in core/discovery.ts | Zero, one or many, self, idle, busy, blocked, unreachable, foreign, ambiguous | orchestration, mcp-aliases-hosts |
+| F028 | Look at the machines with hosts in core/hosts.ts, core/machine.ts, core/plan-usage.ts and core/host-text.ts | Up, limited, away, seen before, never seen, older or newer rex-agents, none there, two labels for one machine, hostile answer, unknown name | hosts |
 | F006 | Name and resolve targets with alias in rex/state.ts and core/discovery.ts | Set, list, remove, conflicting name, stale, wrong scope, other server | mcp-aliases-hosts |
 | F007 | Spawn a window or split in core/spawn.ts | Booting, ready, timeout, exited, approval, trust, read-only, default, explicit dangerous | orchestration, adapters, mcp-aliases-hosts |
 | F008 | Peek at turns in core/peek.ts | Pending first turn, one or many turns, search, missing transcript, redacted, screen fallback | orchestration, mcp-aliases-hosts |
