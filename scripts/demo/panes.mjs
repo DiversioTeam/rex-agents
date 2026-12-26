@@ -101,24 +101,28 @@ const ACTIVE = ESC + "[38;2;103;219;213m";
 const TITLE = ESC + "[1;38;2;240;246;255m";
 const DIM = ESC + "[38;2;140;155;178m";
 
+/** One pane in its box: its name on the top edge, `rows + 2` rows of `cols + 2` columns. */
+function box(pane, hide) {
+  const edge = pane.active ? ACTIVE : BORDER;
+  const name = ` ${pane.title} `;
+  const note = pane.note ? ` ${pane.note} ` : "";
+  const rest = Math.max(0, pane.cols - 2 - [...name].length - [...note].length);
+  const out = [`${edge}╭─${RESET}${pane.active ? TITLE : DIM}${name}${RESET}${edge}${"─".repeat(rest)}${RESET}${DIM}${note}${RESET}${edge}─╮${RESET}`];
+  for (let r = 0; r < pane.rows; r++) out.push(`${edge}│${RESET}${fit(pane.lines[r] ?? "", pane.cols, hide)}${edge}│${RESET}`);
+  out.push(`${edge}╰${"─".repeat(pane.cols)}╯${RESET}`);
+  return out;
+}
+
 /**
- * One frame: the panes in a row, each in a box with its name on the top edge, and the caption rows under them.
- * `panes` is [{ title, note, cols, rows, lines, active }]; every box is `cols + 2` wide and `rows + 2` high.
+ * One frame: columns side by side, the caption rows under them. A column is one pane or several, one above
+ * the other. A pane is { title, note, cols, rows, lines, active }.
  */
-export function frame(panes, captions = [], hide = []) {
+export function frame(columns, captions = [], hide = []) {
+  const drawn = columns.map((column) => [column].flat().flatMap((pane) => box(pane, hide)));
+  const wide = columns.map((column) => [column].flat()[0].cols + 2);
+  const height = Math.max(...drawn.map((rows) => rows.length));
   const out = [];
-  const edge = (pane) => (pane.active ? ACTIVE : BORDER);
-  out.push(panes.map((pane) => {
-    const name = ` ${pane.title} `;
-    const note = pane.note ? ` ${pane.note} ` : "";
-    const rest = Math.max(0, pane.cols - 2 - name.length - note.length);
-    return `${edge(pane)}╭─${RESET}${pane.active ? TITLE : DIM}${name}${RESET}${edge(pane)}${"─".repeat(rest)}${RESET}${DIM}${note}${RESET}${edge(pane)}─╮${RESET}`;
-  }).join(" "));
-  const height = Math.max(...panes.map((pane) => pane.rows));
-  for (let r = 0; r < height; r++) {
-    out.push(panes.map((pane) => `${edge(pane)}│${RESET}${r < pane.rows ? fit(pane.lines[r] ?? "", pane.cols, hide) : " ".repeat(pane.cols)}${edge(pane)}│${RESET}`).join(" "));
-  }
-  out.push(panes.map((pane) => `${edge(pane)}╰${"─".repeat(pane.cols)}╯${RESET}`).join(" "));
+  for (let r = 0; r < height; r++) out.push(drawn.map((rows, c) => rows[r] ?? " ".repeat(wide[c])).join(" "));
   for (const caption of captions) out.push(caption);
   return out;
 }

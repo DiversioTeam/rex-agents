@@ -6,6 +6,7 @@ import { accessSync, chmodSync, constants, cpSync, existsSync, mkdirSync, mkdtem
 import { homedir, hostname, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 const SECRET = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL/;
 const FOLDERS = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"];
@@ -21,8 +22,7 @@ function texts(value, field = "", out = []) {
  * Opens the stage. `fixture` is a folder under `examples/`. Returns what a clip needs: the session, how to
  * start an agent, how to type and read, and `close()`, which must run whatever happens.
  */
-export async function openStage({ fixture, root = resolve("."), cli = resolve("dist/src/cli.js") }) {
-  const real = homedir();
+export async function openStage(options) {
   // Agents print whole paths, so the invented home is nowhere under the real one: `/tmp/ada-…`, a folder only
   // this user can open, gone when the stage closes.
   let tmp = tmpdir();
@@ -33,6 +33,20 @@ export async function openStage({ fixture, root = resolve("."), cli = resolve("d
     // No plain /tmp here: the system's own folder for temporary files.
   }
   const base = mkdtempSync(join(tmp, "ada-"));
+  try {
+    return await build(base, options);
+  } catch (error) {
+    // A stage that did not open leaves nothing: the copied sign-ins go, and the session's one pane ends
+    // when the file it waits on does.
+    rmSync(base, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+const HERE = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+async function build(base, { fixture, root = HERE, cli = join(HERE, "dist", "src", "cli.js") }) {
+  const real = homedir();
   const home = base;
   const bin = join(base, ".bin");
   const repo = join(home, fixture);
@@ -74,6 +88,8 @@ export async function openStage({ fixture, root = resolve("."), cli = resolve("d
   git("commit", "-q", "-m", fixture);
   // The invented folder is this recording's own, so both tools are told it is trusted, as a person would answer.
   writeFileSync(join(home, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, theme: "dark",
+    // A second start of Claude Code offers its automatic mode. Answered here as "no, keep asking me".
+    hasSeenAutoDefaultNudge: true,
     projects: { [repo]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, projectOnboardingSeenCount: 3 } } }));
   writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ spinnerTipsEnabled: false, permissions: { defaultMode: "default", allow: ["Bash(rex-agents:*)", "Bash(node --test:*)", "Bash(npm test:*)"] } }));
   writeFileSync(join(home, ".codex", "config.toml"), `model_reasoning_effort = "low"\n\n[projects."${repo}"]\ntrust_level = "trusted"\n`);
@@ -87,9 +103,15 @@ export async function openStage({ fixture, root = resolve("."), cli = resolve("d
   // with `rex-agents` and `node` where its own shell finds them, and with this stage's names for panes.
   const tools = `${bin}:${dirname(process.execPath)}`;
   const state = join(base, ".state");
+  // Whatever the Rex server was started with, nothing that is named like a secret reaches a pane.
+  const bare = `for v in $(env | sed -n 's/^\\([A-Za-z_][A-Za-z0-9_]*\\)=.*/\\1/p' | grep -E 'KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL'); do unset "$v"; done`;
+  const own = `export HOME=${home} PATH=${tools}:$PATH REX_AGENTS_STATE_DIR=${state} XDG_CONFIG_HOME=${join(home, ".config")} XDG_DATA_HOME=${join(home, ".local", "share")}`;
   for (const tool of ["claude", "codex"]) {
-    shim(tool, `HOME=${home} PATH=${tools}:$PATH REX_AGENTS_STATE_DIR=${state} XDG_CONFIG_HOME=${join(home, ".config")} XDG_DATA_HOME=${join(home, ".local", "share")} exec ${which(tool)} "$@"`);
+    // No grey guess at what the person types next: on film it reads as something they typed.
+    shim(tool, `${bare}\n${own} CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false\nexec ${which(tool)} "$@"`);
   }
+  // A person's own terminal in the project: a short prompt, no history, nothing of this machine's setup.
+  shim("demo-shell", `${bare}\n${own}\ncd ${repo}\nPS1='\\[\\033[38;2;103;219;213m\\]${fixture}\\[\\033[0m\\] $ ' HISTFILE= exec /bin/bash --norc --noprofile -i`);
   Object.assign(env, { HOME: home, PATH: `${bin}:${env.PATH}`, REX_AGENTS_STATE_DIR: state,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_DATA_HOME: join(home, ".local", "share"), REX_BLOCK: "" });
 
@@ -150,6 +172,11 @@ export async function openStage({ fixture, root = resolve("."), cli = resolve("d
       stage.key(block, "enter");
       await delay(2500);
       await stage.quiet(block);
+    },
+    /** A person's terminal in the project, in a pane of its own. */
+    shell() {
+      const made = JSON.parse(run("rex", ["split", "-s", sid, "-b", env.REX_BLOCK, "--shell=none", "--focus=false", "--json", "--", join(bin, "demo-shell")]));
+      return { block: made.block_ids[0] };
     },
     /** Starts a real agent in a pane of its own and answers the question about trusting this invented folder. */
     async agent(harness, alias, options = []) {

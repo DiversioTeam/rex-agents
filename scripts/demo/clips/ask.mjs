@@ -16,6 +16,10 @@ export async function record(stage) {
   // Before the camera runs, as earlier in the day: the reviewer has read the code, and the person has seen
   // the test fail. Each tool's greeting, which names the plan it is on, has scrolled away by then.
   await stage.said(reviewer.block, "Read src/charge.js and docs/provider-notes.md. I will ask about the retry later. Say only: Ready.");
+  // Codex says at its foot that it was started with an option. Read and put away, as a person would.
+  stage.key(reviewer.block, "f2");
+  await stage.quiet(reviewer.block);
+  stage.key(reviewer.block, "escape");
   await stage.said(dev.block, "Show me the retry loop in src/charge.js, nothing else.");
   await stage.said(dev.block, "Run the tests and tell me in two lines what fails.");
   if (/Claude Code v\d/.test(stage.capture(dev.block, "text").split("\n").slice(-film.rows).join("\n"))) throw new Error("Claude Code's greeting is still on screen. Give it one more thing to say before the camera runs.");

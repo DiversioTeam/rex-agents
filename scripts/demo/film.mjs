@@ -18,11 +18,39 @@ export const IDS = [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 export const NEVER = [/[\w.+-]+@(?!example\.com\b)[\w-]+\.[a-z]{2,}/i, /\/(home|Users)\/[^\s/]+/, /\b(sk|pk|ghp|gho|xox[a-z])[-_][A-Za-z0-9_-]{12,}/];
 
 export class Film {
-  /** `panes` is [{ block, title, note }]. Every pane is `cols` wide and `rows` high. `steps` is the row of steps. */
+  /**
+   * `panes` is a row of columns, each `cols` wide: one pane { block, title, note }, or several in a list, one
+   * above the other, sharing the column's `rows`. A pane without a block is an empty place, until `show` puts
+   * one there. `steps` is the row of steps under the picture.
+   */
   constructor(stage, { panes, cols = 46, rows = 20, steps = [], perSecond = 8, idle = 1.2 }) {
-    Object.assign(this, { stage, panes, cols, rows, steps, perSecond, step: 0, active: 0, running: false, texts: [] });
-    this.cast = new Cast(panes.length * (cols + 2) + panes.length - 1, rows + 4, { idle });
-    for (const pane of panes) stage.resize(pane.block, cols, rows);
+    const columns = panes.map((column) => [column].flat());
+    Object.assign(this, { stage, columns, panes: columns.flat(), cols, rows, steps, perSecond, step: 0, active: 0, running: false, texts: [] });
+    for (const column of columns) {
+      // Every box has a top and a bottom edge of its own.
+      const each = Math.floor((rows + 2 - 2 * column.length) / column.length);
+      column.forEach((pane, i) => Object.assign(pane, { cols, rows: i === 0 ? rows + 2 - 2 * column.length - each * (column.length - 1) : each }));
+    }
+    this.cast = new Cast(columns.length * (cols + 2) + columns.length - 1, rows + 4, { idle });
+    for (const pane of this.panes) if (pane.block) stage.resize(pane.block, pane.cols, pane.rows);
+  }
+
+  /** Puts a pane in place `i`, or with no block empties the place. */
+  show(i, block, more = {}) {
+    Object.assign(this.panes[i], { block, ...more });
+    if (block) this.stage.resize(block, this.panes[i].cols, this.panes[i].rows);
+  }
+
+  /** What place `i` shows, or nothing when its pane has closed. */
+  look(pane) {
+    if (!pane.block) return [];
+    try {
+      return screen(this.stage.capture(pane.block), pane.rows);
+    } catch {
+      // The pane closed between two looks. Its place is empty from here on.
+      Object.assign(pane, { block: null, note: pane.after ?? pane.note });
+      return [];
+    }
   }
 
   caption() {
@@ -32,8 +60,7 @@ export class Film {
 
   /** One look at every pane, and one frame if anything changed. */
   snap() {
-    const drawn = this.panes.map((pane, i) => ({ ...pane, cols: this.cols, rows: this.rows, active: i === this.active,
-      lines: screen(this.stage.capture(pane.block), this.rows) }));
+    const drawn = this.columns.map((column) => column.map((pane) => ({ ...pane, lines: this.look(pane), active: this.panes.indexOf(pane) === this.active })));
     const rows = frame(drawn, this.caption(), IDS);
     const said = rows.map(plain).join("\n");
     for (const [word, what] of this.stage.never) {
@@ -42,7 +69,7 @@ export class Film {
       throw new Error(`A frame holds ${what}, in row ${row + 1}. Nothing was written.`);
     }
     for (const pattern of NEVER) if (pattern.test(said)) throw new Error(`A frame holds what a clip never shows (${pattern.source}). Nothing was written.`);
-    this.texts = drawn.map((pane) => pane.lines.map(plain).join("\n"));
+    this.texts = drawn.flat().map((pane) => pane.lines.map(plain).join("\n"));
     this.cast.add(rows);
   }
 
