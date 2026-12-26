@@ -1,5 +1,15 @@
 # Issue verification
 
+## Now (2026-12-26)
+
+- **Released:** 0.7.0 with accounts (names for sign-ins, sharing, the move, the self-move). npm, GitHub and the Homebrew tap have it.
+- **Merged after it:** #42 (the ten faults listed in #40), #43 (#37), #45 (#34, #44).
+- **Open:** #46, a long `--then` text that was left unsent in Claude Code's box, and the pull request with the new [README recordings](gates.md#readme-recordings), which needs #46 for its `move` clip.
+- **Next:** merge both, then release 0.7.1 by [the runbook](../runbooks/release.md). The tap is updated by hand: the release workflow has no token for it.
+- **Left in #40:** three ideas, not faults (what is left of each plan in `account options`, a check at the end of a turn, an order of accounts per project), and `HOSTS-19`, which failed once more on Ubuntu with Node 22 on 2026-12-26 and passed on a rerun.
+
+The sections below are the record of how each piece of work went. The one on accounts was written before 0.7.0 was released.
+
 ## Done
 
 [Peer conversations](https://github.com/DiversioTeam/rex-agents/pull/31) merged in 9f05d92. Its final snapshot was `20261225T024517Z-72af735c`. See the [feature inventory](FEATURES.md) for the follow-up scenarios.
@@ -12,7 +22,7 @@ The [three passes](FINDINGS.md) cover #22, #25, #26, #27 and #32, including the 
 
 After any change, run the [gate](gates.md), and verify the reviewed commit before merging. Keep the live and simulated results separate.
 
-## Accounts (branch `accounts`, not pushed)
+## Accounts (released in 0.7.0)
 
 Read "Accounts" and "Sharing, the move and the self-move" in [findings](FINDINGS.md) first. On 2026-12-26 the head is the commit the merge of the released 0.6.0 into this branch; 375 tests pass, also without Rex on the path and with temporary folders reached through a link. This work is the release after 0.6.0 (2 skipped as on main). Run the gate (`local-ci run --no-github`) before anything else.
 

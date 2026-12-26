@@ -61,10 +61,80 @@ The offline suite covers routing for every pair of built-in IDs, including two i
 
 ## README recordings
 
-Run `pnpm build` first. You need Rex, asciinema 3, agg, jq, Bash and DejaVu Sans Mono. Run from the project root. Each command replaces its own recordings in `docs/assets`.
+The README shows four clips: `ask`, `fanout`, `move` and `accounts`. Each is a `.cast` (the frames as text) and the `.gif` made from it, in `docs/assets`. The first three run real Claude Code and real Codex. The fourth runs no agent.
 
-- `node scripts/record-demos.mjs` creates a private Rex session, a temporary config and the demo alias. It exercises the compiled CLI, collects three answers, closes the lease and checks a headless launch. Then it records the two account clips.
-- `node scripts/record-demos.mjs --accounts` records only the four account clips (accounts, sharing, takeover, wrong sign-in). They need no Rex session: the script makes a home folder with two invented accounts, names them with the compiled CLI and shows the real output. A refusal is shown from stderr, folded to the frame. No sign-in of the machine is read.
-- `node scripts/record-demos.mjs --providers` separately spends one real headless request on each of Claude and Codex. Only run with authorized provider accounts and supported high-effort models. This example expects each to answer 429.
+### What a clip is
 
-The recorder displays scripted commands and captures their real filtered stdout. Progress and diagnostics stay out of the clips. It retains output events only, discards machine metadata and caps pauses at 1.2 seconds. Replay each cast with `asciinema play docs/assets/conversation.cast` or substitute `resume`, `adapter`, `fanout`, `accounts` or `wrong-sign-in`. Review the GIFs before committing. Run `node --test dist/tests/docs.test.js` after building to exercise the guardrails.
+A clip is not a screen recording. The recorder reads each pane's screen from Rex several times a second, draws the panes side by side in boxes with a row of steps under them, and writes those frames into the cast itself. So what is in the file is exactly what was drawn, and it can be checked as text before any picture exists.
+
+- **Real agents, invented surroundings.** The agents run in a private Rex session with an invented home folder and [an invented project](../../examples/payments-api). They see none of your settings, skills or conversations. They do use your sign-ins: copies, kept in a folder only you can open (the system's own folder for your user, such as `/run/user/…`), compared with the originals afterwards and removed when the stage closes, also when a take fails.
+- **Only the person's words are fixed.** Each clip script in `scripts/demo/clips/` holds the sentence the person types (`says`), the few lines the project's `CLAUDE.md` says about `rex-agents` (`notes`, also shown in the README), and what to wait for. What the agents answer is theirs.
+- **Nothing private is drawn.** IDs, addresses and request numbers are drawn as `…`. A frame that still holds this machine's name, your user name, your home folder, any word of a copied sign-in, an address, a key or a pane's number stops the take, and nothing is written.
+- **The invented home is a quiet one.** Claude Code's tips, its guesses at what you type next and its companion are turned off, the first-run questions are answered, and the project is trusted. Its pause sign is drawn as `‖`, because the GIF's font has only a picture for it.
+- **A few things are left out on purpose**, each a remark by a tool about how it was started or where it runs, not about the work: Codex's count of start-up warnings; the note and the row of periods with which `rex-agents` pads a short question; the letter from its makers that a fresh Claude Code pane announces; and, in `move`, the new tab's greeting, Claude Code's question about copying the conversation (which names the account, and which `rex-agents` answers) and its notice that it cannot use earlier thinking in another organization. The README says the last in words. Each is a named pattern in `film.mjs` or in the clip, with a comment that says why.
+
+### Record
+
+You need Rex, [agg](https://github.com/asciinema/agg) and the DejaVu Sans Mono font, and Claude Code and Codex signed in. Run from the project root, on Linux: the recorder copies Claude Code's sign-in as a file, and on a Mac Claude Code keeps it in the Keychain, where there is no file to copy.
+
+```sh
+pnpm install
+pnpm build
+node scripts/demo/record.mjs ask
+node scripts/demo/record.mjs fanout
+node scripts/demo/record.mjs accounts      # no agent runs; invented sign-ins
+# A move needs two Claude sign-ins: the one the clip starts on ("work") and the one it moves to ("personal").
+node scripts/demo/record.mjs move --first-claude WORK_FOLDER --second-claude PERSONAL_FOLDER
+```
+
+Each command replaces its own two files in `docs/assets` (`--out DIR` writes elsewhere). A take costs a few short prompts on each account and takes two to four minutes. A take that goes wrong says why, shows the pane it was waiting on, and writes nothing.
+
+A take that is stopped because of a private word says what kind of word it was and where it came from, never the word. Do not add it to a list of exceptions. Find out what drew it: usually a tool's own notice about the account, which belongs with the things left out, as a named pattern with its reason. Then take it again.
+
+Before `move`, make the two folders. Each holds a copy of one Claude Code sign-in: `.credentials.json` and `.claude.json`. For the sign-in in the usual place they are `~/.claude/.credentials.json` and `~/.claude.json`. For a named account both are in the folder that `rex-agents account list` shows for it. Leave out `--first-claude` to start on your usual sign-in. Keep the folders somewhere only you can read, never in a repository, and delete them when you are done.
+
+A second sign-in is made the way the tool itself makes one: `rex-agents account add personal`, sign in once in the folder it names (`CLAUDE_CONFIG_DIR=FOLDER claude`, then `/login`), and `rex-agents account adopt personal`. Your usual sign-in is not touched. That folder holds both files, so it can be given to the recorder as it is.
+
+A copied sign-in that renews first signs the original out, so the recorder refuses a sign-in that renews within 45 minutes. Start Claude Code once on that account (`CLAUDE_CONFIG_DIR=FOLDER claude` for a named one), which renews it, copy the two files again if you work from copies, then record. Which of the two accounts has more of its plan left does not matter: when little is left Claude Code says so with a number, and that number is drawn as `…`.
+
+### Check
+
+1. **Watch each GIF to the end, at the README's width and at a phone's.** Every step lights in its turn and stays long enough to read, and the last picture stands four seconds. Ask: could somebody who has never seen the tool say what happened?
+2. **Look at stills** when something looks off, or to show a clip to a reviewer: `node scripts/demo/stills.mjs docs/assets/ask.cast 2 8 99 --out DIR` writes the picture at each of those seconds (99 is the end) as a GIF of one frame, and the same frames as plain text. `asciinema play docs/assets/ask.cast` replays a clip in a terminal.
+3. **Run the test.** `node --test dist/tests/docs.test.js` (after `pnpm build`). `DOC-1` reads every cast: whole frames of one size, 97 columns wide, 10 to 35 seconds, output only, nothing that names a person, a machine or a pane, and every `rex-agents` command in it one this version has, with flags it takes. It checks that each GIF is as wide as the README shows it and under 1 MB, that the README links every file, and that the `CLAUDE.md` lines in the README are the ones the clips used. The same test proves it bites: eleven wrong frames, each refused.
+
+### Change a clip
+
+A clip script is short: open the agents, say what was said earlier in the day (before the camera runs, so each tool's greeting has scrolled away), start the film, type, wait for what should happen, stop. `scripts/demo/stage.mjs` builds the private stage, `film.mjs` reads the panes and guards the frames, `panes.mjs` draws them and `cast.mjs` writes the file.
+
+What a clip script uses:
+
+| On the stage | |
+| --- | --- |
+| `stage.agent(harness, alias, options)` | starts a real agent in a pane |
+| `stage.shell()` | a person's terminal in the project |
+| `stage.said(block, text)` | something said before the camera runs: typed, sent and answered |
+| `stage.type(block, text)`, `stage.key(block, key)` | types as a person does; presses a key |
+
+| On the film | |
+| --- | --- |
+| `new Film(stage, { panes, steps, cols, rows })` | the panes (a list in a column is stacked) and the words of the steps |
+| `film.at(step, pane)` | lights a step and a pane's border |
+| `film.until(pane, test)` | waits until the pane's text passes the test, and stops the take with the pane's screen if it never does |
+| `film.rest(seconds)`, `film.linger(seconds)` | lets the picture stand; gives the picture that is on now more time |
+| `film.show(place, block, { title, note })` | puts a pane that opened later into an empty place |
+| a pane's `skip`, the film's `dots` | a notice that is not drawn; a number that is drawn as `…` |
+| a pane's `after`, `tall` | its note once it has closed; the rows it really has when its place shows fewer (the place is a window on its last rows, and the whole answer is there to keep when it closes) |
+
+A new clip also needs its section in the README, its name in `DOC-1`'s list in `tests/docs.test.ts`, and a look by somebody who has not seen it.
+
+When a take goes wrong and the pane it shows does not say why, `DEMO_KEEP=DIR node scripts/demo/record.mjs CLIP` also writes `DIR/ran.txt`: the commands the agents ran and how each ended, with every private word struck out. Never the conversations.
+
+What two rounds of review by three models settled, so it is not argued again:
+
+- Two panes of 46 columns, 97 in all, at a 16-point font: 954 pixels, readable in the README without zooming. A third and fourth agent share the right column.
+- The row of steps stays. Step 2 names the tool. A step is lit when its picture shows it, not before.
+- The first picture already shows a conversation, so the clip starts on the person typing.
+- A pane that closed keeps its answer in its place, greyed, from the first row, with "answered · closed" (`answered` in `film.mjs`). The input box is gone with the pane, and so are the rows only rex-agents reads: the request it typed and the marks around the answer. An answer that vanishes was the worst fault of the first takes, one that showed only its last rows the second.
+- The last picture stands four seconds, typing is fast, and waits are cut to 1.2 seconds.
+- The person talks as people do ("Ask the reviewer why…"). The command is the agent's.

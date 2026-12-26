@@ -1,6 +1,7 @@
 // Clip 4: one account is nearly used up. The person says so, Claude Code moves its own conversation to the
-// other account, and it goes on there in a new tab. Two real sign-ins, one real conversation. Record it
-// starting on the account that has little left (--first-claude), so what the tools say fits the story.
+// other account, and it goes on there in a new tab. Two real sign-ins, one real conversation. It starts on
+// --first-claude and moves to --second-claude. Which of the two has more of its plan left does not matter:
+// when little is left Claude Code says so with a number, and the number is drawn as `…`.
 import { setTimeout as delay } from "node:timers/promises";
 import { Film } from "../film.mjs";
 
@@ -59,7 +60,7 @@ export async function record(stage) {
     await stage.type(dev.block, says);
     await film.rest(0.7);
     stage.key(dev.block, "enter");
-    await film.until(0, (text) => /account move --self/.test(text), { what: "Claude to move itself" });
+    await film.until(0, (text) => /account move --self/.test(text.replace(/\s+/g, " ")), { what: "Claude to move itself" });
     film.at(2, 0);
     // The command is on the screen for a moment only. It is what the clip is about.
     film.linger(1.5);
@@ -107,15 +108,6 @@ export async function record(stage) {
       error.message += `\n--- how the move went ---\n${stage.struck(stage.run("rex-agents", ["account", "move", "--status"], { env: { ...stage.env, REX_BLOCK: dev.block } }))}`;
     } catch (status) {
       error.message += `\n--- how the move went ---\n${stage.struck(String(status.stdout ?? "") + String(status.stderr ?? ""))}`;
-    }
-    if (process.env.DEMO_KEEP) {
-      // For finding out why: what was to be typed, and the screen it was compared with, addresses struck out.
-      const { readdirSync, readFileSync, writeFileSync } = await import("node:fs");
-      const { join } = await import("node:path");
-      const moves = join(stage.env.REX_AGENTS_STATE_DIR, "moves");
-      for (const one of readdirSync(moves)) if (one.endsWith(".untold.txt")) writeFileSync(join(process.env.DEMO_KEEP, "untold.txt"), readFileSync(join(moves, one), "utf8"));
-      const tab = film.panes[1].block ?? film.panes[1].coming;
-      if (tab) writeFileSync(join(process.env.DEMO_KEEP, "screen.txt"), stage.struck(stage.capture(tab, "text")));
     }
     error.message += `\n--- left ---\n${now[0]}\n--- right ---\n${now[1]}`;
     throw error;

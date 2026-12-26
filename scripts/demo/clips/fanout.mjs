@@ -1,7 +1,7 @@
 // Clip 2: a person asks their agent for a second opinion. Claude Code opens two fresh agents beside itself,
 // both answer, both close, and Claude says what they agree on. All three are real.
 import { setTimeout as delay } from "node:timers/promises";
-import { Film } from "../film.mjs";
+import { Film, MAIL, PADDING } from "../film.mjs";
 
 export const name = "fanout";
 export const fixture = "payments-api";
@@ -10,7 +10,7 @@ export const notes = `
 ## A second opinion
 
 For a second opinion, ask two fresh agents at once. They open beside you, answer and close:
-\`rex-agents fanout --harnesses claude,codex --read-only "your question"\`
+\`rex-agents fanout --harnesses claude,codex --read-only "your question. Answer in two sentences, the verdict first."\`
 
 When both have answered, say in two sentences whether they agree and on what, and ask whether to make the fix. Their files and lines are enough: do not check them again first.
 `;
@@ -45,7 +45,7 @@ export async function record(stage) {
     for (const agent of listed) {
       if (!/^rex-fanout:/.test(agent.windowLabel ?? "") || placed.has(agent.blockId) || placed.size >= 2) continue;
       placed.set(agent.blockId, 1 + placed.size);
-      film.show(1 + placed.size - 1, agent.blockId, { title: NAMES[agent.harness] ?? agent.harness, note: "opened by rex-agents" });
+      film.show(1 + placed.size - 1, agent.blockId, { title: NAMES[agent.harness] ?? agent.harness, note: "opened by rex-agents", skip: [PADDING, MAIL], tall: 40 });
       // The eye goes to the first of them.
       if (placed.size === 1) film.at(3, 1);
     }
@@ -59,8 +59,10 @@ export async function record(stage) {
     await stage.type(dev.block, says);
     await film.rest(0.7);
     stage.key(dev.block, "enter");
-    await film.until(0, (text) => /rex-agents fanout/.test(text), { what: "Claude to run rex-agents fanout" });
+    await film.until(0, (text) => /rex-agents fanout/.test(text.replace(/\s+/g, " ")), { what: "Claude to run rex-agents fanout" });
     film.at(2, 0);
+    // The command stands a moment with its step lit before the eye is taken to the agents it opens.
+    await film.rest(1.5);
     const end = Date.now() + 120_000;
     while (placed.size < 2) {
       if (Date.now() > end) throw new Error(`Waited 120s for the two agents to open. Claude shows:\n${film.texts[0]}`);

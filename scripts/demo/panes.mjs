@@ -73,7 +73,9 @@ export function dotted(row, hide = []) {
       for (let i = from; i < from + [...found[0]].length && i < all.length; i++) hidden[i] = entry.away ? 2 : 1;
     }
   }
-  const drawn = all.flatMap((cell, i) => (!hidden[i] ? [cell] : hidden[i] === 2 || hidden[i - 1] === 1 ? [] : [{ ...cell, text: "…", w: 1 }]));
+  const marked = all.flatMap((cell, i) => (!hidden[i] ? [cell] : hidden[i] === 2 || hidden[i - 1] === 1 ? [] : [{ ...cell, text: "…", w: 1 }]));
+  // Where the tool had cut the text with a `…` of its own right there, one is enough.
+  const drawn = marked.filter((cell, i) => !(cell.text === "…" && marked[i - 1]?.text === "…"));
   // A row with a background keeps it to where it ended: what the hidden cells took is given back at the end.
   const lost = all.reduce((n, cell) => n + cell.w, 0) - drawn.reduce((n, cell) => n + cell.w, 0);
   const end = all.at(-1);

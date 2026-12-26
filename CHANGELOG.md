@@ -4,6 +4,8 @@ All notable changes to `@diversio/rex-agents` are documented in this file.
 
 ## Unreleased
 
+- Show the README's recordings again, from the start: four clips with real Claude Code and real Codex side by side in Rex panes, on an invented project. A person asks their agent to ask the agent next door; asks for a second opinion from two fresh agents; says an account is running out and the agent moves the conversation to the other one; and sees and switches accounts at a terminal. The eight older clips showed scripted commands and `jq` in a large font. `node scripts/demo/record.mjs CLIP` records one, and [the guide](docs/quality/gates.md#readme-recordings) says how a clip is made, what is checked and what is left out.
+
 - The skill now says in its first lines that it is for accounts too (which account a session is on, starting on another, moving a conversation, a plan that is running out), so an agent loads it for those. An agent that is answering another agent's request does not move itself: it tells its caller. The four rules for reviews without a pane that the marketplace copy had are in the source now.
 - Name the settings file that can't be read when a start on an account is refused for it: the account's own, the usual folder's, the project's or the machine's. Before, a torn file in a project was blamed on the account's settings.
 - Keep every tool a person took away from a Claude pane away from its copy on the other account, not only the right to start subagents. A rule in brackets, such as `Bash(git push *)`, stays whole, also on a Mac, where the words of a running command arrive split at every space.

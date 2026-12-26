@@ -1,5 +1,5 @@
 // Clip 1: a person asks their agent to ask another agent. Real Claude Code on the left, real Codex on the right.
-import { Film } from "../film.mjs";
+import { Film, PADDING } from "../film.mjs";
 
 export const name = "ask";
 export const fixture = "payments-api";
@@ -20,7 +20,7 @@ export async function record(stage) {
   const reviewer = await stage.agent("codex", "@reviewer", ["--read-only"]);
   const dev = await stage.agent("claude", "@dev", ["--model", "sonnet"]);
   const film = new Film(stage, {
-    panes: [{ block: dev.block, title: "Claude Code", note: "you" }, { block: reviewer.block, title: "Codex", note: "@reviewer" }],
+    panes: [{ block: dev.block, title: "Claude Code", note: "you" }, { block: reviewer.block, title: "Codex", note: "@reviewer", skip: PADDING }],
     steps: ["you ask", "Claude runs rex-agents", "Codex answers", "Claude reports"],
   });
 
@@ -32,7 +32,8 @@ export async function record(stage) {
   await stage.quiet(reviewer.block);
   stage.key(reviewer.block, "escape");
   await stage.said(dev.block, "Show me the retry loop in src/charge.js, nothing else.");
-  await stage.said(dev.block, "Run the tests and tell me in two lines what fails.");
+  // Claude has not looked for the cause: that is what the reviewer is asked.
+  await stage.said(dev.block, "Run the tests. Say only which test fails, in one line, and nothing about why.");
   if (/Claude Code v\d/.test(stage.capture(dev.block, "text").split("\n").slice(-film.rows).join("\n"))) throw new Error("Claude Code's greeting is still on screen. Give it one more thing to say before the camera runs.");
   // The first step is lit from the first picture on.
   film.at(1, 0);
@@ -42,7 +43,7 @@ export async function record(stage) {
     await stage.type(dev.block, says);
     await film.rest(0.7);
     stage.key(dev.block, "enter");
-    await film.until(0, (text) => /rex-agents ask/.test(text), { what: "Claude to run rex-agents" });
+    await film.until(0, (text) => /rex-agents ask/.test(text.replace(/\s+/g, " ")), { what: "Claude to run rex-agents" });
     film.at(2, 0);
     // Codex may have answered before the next look: the question's frame is then all that is left of it.
     await film.until(1, (text) => /PEER QUESTION|request_id=/.test(text), { what: "the question to arrive at Codex" });

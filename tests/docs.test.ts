@@ -1,7 +1,9 @@
 import "./support/own-home.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { help } from "../src/help.js";
 
 /** What no recording may show, on whatever machine it was made. The recorder knows that machine's own words too. */
@@ -54,7 +56,11 @@ function checkClip(raw: string): string[] {
       for (let r = 0; r < rows.length; r++) {
         if (!/\$ rex-agents /.test(rows[r]!)) continue;
         let typed = rows[r]!.slice(rows[r]!.indexOf("rex-agents ")).trimEnd();
-        for (let more = r + 1; more < rows.length && rows[more]!.trim() && !/^\s*[●✻❯•›]/.test(rows[more]!); more++) typed += " " + rows[more]!.trim();
+        // At a terminal's prompt a person types it, on one row: it is read once something stands under it,
+        // not while it is still being typed. An agent's command is drawn whole, over the rows under it.
+        const terminal = /^\s*\S+ \$ rex-agents /.test(rows[r]!);
+        if (terminal && !rows.slice(r + 1).some((row) => row.trim())) continue;
+        for (let more = r + 1; !terminal && more < rows.length && rows[more]!.trim() && !/^\s*[●✻❯•›]/.test(rows[more]!); more++) typed += " " + rows[more]!.trim();
         // Up to the question, which may say anything, and without what the tool adds after a command that ran.
         seen.add(typed.split('"')[0]!.replace(/…/g, "").trim());
       }
@@ -71,12 +77,16 @@ function checkClip(raw: string): string[] {
 
 const frameOf = (rows: string[], height: number) => JSON.stringify([30, "o", "\x1b[H" + [...rows, ...Array(height - rows.length).fill("")].join("\x1b[K\r\n")]);
 
-test("DOC-1 recordings show whole frames, nothing private, and only commands this version has", () => {
+test("DOC-1 recordings show whole frames, nothing private, and only commands this version has", async () => {
   const readme = readFileSync("README.md", "utf8");
   let all = 0;
   for (const [name, shows] of [
     ["ask", "rex-agents ask @reviewer"], ["fanout", "rex-agents fanout --harnesses"], ["move", "rex-agents account move --self"],
+    ["accounts", "rex-agents account"],
   ] as const) {
+    // What the clip's project told its agent is what the README shows.
+    const clip = await import(pathToFileURL(resolve("scripts/demo/clips", name + ".mjs")).href);
+    if (clip.notes) assert.ok(readme.includes(clip.notes.trim()), `The README does not show the CLAUDE.md lines of ${name}`);
     const file = "./docs/assets/" + name;
     const cast = readFileSync(file + ".cast", "utf8");
     const frames = checkClip(cast);
@@ -93,18 +103,32 @@ test("DOC-1 recordings show whole frames, nothing private, and only commands thi
     all += gif.length;
 
     // The check bites: something typed, an address, a home folder, a pane's ID, somebody's plan, a command or a
-    // flag that does not exist, a row too wide, a frame that is not whole.
+    // flag that does not exist (from an agent, and typed at a terminal), a row too wide, a frame that is not whole.
     const height = JSON.parse(cast.split("\n")[0]!).height;
     const bar = "  1 you ask  →  2 done";
     for (const wrong of [
-      '[30,"i","input"]', frameOf(["ada@lovelace.dev", bar], height), frameOf(["/home/ada/notes", bar], height),
+      '[30,"i","input"]', frameOf(["ada@lovelace.dev", bar], height), frameOf([["", "home", "ada", "notes"].join("/"), bar], height),
       frameOf(["block:01a2b3a1-d2d9-76fe-9886-fa3b7ceb3b0c", bar], height), frameOf(["You've used 94% of your weekly limit", bar], height),
       frameOf(["│ $ rex-agents summon @reviewer │", bar], height), frameOf(["│ $ rex-agents ask @reviewer --quietly │", bar], height),
+      frameOf(["│payments-api $ rex-agents acount │", "│harness  account │", bar], height),
       frameOf(["x".repeat(98), bar], height), JSON.stringify([30, "o", "a row on its own"]), frameOf(["one row too few"], height - 1),
 ]) assert.throws(() => checkClip(cast + wrong), Error, wrong.slice(0, 60));
     checkClip(cast + frameOf(["│ $ rex-agents ask @reviewer --read-only │", "│   \"Why?\" │", bar], height));
+    // A command a person has not finished typing is no command yet.
+    checkClip(cast + frameOf(["│payments-api $ rex-agents ac │", bar], height));
   }
   assert.ok(all <= 2_200_000, `The clips weigh ${all} bytes together`);
+
+  // A pane that has closed keeps its answer from the first row: not the input box that went with it, and not
+  // the rows only rex-agents reads. One that is too long for its place ends in dots.
+  const { answered } = await import(pathToFileURL(resolve("scripts/demo/film.mjs")).href);
+  const kept = (rows: string[], height: number) => (answered(rows, height) as string[]).map((row) => row.replace(/\x1b\[[0-9;]*m/g, ""));
+  const rule = "─".repeat(46);
+  const codex = ["› [REX-AGENTS PEER REQUEST | request_id=0123456789abcdef0123456789abcdef", "", "• BEGIN-0123abcd", "  Yes: one key for all retries.", "  A 504 may hide a charge.", "  END-0123abcd", "", rule, "› Ask Codex to do anything", rule, "  ← for agents"];
+  assert.deepEqual(kept(codex, 4), ["  Yes: one key for all retries.", "  A 504 may hide a charge.", "", ""]);
+  const claude = ["❯ [REX-AGENTS PEER REQUEST | request_id=0123456789abcdef", "● Read 2 files", "● Yes: one key.", "  It is made before the loop.", "  The notes say why.", "", "✻ Worked for 5s", "", rule, "❯ ", rule, "  plan mode on"];
+  assert.deepEqual(kept(claude, 3), ["● Yes: one key.", "  It is made before the loop.", "  …"]);
+  assert.deepEqual(kept([], 2), ["", ""]);
 });
 
 function checkInventory(doc: string) {

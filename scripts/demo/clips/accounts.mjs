@@ -39,7 +39,7 @@ export async function record(stage) {
   const shell = stage.shell();
   const film = new Film(stage, {
     cols: 95,
-    panes: [{ block: shell.block, title: "your terminal", note: "two accounts on one machine" }],
+    panes: [{ block: shell.block, title: "your terminal", note: "you" }],
     steps: ["see your accounts", "switch this terminal", "a wrong sign-in starts nothing"],
   });
   // What a shell profile does once: `acct` is there from then on.

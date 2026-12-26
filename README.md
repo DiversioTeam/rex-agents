@@ -42,57 +42,135 @@ A name gives you a stable way to address a pane. It grants no extra permissions.
 
 ## See It in Action
 
-The recordings use the built CLI and `jq` to show selected JSON fields. Commands are scripted and pauses shortened. The first three clips use [a deterministic demo peer](./examples/rex-demo) that reverses the last line and counts turns. The fourth uses two model providers. The last two use two invented accounts in a home folder of their own.
+Real Claude Code and real Codex in Rex panes, at work on [an invented project](./examples/payments-api) whose retry loop charges a card twice. Only two things are written beforehand: what the person types, and a few lines in the project's `CLAUDE.md`, [shown below](#how-the-agents-knew-what-to-run). The agents choose their own words, so a new take reads a little differently. The row under each clip says which step is on.
 
-### 1. Ask the same peer twice
+### 1. Ask the agent next door
 
-The test starts a peer with `spawn rex-demo --as @notes --read-only` in a private Rex session. The second answer is **Turn 2** because both requests reached the same process.
+Tell your agent to ask another agent that is already open. It asks, waits, and brings the answer back.
 
-![List the notes alias and reverse orbit twice in the same Rex pane](./docs/assets/conversation.gif)
+![A person asks Claude Code to ask the reviewer. Claude runs rex-agents ask, the question arrives in the Codex pane, Codex answers with a file and line, and Claude reports it.](./docs/assets/ask.gif)
 
-[Replay the conversation](./docs/assets/conversation.cast) · [Run it locally](./CONTRIBUTING.md#start-with-a-working-peer)
+```sh
+# What Claude ran. @reviewer is the name the Codex pane was given.
+rex-agents ask @reviewer --read-only \
+  "Why do 504 retries in src/charge.js double-charge? Please give the file and line."
+```
 
-### 2. Resume a request and close the peer
+The reviewer keeps its own conversation, so the next question builds on this one. Nothing is typed into a pane that holds a draft or waits for an approval.
 
-`delivered` means the question was submitted. Use `wait` with the saved request ID to collect the answer. `result` reads the stored state immediately. Here, the owner closes its one leased block after the third reply.
+[Replay](./docs/assets/ask.cast) · [Name a pane and ask it](#example-3--ask-an-existing-open-session-a-direct-question-intermediate)
 
-![Save a delivered request, resume it to completion, and verify one closed block](./docs/assets/resume.gif)
+### 2. Get a second opinion
 
-[Replay the handoff](./docs/assets/resume.cast)
+Ask for a second opinion: two fresh agents open beside yours, answer, and close. In the clip each one's answer stays in its place, greyed, after its pane has closed.
 
-### 3. Verify a custom adapter
+![A person asks for a second opinion. Claude runs rex-agents fanout, a fresh Claude Code and a fresh Codex open beside it, both answer and close, and Claude says what they agree on.](./docs/assets/fanout.gif)
 
-The preflight checks the manifest without launching the executable. Follow it with an actual question to verify the input and output contract.
+```sh
+# What Claude ran, shortened. Both are started read-only and closed when they have answered.
+rex-agents fanout --harnesses claude,codex --read-only \
+  "Should one key be used for all retries of a charge? Answer in two sentences, the verdict first."
+```
 
-![Check the example manifest and receive a headless answer](./docs/assets/adapter.gif)
+With `--headless` the same question is asked without opening panes. With `--json` each answer comes with its own `status`: one can fail while the other succeeds.
 
-[Replay the adapter check](./docs/assets/adapter.cast) · [Add your own harness](./CONTRIBUTING.md#add-a-json-adapter)
+[Replay](./docs/assets/fanout.cast) · [More on fan-out](#example-5--parallel-3-harness-council-review-fanout-advanced)
 
-### 4. Compare Claude and Codex
+### 3. Continue on another account
 
-This read-only headless run asks both peers the same question. Check each worker’s `ok` and `status` fields before using the results. A partial success can exit zero.
+When one account runs low, your agent moves the conversation to your other account and goes on there.
 
-![Claude and Codex each return HTTP status 429 for Too Many Requests](./docs/assets/fanout.gif)
+![A person says the account is nearly used up. Claude runs rex-agents account move --self, a new tab opens on the personal account with the same conversation, and Claude carries on there.](./docs/assets/move.gif)
 
-[Replay the fanout](./docs/assets/fanout.cast) · [Recording instructions](./docs/quality/gates.md#readme-recordings)
+```sh
+# Typed once by the person, at a terminal. An agent cannot allow this for itself.
+rex-agents account takeover personal on
+# What Claude ran, shortened.
+rex-agents account move --self personal \
+  --then "Tell the person you're ready on this account. Change no file until they say so."
+```
 
-### 5. See and switch accounts
+The old tab stays open with everything in it. Between accounts in different organizations Claude Code cannot use its earlier thinking, and says so in the new tab: the clip leaves that notice out.
 
-`rex-agents account` says which account each harness starts on from this shell. After `eval "$(rex-agents account shell)"` in your shell profile, `acct use NAME` moves the shell to another account, and every harness you start from it follows, also the peers `rex-agents` opens in panes. Nothing switches on its own.
+[Replay](./docs/assets/move.cast) · [Let agents move themselves](#let-agents-move-themselves)
 
-![Both harnesses are on the company account, and on the personal one after acct use personal](./docs/assets/accounts.gif)
+### 4. See and switch accounts
 
-[Replay the switch](./docs/assets/accounts.cast) · [Set up your accounts](#example-8--company-and-personal-accounts-on-one-machine)
+At your own terminal: see which account each tool starts on, then switch this terminal to another one. Last, a peer is asked to start on a client's account where the personal account signed in by mistake. It is refused before anything starts.
 
-### 6. A wrong sign-in starts nothing
+![A terminal. rex-agents account shows Claude and Codex on the work account. After acct use personal both are on the personal account. A peer asked to start on a client's account is refused because the personal account is signed in there.](./docs/assets/accounts.gif)
 
-`--account NAME` starts a peer on that account. Here somebody signed the personal account in to the folder that was set up for a client. The request is refused before anything runs, so no work lands on the wrong plan.
+```sh
+eval "$(rex-agents account shell)"     # once, in your shell profile: it gives you `acct`
+rex-agents account                     # which account each tool starts on from this shell
+acct use personal                      # this shell, and peers started from it, are on "personal" now
+# Refused: another account is signed in there.
+rex-agents ask new:claude --account acme-corp --read-only "Review the tests"
+```
 
-![A peer asked to start on the client account is refused because the personal account is signed in there](./docs/assets/wrong-sign-in.gif)
+No agent runs in this clip, and the sign-ins in it are invented.
 
-[Replay the refusal](./docs/assets/wrong-sign-in.cast)
+[Replay](./docs/assets/accounts.cast) · [Set up your accounts](#example-8--company-and-personal-accounts-on-one-machine)
 
-Download a linked `.cast` and run `asciinema play FILE.cast` for keyboard playback and pause controls. The [copyable examples](#progressive-examples-in-rex) cover real harnesses, nested requests and remote hosts.
+<a id="how-the-agents-knew-what-to-run"></a>
+
+<details>
+<summary><b>How the agents knew what to run</b></summary>
+
+`rex-agents setup` installs a skill that tells each agent when to use `rex-agents`. The project in the clips also says it in its own `CLAUDE.md`, so its agent does not have to look. These are the lines, one block for each of the first three clips:
+
+```markdown
+## The other agents
+
+Other coding agents are open in panes beside yours, each with a name.
+
+- The reviewer, `@reviewer`, read the retry code and the provider's notes this morning. Ask it before you dig yourself:
+  `rex-agents ask @reviewer --read-only "your question"`
+
+When it has answered, pass the answer on as it is, in two sentences, and ask whether to make the fix. Its file and line are enough: do not check them again first.
+
+## A second opinion
+
+For a second opinion, ask two fresh agents at once. They open beside you, answer and close:
+`rex-agents fanout --harnesses claude,codex --read-only "your question. Answer in two sentences, the verdict first."`
+
+When both have answered, say in two sentences whether they agree and on what, and ask whether to make the fix. Their files and lines are enough: do not check them again first.
+
+## Accounts
+
+There are two accounts on this machine, `work` and `personal`. `rex-agents account options` says which are ready.
+
+When the person asks to carry on on the other account, move this conversation yourself, say so in one line and end your turn:
+`rex-agents account move --self personal --then "what to do first over there, in a sentence or two"`
+The conversation goes on in a new tab on that account.
+```
+
+</details>
+
+<details>
+<summary><b>Two more flows, as text</b></summary>
+
+Handing a question off and checking an adapter are for scripts and agents more than for watching. Both run against [the example peer](./examples/rex-demo), which answers by reversing the word it is given.
+
+```sh
+# Hand a question off and come back for the answer. It is sent once.
+rex-agents spawn rex-demo --as @notes --read-only
+rex-agents ask @notes comet --read-only --no-wait --json > job.json
+jq -r .status job.json                                   # delivered
+rex-agents wait "$(jq -r .requestId job.json)" --json | jq -r '.status, .replyMarkdown'
+# completed
+# Turn 1 | temoc
+
+# Check an adapter of your own before anything is started with it, then ask it something.
+rex-agents adapters --check rex-demo.json --json | jq '{id, installed, interactive, headless}'
+rex-agents ask new:rex-demo hello --headless --json | jq -r .replyMarkdown   # Turn 1 | olleh
+```
+
+[Run the example peer locally](./CONTRIBUTING.md#start-with-a-working-peer) · [Add your own harness](./CONTRIBUTING.md#add-a-json-adapter)
+
+</details>
+
+Download a linked `.cast` and run `asciinema play FILE.cast` to pause and step through a clip. [How the clips are made](./docs/quality/gates.md#readme-recordings).
 
 ---
 
@@ -429,9 +507,11 @@ and only as long as the file is what it was when you allowed it.
 rex-agents account share personal           # what each folder shares, and links what is missing
 ```
 
-![The personal account shares settings, skills and conversations on Claude and Codex](./docs/assets/sharing.gif)
-
-[Replay what is shared](./docs/assets/sharing.cast)
+```text
+"personal" on claude shares with ~/.claude: settings.json, CLAUDE.md, skills, agents, commands, rules, output-styles, plugins, projects, file-history, todos, plans.
+"personal" on codex shares with ~/.codex: config.toml, skills, prompts, rules, plugins, sessions, archived_sessions.
+"personal" on pi shares nothing: who is signed in to Pi can't be checked, so its folder is kept apart.
+```
 
 - **Only names this version knows are linked.** A sign-in, an MCP sign-in, a database, a cache, and any file a newer
   harness adds stay the account's own. Pi shares nothing: who is signed in to Pi can't be checked.
@@ -490,9 +570,17 @@ rex-agents account move --self personal --then "Go on with the failing webhook t
 rex-agents account move --status            # how it went
 ```
 
-![Both accounts are ready, neither takes over, and allowing it is refused without a person at a terminal](./docs/assets/takeover.gif)
+[The third clip](#3-continue-on-another-account) shows a real move. Before you allow it, `account options` says "ask first" for every account, and the command that allows it is refused when an agent runs it:
 
-[Replay the refusal](./docs/assets/takeover.cast)
+```text
+$ rex-agents account options --harness claude
+harness  account   here  ready  conversations  takes over
+claude   work      yes   yes    shared         ask first
+claude   personal        yes    shared         ask first
+
+$ rex-agents account takeover personal on        # run by an agent
+Only a person at a terminal can allow that. Type it yourself in a terminal: rex-agents account takeover personal on. Nothing was changed.
+```
 
 `takeover NAME on` asks you to type the account's name at a terminal, and refuses a command that has none, as every
 command an agent runs. That is a threshold, not a lock: an agent that can write your files could write this one too.
