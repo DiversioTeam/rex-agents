@@ -144,6 +144,8 @@ export interface DiscoveryResult {
   agents: DiscoveredAgentPane[];
   /** Panes that didn't answer. An agent may be in one of them. */
   unreadPanes?: number;
+  /** A block ID that was asked for on another machine and names no pane that was opened from here. */
+  notOpenedFromHere?: string;
   /** Agents that may be in scope, left out because the operating system hides their directory. */
   hiddenDirectory?: HiddenAgent[];
 }
@@ -246,6 +248,7 @@ export function discoverAgents(
   const namedBlock = activeAliases.find((al) => al.alias === namedAlias && al.hostId === who.host_id)?.blockId ?? opts.namedBlock?.trim();
   const agents: DiscoveredAgentPane[] = [];
   let unread = 0;
+  let namedOpenedHere = false;
   const hiddenDirectory: NonNullable<DiscoveryResult["hiddenDirectory"]> = [];
 
   for (const sess of targetSessions) {
@@ -270,6 +273,7 @@ export function discoverAgents(
     }
 
     for (const blk of batch?.blocks ?? rex.listBlocks(sess.session_id)) {
+      if (namedBlock === blk.block_id && leaseByBlock.has(blk.block_id)) namedOpenedHere = true;
       if (blk.creator_name && !blk.creator_name.includes("terminal")) continue;
       const blockHostId = blk.host_id || who.host_id;
       const isForeignHost = isEffectivelyRemote || blockHostId !== who.host_id;
@@ -550,6 +554,7 @@ export function discoverAgents(
     agents,
     ...(unread ? { unreadPanes: unread } : {}),
     ...(hiddenDirectory.length ? { hiddenDirectory } : {}),
+    ...(isEffectivelyRemote && namedBlock?.startsWith("block:") && !namedOpenedHere ? { notOpenedFromHere: namedBlock } : {}),
   };
   Object.defineProperty(result, ALL_REGISTERED_ALIASES, {
     value: activeAliases,
@@ -750,6 +755,14 @@ export function resolveTargetPeer(
   const hidden = discovery.hiddenDirectory?.find((p) => p.blockId === query)
     ?? (peers.some((p) => p.harness === wanted) ? undefined : discovery.hiddenDirectory?.find((p) => p.harness === wanted));
   if (hidden) throw new Error(describeHiddenDirectory(hidden, discovery.server));
+
+  // A block ID on another machine that is made up, or somebody else's pane. A wider scope finds neither, and
+  // looking for one there takes long: say what it is and suggest nothing.
+  if (discovery.notOpenedFromHere && discovery.server && query.startsWith("block:")) {
+    const tail = query.slice(6).toLowerCase();
+    const reached = peers.some((p) => p.blockId === query || (/^[0-9a-f-]{6,}$/.test(tail) && p.blockId.toLowerCase().endsWith(tail)));
+    if (!reached) throw new Error(`No such pane on "${sanitizeSingleLine(discovery.server, 60)}", or not yours: ${sanitizeSingleLine(query, 100)}.`);
+  }
 
   if (peers.length === 0) {
     throw new Error(

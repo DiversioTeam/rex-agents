@@ -499,7 +499,7 @@ test("HOSTS-17 the look around says the basics before it asks rex-agents, and su
 });
 
 test("HOSTS-14 a peer opens on another machine without being told where its program is", (t) => {
-  const w = world(t, [{ label: "tower", tool: says(REPORT) }, { label: "bare" }]);
+  const w = world(t, [{ label: "tower", tool: says(REPORT) }, { label: "bare" }, { label: "windows", gone: true }]);
   w.run("spawn", "codex", "--host", "tower", "--cwd", w.home);
   const opened = w.calls().find((c) => c.includes("window") && c.includes("new"));
   assert.ok(opened?.includes("/opt/tools/codex"), JSON.stringify(opened));
@@ -509,7 +509,16 @@ test("HOSTS-14 a peer opens on another machine without being told where its prog
   const missing = w.run("spawn", "codex", "--host", "bare", "--cwd", w.home);
   assert.equal(missing.status, 1);
   assert.match(w.run("spawn", "codex", "--host", "tower", "--cwd", w.home).stderr, /Rex did not return a block_id/, "not a raw crash");
-  assert.match(missing.stderr, /wasn't found on "bare", or looking took too long\. Nothing was started\. See `rex-agents hosts bare`/);
+  // A machine that was seen in full and has no such program is told apart from one that was not seen.
+  assert.match(missing.stderr, /Codex isn't installed on "bare", where programs are looked for\. Nothing was started\. See `rex-agents hosts bare`\. If it is somewhere else there, set REX_AGENTS_REMOTE_BIN_CODEX=/);
+  assert.doesNotMatch(missing.stderr, /could not be looked for|too long/);
+  for (const [label, why] of [["windows", /Unix shell/]] as const) {
+    const unseen = w.run("spawn", "codex", "--host", label, "--cwd", w.home);
+    assert.equal(unseen.status, 1, label);
+    assert.match(unseen.stderr, new RegExp(`Codex could not be looked for on "${label}": .*\\. Nothing was started\\. Try again, or see \`rex-agents hosts ${label}\``), label);
+    assert.match(unseen.stderr, why, label);
+    assert.doesNotMatch(unseen.stderr, /isn't installed/, label);
+  }
 });
 
 test("HOSTS-12 help names the machines from memory, and writes and asks nothing", (t) => {

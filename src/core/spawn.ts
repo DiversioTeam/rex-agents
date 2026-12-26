@@ -29,7 +29,7 @@ import {
   type PaneLease,
 } from "../rex/state.js";
 import { isWithinRepoScope, resolveRepoScope, safeRealpath } from "../security/policy.js";
-import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
+import { frameUntrustedPeerOutput, redactSecrets, sanitizeSingleLine, stripTerminalControls } from "../security/redact.js";
 import { askPeer, assertMayAsk, type AskOutcome } from "./ask.js";
 
 export interface SpawnOptions {
@@ -188,12 +188,15 @@ async function getRemoteStart(
   if (preferredName.startsWith("/") && !hasDisallowedControlChar(preferredName)) {
     return [preferredName];
   }
-  const found = rex instanceof CliRexClient ? await findHarnessOnHost(server, hostId, adapter.id, rex.binaryPath, env) : undefined;
-  if (found) return found;
-  throw new Error(
-    `${adapter.displayName} wasn't found on "${server}", or looking took too long. Nothing was started. ` +
-      `See \`rex-agents hosts ${server}\`. If it is installed there, set ${envKey}=/abs/path/to/${basename(preferredName)}.`,
-  );
+  const found = rex instanceof CliRexClient ? await findHarnessOnHost(server, hostId, adapter.id, rex.binaryPath, env) : { problem: "nothing here can look there" };
+  if (found.start) return found.start;
+  const where = `set ${envKey}=/abs/path/to/${basename(preferredName)}`;
+  // Not installed and not seen are two things to do: install it, or try again.
+  throw new Error(found.notInstalled
+    ? `${adapter.displayName} isn't installed on "${server}", where programs are looked for. Nothing was started. ` +
+      `See \`rex-agents hosts ${server}\`. If it is somewhere else there, ${where}.`
+    : `${adapter.displayName} could not be looked for on "${server}": ${sanitizeSingleLine(found.problem ?? "it took too long to look around", 160)}. Nothing was started. ` +
+      `Try again, or see \`rex-agents hosts ${server}\`. If you know where it is there, ${where}.`);
 }
 
 /**

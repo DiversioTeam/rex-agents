@@ -3,6 +3,7 @@ import type { NormalizedTurn } from "../adapters/types.js";
 import { isRexClientSameAsLocal, type RexClient } from "../rex/client.js";
 import { frameUntrustedPeerOutput, redactSecrets, stripTerminalControls } from "../security/redact.js";
 import { discoverAgents, resolveTargetPeer } from "./discovery.js";
+import { onlySuggested } from "./faint.js";
 
 export interface PeekOptions {
   target: string;
@@ -25,6 +26,8 @@ export interface PeekResult {
   cwd: string;
   state: string;
   transcriptStatus?: "pending_first_turn" | "ready";
+  /** Somebody typed in the pane's editor and has not sent it. A question to the pane is refused while it stands there. */
+  unsentDraft?: boolean;
   transcriptConfidence: "exact" | "inferred" | "none";
   fidelity: "structured_transcript" | "screen_advisory";
   verified: boolean;
@@ -85,6 +88,13 @@ export function peekPeer(
       };
     });
 
+    // What is typed and not sent is in no conversation yet. Its words stay where they are: only that it is there.
+    let unsentDraft = false;
+    try {
+      unsentDraft = adapter.classifyScreen(rex.captureBlock(peer.blockId, { trim: true, maxChars: 4000 })).hasUnsentDraft && !onlySuggested(rex, peer.blockId);
+    } catch {
+      // The conversation is what was asked for. A screen that can't be read takes nothing from it.
+    }
     const formatted = cleanedTurns
       .map((t) => `[#${t.index} ${t.role.toUpperCase()}${t.timestamp ? ` @ ${t.timestamp}` : ""}]\n${t.text}`)
       .join("\n\n---\n\n");
@@ -98,6 +108,7 @@ export function peekPeer(
       cwd: peer.cwd,
       state: peer.state,
       transcriptStatus: pending ? "pending_first_turn" : "ready",
+      ...(unsentDraft ? { unsentDraft } : {}),
       transcriptConfidence: peer.transcript.confidence,
       fidelity: "structured_transcript",
       verified: peer.transcript.confidence === "exact",
@@ -107,7 +118,11 @@ export function peekPeer(
         blockId: peer.blockId,
         cwd: peer.cwd,
         fidelity: "structured_transcript",
-        content: pending ? "No conversation yet. Waiting for the first turn." : formatted || "(no matching turns)",
+        content: pending
+          ? unsentDraft
+            ? "No conversation yet. Something is typed in its editor and not sent: a question to this pane is refused until that is sent or cleared."
+            : "No conversation yet. Waiting for the first turn."
+          : formatted || "(no matching turns)",
         redact: doRedact,
       }),
     };

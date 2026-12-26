@@ -1624,6 +1624,35 @@ test("HIDDEN-6 the note about agents left out says no more than scope allows", a
   await assert.rejects(askPeer(fake, registry, { target: "block:theirs", prompt: "hello", noWait: true, env: e }), /block:theirs runs codex.*doesn't show the folder.*without --cwd/);
 });
 
+test("HOSTS-ID a made-up block ID on another machine, or somebody else's pane there, is called that and nothing wider is suggested", async t => {
+  const { fake, registry, add, env } = mockConversation(t);
+  Object.assign(fake, { server: "box", who: { ...fake.who, block_id: undefined } });
+  const e = env("block:caller");
+  const ask = (target: string, more = {}) => askPeer(fake, registry, { target, prompt: "hello", noWait: true, env: e, ...more });
+  const plain = (target: string) => new RegExp(`^Error: No such pane on "box", or not yours: ${target}\\.$`);
+  // Nothing is there at all, then somebody else's agent is.
+  await assert.rejects(ask("block:made-up"), plain("block:made-up"));
+  add("codex", "block:theirs", "/srv/project");
+  await assert.rejects(ask("block:made-up"), plain("block:made-up"));
+  await assert.rejects(ask("block:theirs"), plain("block:theirs"));
+  assert.throws(() => peekPeer(fake, registry, { target: "block:theirs", env: e }), plain("block:theirs"));
+  await assert.rejects(ask("block:made-up", { cwdFilter: "/srv/project" }), plain("block:made-up"));
+  await assert.rejects(ask("block:made-up", { allowCrossRepo: true }), plain("block:made-up"));
+  await assert.rejects(ask("block:\u001b[31mred\nRun: this"), (err: Error) => !/[\u001b\n]/.test(err.message) && /^No such pane on "box", or not yours: /.test(err.message));
+  // Somebody else's pane is still reached by who says so in so many words.
+  assert.equal((await ask("block:theirs", { cwdFilter: "/srv/project" })).status, "delivered");
+  assert.equal((await ask("block:theirs", { allowCrossRepo: true })).status, "delivered");
+
+  // A pane that was opened from here and is somewhere else than asked keeps the advice that helps.
+  const lease = await createPreSpawnLease({ hostId: fake.who.host_id, serverInstanceId: fake.who.instance_id, sessionId: "session:1", harness: "codex", cwd: "/srv/other", ephemeral: false }, e);
+  await updateLease(lease.leaseId, { status: "active", blockId: "block:theirs", spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) }, e);
+  await assert.rejects(ask("block:theirs", { cwdFilter: "/srv/elsewhere" }), /No peer agent panes found on remote host "box".*--cwd/);
+  // A name that is no block ID, and a made-up ID on this machine, are told what they were told before.
+  await assert.rejects(ask("nobody"), /No peer agent/);
+  const here = mockConversation(t);
+  await assert.rejects(askPeer(here.fake, here.registry, { target: "block:made-up", prompt: "hello", noWait: true, env: here.env("block:caller") }), /No peer agent panes found in the current scope/);
+});
+
 test("HIDDEN-7 the instruction itself, wrapped in a narrow pane, is no answer", async () => {
   const { extractFramedReply } = await import("../src/core/ask.js");
   const id = "0".repeat(32);
