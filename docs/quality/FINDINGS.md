@@ -545,3 +545,20 @@ Left open after it:
 - On macOS none of this was tried. There the note's own time stands in for the system's count of when a program started.
 - A conversation Codex named to its command stays the pane's on record. A new conversation started in the same Codex afterwards is not seen.
 - A person who moves their own tab from its shell mode needs the account to be one that takes over, as an agent does.
+
+### The pull request's first run and first reader (2026-12-26)
+
+GitHub runs the tests where no Rex is installed, and on macOS, where the folder for temporary files is reached through a link. Neither is so on the machine this was built on. Codex read the pull request as it was opened.
+
+| # | Was | Found | Fixed |
+| --- | --- | --- | --- |
+| AA01 | Hurts | A waiter that was started for a request that is not there was refused only after Rex was looked for: without Rex it said that Rex is missing. | Refused before Rex is asked for. The tests are also run without Rex on the path. |
+| AA02 | Test | Three tests took the path they made for the path the program reports. Through a link those differ, and so did a count of answers that are written under both spellings of a path. | The tests make their folders by their real path, and one test reaches the folders through a link on purpose. |
+| AA03 | Test | A test looked for a harness's name anywhere in a listing, and found it in a folder's path. | It reads the rows. |
+| AA04 | Breaking | The copy Codex wrote down was taken as proof of what the new tab runs. A program that went on to another conversation after writing it was still handed the names. (Codex's review) | The program in the new tab is asked once more what it runs, right before anything is handed over. |
+| AA05 | Hurts | A Claude pane that may not start subagents got a copy that may. (Codex's review) | The ban is read from the words the pane was started with, as read-only is, and goes along. |
+
+Left open after it:
+
+- Other tools a person banned in a pane of their own (`--disallowedTools` with anything else) do not go along to the copy.
+

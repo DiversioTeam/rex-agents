@@ -29,7 +29,7 @@ import { AdapterRegistry, checkAdapterFile } from "./adapters/registry.js";
 import type { PermissionProfile, SubagentPolicy } from "./adapters/types.js";
 import { askPeer, getPeerRequestResult, waitForPeerRequest } from "./core/ask.js";
 import { discoverAgents, discoverAgentsAcrossHosts, resolveTargetPeer } from "./core/discovery.js";
-import { moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "./core/move.js";
+import { isMoveRequest, moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "./core/move.js";
 import { startedByAnAgent } from "./core/ancestry.js";
 import { fanoutPeers } from "./core/fanout.js";
 import { hostsText, hostText, knownMachines } from "./core/host-text.js";
@@ -893,7 +893,7 @@ async function main(): Promise<void> {
         // Started by --self, for the one request it wrote. Without that request it does nothing.
         const [, block] = flags.positionals;
         const requestId = flags.values.get("--request");
-        if (!block || !requestId || then !== undefined) {
+        if (!block || !requestId || then !== undefined || !isMoveRequest(block, requestId)) {
           throw new Error("A waiter runs only for a move that was asked for with: rex-agents account move --self NAME. Nothing was changed.");
         }
         const done = await waitAndMove(getRex(), registry, { blockId: block, requestId, claim: true });

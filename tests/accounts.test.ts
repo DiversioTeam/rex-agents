@@ -42,13 +42,14 @@ import {
 import { createPreSpawnLease, getStateRoot, listActiveLeases, readAccountBinding, updateLease, writeAccountBinding } from "../src/rex/state.js";
 import { SHARED, UNREADABLE, codexMachineSettings, projectSignInSettings, seedClaudeNote, shareFolder, signInSettings, signInSettingsFor } from "../src/core/sharing.js";
 import { accountOptions, setTakesOver, shareAccount } from "../src/core/accounts.js";
-import { readdirSync, readlinkSync } from "node:fs";
+import { readdirSync, readlinkSync, realpathSync } from "node:fs";
 import { createMcpDispatcher, MCP_TOOLS } from "../src/mcp/server.js";
 
 /** Every folder these tests make is taken away again when they are done, also the ones a test shut on purpose. */
 const made: string[] = [];
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  // The real path: on macOS the folder for temporary files is itself reached through a link.
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   made.push(dir);
   return dir;
 }
@@ -680,7 +681,8 @@ test("which reads the file the harness would read, and says when a shell is on f
   assert.match(run(["account", "adopt", "personal", "--label", "X"]).stderr, /account adopt doesn't take --label/);
   assert.match(run(["account", "add", "personal", "--usual"]).stderr, /already has a claude folder of its own/);
   const codexOnly = run(["account", "list", "--harness", "codex"]).stdout;
-  assert.ok(/codex/.test(codexOnly) && !/claude/.test(codexOnly), codexOnly);
+  // By the rows, not by any word: a folder's path may hold a harness's name.
+  assert.ok(/^codex\b/m.test(codexOnly) && !/^claude\b/m.test(codexOnly), codexOnly);
 
   // Recording nothing is not a success.
   const adopt = run(["account", "adopt", "personal"]);
@@ -2789,6 +2791,21 @@ test("the answer about Codex's hooks goes along to an account's folder", async (
     symlinkSync(join(second.hub, "config.toml"), join(second.account, "config.toml"));
     assert.equal(shareFolder("codex", second.hub, second.account, { dry: true }).hooks, undefined);
     assert.doesNotMatch(second.said(), /account\/hooks\.json/);
+  });
+
+  await t.test("folders reached through a link get the answer under both spellings of their path", () => {
+    const { hub, account, settings, said } = folders();
+    // As on macOS, where the folder for temporary files is a link: Codex may have been given either path.
+    const link = `${hub}-link`;
+    symlinkSync(hub, link);
+    const linked = `${account}-link`;
+    symlinkSync(account, linked);
+    symlinkSync(join(hub, "hooks.json"), join(account, "hooks.json"));
+    symlinkSync(join(hub, "config.toml"), join(account, "config.toml"));
+    settings(`[hooks.state."${join(link, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n`);
+    assert.equal(carryCodexHooks(linked, link), 2);
+    for (const folder of [account, linked]) assert.ok(said().includes(`[hooks.state."${join(folder, "hooks.json")}:pre_tool_use:0:0"]\ntrusted_hash = "sha256:aaa"\n`), folder);
+    assert.equal(carryCodexHooks(linked, link), 0);
   });
 
   await t.test("an answer the usual folder does not have takes nothing away from the account's", () => {

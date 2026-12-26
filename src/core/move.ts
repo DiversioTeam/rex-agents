@@ -518,6 +518,16 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
   const bySetting = (started ?? []).some((word, at) => (started![at - 1] === "-c" || started![at - 1] === "--config") && /^sandbox_mode\s*=\s*["']?read-only/.test(word));
   const readOnly = peer.privilege === "read-only" || detectPrivilegePosture(started) === "read-only" || bySetting;
   const profile: PermissionProfile = readOnly ? "read-only" : (lease?.permissionProfile ?? "default");
+  // A Claude that was started without the right to start subagents keeps that on the other account.
+  const banned = new Set<string>();
+  (started ?? []).forEach((word, at) => {
+    const flag = /^--disallowed-?tools(?:=(.*))?$/i.exec(word);
+    if (!flag) return;
+    const values = flag[1] !== undefined ? [flag[1]] : [];
+    for (let i = at + 1; flag[1] === undefined && i < started!.length && !started![i]!.startsWith("-"); i++) values.push(started![i]!);
+    for (const one of values.join(",").split(/[,\s]+/)) if (one) banned.add(one);
+  });
+  const noSubagents = harness === "claude" && banned.has("Agent") && banned.has("Task");
   const opened = await openPeerPaneInRex(rex, registry, {
     harness,
     cwd,
@@ -526,6 +536,7 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     // The old tab stays, so the new one says which account it is on: two tabs of one name can't be told apart.
     placement: { kind: "window", name: `${peer.windowLabel || peer.displayName} (${opts.account})`, sessionId: peer.sessionId },
     permissionProfile: profile,
+    ...(noSubagents ? { subagentPolicy: "forbid" as const } : {}),
     ephemeral: false,
     focus: false,
     allowCrossRepo: reach,
@@ -638,6 +649,13 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
       result.oldPaneNote = shown === "many"
         ? `Two copies of that conversation were begun in the same moments, as by two moves at once, and it can't be told which one the new tab holds. Nothing was handed over to it. Look at ${opened.blockId}: keep it or close it.`
         : `The new tab is up, but nothing shows that it holds the conversation, so nothing was handed over to it. Look at ${opened.blockId}: keep it or close it.`;
+      return result;
+    }
+    // The copy is there. The program in the new tab may run something else by now, and says so itself.
+    const holder = byBlock(rex, registry, opened.blockId, env);
+    if (!holder || !sameProgram(holder, spawned.lease.spawnedPid, spawned.lease.spawnedStartSig) || reportsAnother(rex, holder, shown.id, env)) {
+      result.verified = false;
+      result.oldPaneNote = `The new tab is up, but it runs another conversation than the copy by now, so nothing was handed over to it. Look at ${opened.blockId}: keep it or close it.`;
       return result;
     }
     result.to.conversation = shown.id;
@@ -1053,6 +1071,11 @@ export function queueSelfMove(
     throw new Error(`${err instanceof Error ? err.message : String(err)} Nothing was moved.`);
   }
   return { id: request.id, blockId, account: opts.account, status: statusPath(blockId, env), waitSeconds };
+}
+
+/** Whether that pane has a request with that id waiting. A waiter for anything else is refused before Rex is asked for. */
+export function isMoveRequest(blockId: string, requestId: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return readRequest(blockId, env)?.id === requestId;
 }
 
 /**

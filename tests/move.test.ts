@@ -830,6 +830,25 @@ test("a Codex conversation moves by the copy that Codex itself writes down, neve
     assert.equal(readPaneRegistration("block:new1", pid, w.env)?.sessionId, CHILD);
   });
 
+  await t.test("a new tab that reports another conversation than its copy is handed nothing", async () => {
+    const w = await codexWorld();
+    up(w, true);
+    // The copy was written, and then the program in the new tab went on to another conversation: it says so itself.
+    const open = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      open(block, command);
+      const pid = (w.fake.processes.get(block)!.foreground as { pid: number }).pid;
+      w.fake.resumes.set(block, [{ command: ["codex", "resume", "0199aaaa-bbbb-7ccc-8ddd-eeeeeeeeeeee"], owner: { pid } }] as RexResumeRecord[]);
+    };
+    const moved = await w.move();
+    assert.equal(moved.verified, false);
+    assert.equal(moved.to.conversation, null);
+    assert.match(moved.oldPaneNote ?? "", /runs another conversation than the copy by now/);
+    assert.deepEqual(moved.to.aliases, []);
+    assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
+    assert.deepEqual(w.fake.closedBlocks, []);
+  });
+
   await t.test("a screen that says it is a copy proves nothing", async () => {
     const w = await codexWorld();
     up(w, false, `• Thread forked from ${OLD}\n› Ask Codex to do anything\n`);
@@ -1152,6 +1171,21 @@ test("what the third review's second reader found stays found", async (t) => {
     const plain = await world();
     await plain.move({ wordsOf: () => ["claude"] });
     assert.equal(plain.fake.opened[0]!.command.includes("plan"), false);
+    assert.equal(plain.fake.opened[0]!.command.includes("--disallowedTools"), false);
+  });
+
+  await t.test("a pane that may not start subagents gets a copy that may not either", async () => {
+    for (const words of [["claude", "--disallowedTools", "Agent,Task"], ["claude", "--disallowedTools", "Agent", "Task", "--model", "demo"], ["claude", "--disallowed-tools=Task,Agent"]]) {
+      const w = await world();
+      await w.move({ wordsOf: () => words });
+      const command = w.fake.opened[0]!.command;
+      const said = command[command.indexOf("--disallowedTools") + 1] ?? "";
+      assert.ok(said.split(",").includes("Agent") && said.split(",").includes("Task"), command.join(" "));
+    }
+    // One of the two alone is some other wish, and is not read as this one.
+    const half = await world();
+    await half.move({ wordsOf: () => ["claude", "--disallowedTools", "Task"] });
+    assert.equal(half.fake.opened[0]!.command.includes("--disallowedTools"), false);
   });
 
   await t.test("the one-hop rule is about a conversation, not about a tab", async () => {
