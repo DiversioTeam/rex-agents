@@ -70,7 +70,7 @@ export async function record(stage) {
     let moved;
     while (!moved) {
       await film.alive();
-      if (Date.now() > end) throw new Error(`Waited 240s for the new tab. Claude shows:\n${film.texts[0]}`);
+      if (Date.now() > end) throw new Error(`Waited 90s for the new tab. Claude shows:\n${film.texts[0]}`);
       await delay(400);
       let listed = [];
       try {

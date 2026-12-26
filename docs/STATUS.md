@@ -33,6 +33,8 @@
 
 - On Linux with Claude Code 2.1 and Codex 0.179, between two real sign-ins: a Claude tab and a Codex tab were moved to another account by command, and one of each moved itself. Each copy answered with what it was told before the move. See [findings](quality/FINDINGS.md), rows Z.
 
+- After 0.7.0, on the same machine: a Claude Code tab in a pane 46 columns wide moved itself with a follow-up text of about 250 characters, more rows than its box shows. The text was sent in the new tab and answered. The four [README recordings](../README.md#see-it-in-action) are takes of real Claude Code and Codex panes made with this version.
+
 ## Not built
 
 - Directory-scoped writes on remote hosts or harnesses other than local Pi.
