@@ -20,7 +20,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, r
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { redactSecrets } from "../security/redact.js";
-import { type Seeded, type ShareReport, mendShare, seedClaudeNote, shareFolder, sharesConversations, signInSettingsFor } from "./sharing.js";
+import { type Seeded, type ShareReport, UNREADABLE, mendShare, seedClaudeNote, shareFolder, sharesConversations, signInSettingsFor } from "./sharing.js";
 
 export interface AccountProfile {
   /** The folder with the sign-in. `null` is the harness's usual folder. */
@@ -76,6 +76,7 @@ export const ACCOUNT_HARNESSES: Readonly<Record<string, AccountHarness>> = Objec
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_AUTH_TOKEN",
       "ANTHROPIC_BASE_URL",
+      "ANTHROPIC_CUSTOM_HEADERS",
       "ANTHROPIC_PROFILE",
       "ANTHROPIC_IDENTITY_TOKEN",
       "ANTHROPIC_IDENTITY_TOKEN_FILE",
@@ -760,6 +761,11 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
   const made: string[] = [];
   const raw = plain(asRead.get(note)?.raw.profiles);
   // Every folder is looked at before one is made: "nothing was changed" has to be true when it is said.
+  for (const harness of harnesses) {
+    if (!note.profiles[harness]?.[name] && Object.hasOwn(plain(raw[harness]), name)) {
+      throw new Error(`The note already has a ${harness} entry for "${name}" that this version doesn't understand. Mend or remove it by hand in ${getAccountsPath(env)}; nothing was changed.`);
+    }
+  }
   if (!opts.usual) {
     for (const harness of harnesses) {
       if (note.profiles[harness]?.[name]) continue;
@@ -812,7 +818,8 @@ function addAccountNow(nameIn: string | undefined, opts: AddAccountOptions, env:
   if (opts.usual && !opts.harnesses?.length && !note.accounts[name] && !made.some((harness) => ACCOUNT_HARNESSES[harness]!.checks)) {
     throw new Error("Nobody is signed in to Claude or Codex in the usual folders, so there is nothing to name. Sign in first, or name one harness with --harness.");
   }
-  note.accounts[name] = { label };
+  // Asking again, as for another label, takes nothing back that the person allowed.
+  note.accounts[name] = { label, ...(note.accounts[name]?.takesOver ? { takesOver: true as const } : {}) };
   recordIdentities(note, name, opts.usual ? made : [], env);
   writeAccounts(note, env);
   return listProfiles(env).filter((row) => row.account === name);
@@ -918,7 +925,8 @@ export function accountOptions(env: NodeJS.ProcessEnv = process.env): { accounts
       } catch {
         identity = null;
       }
-      if (identity) unnamed.push({ harness, ...one });
+      // The sign-in of an account that has a name, found in another folder, is that account's, not one without a name.
+      if (identity && !Object.values(note.profiles[harness] ?? {}).some((profile) => profile.identity === identity)) unnamed.push({ harness, ...one });
     }
   }
   return { accounts, unnamed };
@@ -988,6 +996,9 @@ function recordIdentities(note: AccountsNote, name: string, harnesses: readonly 
           `Two names for one sign-in would hide which plan is used. Sign in there with the other account, then run this again.`,
       );
     }
+    // The person allowed a take-over by the sign-in that was there then. Another one under this name has to be
+    // allowed again.
+    if (profile.identity && profile.identity !== now && note.accounts[name]) delete note.accounts[name]!.takesOver;
     profile.identity = now;
     unusable.delete(profile);
   }
@@ -1125,10 +1136,13 @@ function assess(harness: string, name: string, note: AccountsNote, env: NodeJS.P
   // start would link in. Then the sign-in in the folder is not what would be used, whatever it says. That never
   // lifts a refusal below: a sign-in that is somebody else's or can't be read stays refused, as it is or not.
   const elsewhere = signInSettingsFor(harness, home, usualHome(harness, env), known.overrides);
+  const settingsFile = harness === "codex" ? "config.toml" : "settings.json";
   const held = (): LaunchDecision =>
     refused(
-      `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
-        `Take that out of ${harness === "codex" ? "config.toml" : "settings.json"} in ${home}${profile.home === null ? "" : ` or ${usualHome(harness, env)}`}.` + AS_IS_HINT,
+      (elsewhere.includes(UNREADABLE)
+        ? `The ${harness} settings of "${name}" can't be read (${settingsFile} in ${home}), so it can't be told whether they name another credential. Nothing was started. Mend that file.`
+        : `The ${harness} settings of "${name}" name another credential (${elsewhere.join(", ")}), so its sign-in is not what would be used. Nothing was started. ` +
+          `Take that out of ${settingsFile} in ${home}${profile.home === null ? "" : ` or ${usualHome(harness, env)}`}.`) + AS_IS_HINT,
     );
   // A key stands in for a sign-in only when nobody named the account (a named account is started without keys),
   // only where the key gets to the peer, and never where the screen says that nothing starts.
@@ -1260,7 +1274,14 @@ export function recheckAccount(harness: string, started: StartedWith | null | un
     throw new Error(`The record of this peer names the account "${started.account}" and not the sign-in that was checked, so it can't be told whether it changed. Nothing was sent. Start a new peer.`);
   }
   const now = readSignIn(harness, started.folder, started.usual);
-  if (!now.unknown && now.identity === started.identity) return;
+  if (!now.unknown && now.identity === started.identity) {
+    // The same sign-in, and settings that name another credential since: then it is not what the peer uses.
+    const elsewhere = signInSettingsFor(harness, started.folder, started.folder, known.overrides);
+    if (elsewhere.length === 0) return;
+    throw new Error(
+      `The ${harness} settings of "${started.account}" ${elsewhere.includes(UNREADABLE) ? "can't be read" : `name another credential now (${elsewhere.join(", ")})`}, so its sign-in is not what this peer would use. Nothing was sent.`,
+    );
+  }
   throw new Error(
     `${harness} for "${started.account}" is ${now.identity ? "signed in as somebody else than when this peer started" : "no longer signed in"}. ` +
       `Nothing was sent. Sign in there with the right account, or start a new peer.`,

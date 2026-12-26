@@ -431,26 +431,38 @@ It checks first: the pane waits for a prompt with nothing typed, its conversatio
 account's sign-in is the recorded one. Then it opens a tab on that account that resumes a copy of the conversation
 (`claude --resume ID --fork-session`, `codex fork ID`), so the conversation it came from is never written by two
 programs and stays as the way back. Nothing is handed over until the new tab can be shown to hold the conversation, and
-the pane it came from is looked at once more. Only then do its aliases go to the new tab. A pane `rex-agents` started is
-closed (`--keep` leaves it); a pane you started is never closed.
+the pane it came from is looked at once more. Only then do its aliases go to the new tab, which is named for the account it
+is on. The pane it came from stays open as the way back until you close it; `--close` closes one that `rex-agents`
+started, and a pane you started is never closed.
+
+How the copy is shown to hold the conversation: Claude tells the terminal which conversation it runs, and leaves when it
+can't find the one it was to copy. Codex writes the copy down at once, with the conversation it was copied from. What a
+screen says counts for neither.
 
 The first reply on the new account reads the whole conversation again, at that account's cost. Whether a provider lets
-a conversation continue under another account is the provider's decision: if the first reply fails, the old tab still
-has everything.
+a conversation continue under another account is the provider's decision. It was tried with Claude between two Max
+accounts and worked. It was not tried with Codex, which marks each conversation with the account that made it. If the
+first reply fails, the old tab still has everything.
 
 #### Let agents move themselves
 
 An agent that sees its plan running out can move its own conversation, but only to an account you allowed:
 
 ```bash
-rex-agents account takeover personal on     # your word: agents may move their own work to personal without asking
+rex-agents account takeover personal on     # your word, typed at a terminal: agents may move their own work to personal
 rex-agents account move --self personal --then "Go on with the failing webhook test."   # typed by the agent
 rex-agents account move --status            # how it went
 ```
 
-`--self` checks at once what can never work, then leaves a waiter behind. When the agent's pane has rested (quiet twice
-in a row, with nothing said in between) the conversation opens as a copy on the other account and is told what to go on
-with. `account options --json` is read fresh at every call, so an account that was added, signed out or removed a
+`takeover NAME on` asks you to type the account's name at a terminal, and refuses a command that has none, as every
+command an agent runs. That is a threshold, not a lock: an agent that can write your files could write this one too.
+Signing in to another account under that name takes the word back.
+
+`--self` checks at once what can never work, then leaves one waiter behind for that one request. Before it acts the waiter
+asks again whether you still allow it, whether the time is up, and whether the pane still runs the program and the
+conversation the move was asked for. When the pane has rested (quiet twice in a row, with nothing said in between) the
+conversation opens as a copy on the other account and is told what to go on with, unless somebody typed in either tab
+meanwhile. A conversation that was moved this way is not moved on or back by an agent for six hours. `account options --json` is read fresh at every call, so an account that was added, signed out or removed a
 moment ago is as it is now, and a sign-in that has no name yet is named with the command that gives it one. The bundled
 skill tells every harness when to use these.
 

@@ -262,7 +262,8 @@ export const codexAdapter: HarnessAdapter = {
     // 4. Verified Codex TUI footer UUIDv7 (Codex prints its exact thread UUID in the TUI status footer).
     if (opts?.captureScreen) {
       try {
-        const footer = opts.captureScreen().split(/\r?\n/).slice(-12).join("\n");
+        // A copy says which conversation it was forked from. That id is the other one's, never its own.
+        const footer = opts.captureScreen().split(/\r?\n/).slice(-12).filter((line) => !/forked from/i.test(line)).join("\n");
         const m = footer.match(/\b(01[0-9a-f]{6}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12})\b/i);
         if (m?.[1]) {
           const threadId = m[1];

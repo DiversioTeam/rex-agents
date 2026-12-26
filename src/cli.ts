@@ -83,6 +83,7 @@ const VALUE_FLAGS = new Set([
   "--label",
   "--then",
   "--then-file",
+  "--request",
 ]);
 
 const HYPHEN_VALUE_FLAGS = new Set(["--search"]);
@@ -285,7 +286,7 @@ function shareLines(rows: ReturnType<typeof shareAccount>, all: boolean): string
     for (const name of row.diverged) {
       lines.push(
         `${all ? "  " : `${who}: `}${name} is no longer shared: something wrote a file of its own over the link, and it says something else than the usual one. ` +
-          `Compare ${join(row.home, name)} with ${join(row.hub, name)}, remove the one in the account's folder, then run: rex-agents account share ${row.account}`,
+          `Compare ${join(row.home, name.split(" ")[0]!)} with ${join(row.hub, name.split(" ")[0]!)} and decide which one to keep. Put that one in the usual folder as a file of its own (not a link), remove the other only after that, then run: rex-agents account share ${row.account}`,
       );
     }
   }
@@ -422,19 +423,17 @@ function runAccountCommand(flags: ParsedFlags, jsonOut: boolean): void {
       row.usual
         ? `Somebody is signed in to ${row.harness} in its usual folder, and that sign-in has no name. Name it: rex-agents account add NAME --usual --harness ${row.harness}`
         : `Somebody is signed in to ${row.harness} in ${row.folder}, and that sign-in has no name. Name it: rex-agents account add ${basename(row.folder)} --harness ${row.harness}, then: rex-agents account adopt ${basename(row.folder)} ${row.harness}`);
-    say({ accounts: shown, unnamed }, shown.length || loose.length
+    say({ accounts: shown, unnamed: harnesses.length ? unnamed.filter((row) => harnesses.includes(row.harness)) : unnamed }, shown.length || loose.length
       ? [shown.length ? table : "No accounts are named yet.", ...(why.length ? ["", ...why] : []), ...(loose.length ? ["", ...loose] : []),
         "", "ready: its recorded sign-in is the one in its folder. takes over: you allowed agents to move their own work there without asking."].join("\n")
       : "No accounts are named yet. Name what is signed in now: rex-agents account add company --usual");
     return;
   }
   if (sub === "takeover") {
-    const word = flags.positionals[2];
-    if (!name || (word !== "on" && word !== "off") || flags.positionals.length > 3) throw new Error("account takeover takes a name and on or off: rex-agents account takeover NAME on. Nothing was changed.");
-    setTakesOver(name, word === "on");
-    say({ account: name, takesOver: word === "on" }, word === "on"
-      ? `Agents may now move their own work to "${name}" without asking, when the account they run on is running out. Take it back with: rex-agents account takeover ${name} off`
-      : `Agents ask before moving anything to "${name}" again.`);
+    // "on" is asked for at a terminal, before this is reached. Taking the word back needs no asking.
+    if (!name || flags.positionals[2] !== "off" || flags.positionals.length > 3) throw new Error("account takeover takes a name and on or off: rex-agents account takeover NAME on. Nothing was changed.");
+    setTakesOver(name, false);
+    say({ account: name, takesOver: false }, `Agents ask before moving anything to "${name}" again.`);
     return;
   }
   if (sub === "share") {
@@ -793,28 +792,38 @@ async function main(): Promise<void> {
       if (flags.booleans.has("--status")) {
         const block = flags.positionals[1] ?? process.env.REX_BLOCK?.trim() ?? getRex().whoami().block_id;
         const status = block ? readMoveStatus(block) : null;
+        const told = status?.told === false ? ` What to go on with was not typed there (${String(status.note)}): say it yourself.` : "";
         console.log(jsonOut ? JSON.stringify(status, null, 2) : !status ? "No move of its own was asked for in this pane."
           : status.state === "waiting" ? `Waiting for this pane to come to rest, then its conversation moves to "${String(status.account)}".`
           : status.state === "unverified" ? String(status.note)
-          : status.state === "moved" ? `Moved to "${String(status.account)}" in ${String(status.to)}.${status.told === false ? ` What to go on with could not be typed there: ${String(status.note)}` : ""}`
+          : status.state === "moved" ? `Moved to "${String(status.account)}" in ${String(status.to)}.${told}`
+          : status.state === "diverged" ? `Copied to "${String(status.account)}" in ${String(status.to)}, but something was said here after the copy was made, and that is not in it.${told}`
           : `Not moved: ${String(status.why)}`);
+        if (status && !["waiting", "moved"].includes(String(status.state))) process.exitCode = 1;
         return;
       }
+      const forSelf = flags.booleans.has("--self") || flags.booleans.has("--waiter");
+      const notHere = forSelf ? ["--lease-id", "--allow-cross-repo"].find((flag) => flags.values.has(flag) || flags.booleans.has(flag)) ?? (flags.booleans.has("--close") ? "--close" : undefined) : undefined;
+      if (notHere) throw new Error(`${notHere} doesn't go with --self: an agent's own pane is never closed by its move, and needs no lease. Nothing was changed.`);
       if (flags.booleans.has("--self")) {
         const [, account, ...extra] = flags.positionals;
         if (!account || extra.length > 0) throw new Error("account move --self takes the account: rex-agents account move --self NAME [--then TEXT]. Nothing was changed.");
         const queued = queueSelfMove(getRex(), registry, { account, then, waitSeconds: flags.values.has("--wait") ? Number(flags.values.get("--wait")) : undefined, cli: fileURLToPath(import.meta.url) });
         console.log(jsonOut ? JSON.stringify(queued, null, 2) : [
-          `Checked. This conversation moves to "${queued.account}" as soon as this pane waits for a prompt with nothing typed${then?.trim() ? ", and the new tab is told what to go on with" : ""}.`,
+          `Asked for, not done yet. This conversation moves to "${queued.account}" as soon as this pane waits for a prompt with nothing typed${then?.trim() ? ", and the new tab is told what to go on with" : ""}.`,
           "End your turn now: nothing moves while you work. Stop or finish background work first, it does not move along.",
           `It gives up after ${Math.round(queued.waitSeconds / 60)} minutes. How it went: rex-agents account move --status`,
         ].join("\n"));
         return;
       }
       if (flags.booleans.has("--waiter")) {
-        const [, block, account] = flags.positionals;
-        if (!block || !account) throw new Error("account move --waiter takes the block and the account.");
-        const done = await waitAndMove(getRex(), registry, { target: block, account, self: true, waitSeconds: Number(flags.values.get("--wait") ?? 1800), then });
+        // Started by --self, for the one request it wrote. Without that request it does nothing.
+        const [, block] = flags.positionals;
+        const requestId = flags.values.get("--request");
+        if (!block || !requestId || then !== undefined) {
+          throw new Error("A waiter runs only for a move that was asked for with: rex-agents account move --self NAME. Nothing was changed.");
+        }
+        const done = await waitAndMove(getRex(), registry, { blockId: block, requestId });
         console.log(JSON.stringify(done));
         return;
       }
@@ -827,20 +836,45 @@ async function main(): Promise<void> {
       const moved = await moveToAccount(getRex(), registry, {
         target,
         account: name,
-        keep: flags.booleans.has("--keep"),
+        close: flags.booleans.has("--close"),
         allowCrossRepo: flags.booleans.has("--allow-cross-repo"),
         leaseId: flags.values.get("--lease-id"),
       });
       const names = moved.to.aliases.map((alias) => `@${alias}`).join(", ");
       const old = moved.oldPane === "closed"
         ? "The pane it came from is closed."
-        : `The pane it came from (${moved.from.blockId}) is still open${moved.from.account ? ` on "${moved.from.account}"` : ""}${moved.oldPaneNote ? `: ${moved.oldPaneNote}` : "."} What is said there from now on is not in the copy.`;
+        : `The pane it came from (${moved.from.blockId}) is still open${moved.from.account ? ` on "${moved.from.account}"` : ""}. ${moved.oldPaneNote ?? ""} What is said there from now on is not in the copy.`.replace(/\s+/g, " ");
       console.log(jsonOut ? JSON.stringify(moved, null, 2) : !moved.verified ? moved.oldPaneNote! : [
         `The conversation continues on "${moved.to.account}" in ${moved.to.blockId}${names ? ` (${names})` : ""}.`,
         "Its first reply there reads the whole conversation again, at that account's cost.",
         old,
       ].join("\n"));
       if (!moved.verified) process.exitCode = 1;
+      return;
+    }
+
+    if (cmd === "account" && flags.positionals[0] === "takeover" && flags.positionals[2] === "on" && flags.positionals.length === 3) {
+      // This is the person's word, so a person gives it: at a terminal, by typing the account's name. A command
+      // run by an agent has no terminal to be asked at. It is a threshold, not a lock: whoever can write the
+      // person's files can write this one too.
+      const name = flags.positionals[1]!;
+      if (!process.stdin.isTTY || !process.stdout.isTTY) {
+        throw new Error(
+          `Only a person at a terminal can allow that. Type it yourself in a terminal: rex-agents account takeover ${name} on. Nothing was changed.` +
+            (process.env.REX_BLOCK ? " If you are an agent: ask the user, and do not look for another way." : ""),
+        );
+      }
+      const { createInterface } = await import("node:readline/promises");
+      const ask = createInterface({ input: process.stdin, output: process.stdout });
+      let typed: string;
+      try {
+        typed = (await ask.question(`Agents on this machine will be able to move their own work to "${name}" without asking, and spend that plan.\nType the account's name to allow it: `)).trim();
+      } finally {
+        ask.close();
+      }
+      if (typed !== name) throw new Error("That is not the account's name. Nothing was changed.");
+      setTakesOver(name, true);
+      console.log(`Agents may now move their own work to "${name}" without asking, when the account they run on is running out. Take it back with: rex-agents account takeover ${name} off`);
       return;
     }
 

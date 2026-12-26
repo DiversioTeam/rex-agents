@@ -9,6 +9,7 @@ import { extractResumeUuidFromCommand } from "../src/adapters/claude.js";
 import { AdapterRegistry } from "../src/adapters/registry.js";
 import { addAccount, adoptAccount, getAccountHome } from "../src/core/accounts.js";
 import { conversationCwd, moveToAccount, queueSelfMove, readMoveStatus, waitAndMove } from "../src/core/move.js";
+import { readdirSync, statSync } from "node:fs";
 import { setTakesOver } from "../src/core/accounts.js";
 import type { NewPaneResult, RexBlockModes, RexBlockProcess, RexBlockSummary, RexClient, RexResumeRecord, RexSessionInspect, RexSessionSummary, RexWhoami, RexWindowSummary } from "../src/rex/client.js";
 import type { Osc7501Record } from "../src/rex/osc.js";
@@ -46,7 +47,12 @@ class FakeRex {
   getBlockResumeRecords(blockId: string): RexResumeRecord[] { return this.resumes.get(blockId) ?? []; }
   getBlockTitle(): string { return ""; }
   getBlockModes(): RexBlockModes { return { screen: "primary" } as RexBlockModes; }
-  captureBlock(blockId: string): string { return this.screens.get(blockId) ?? ""; }
+  onCapture?: (block: string) => void;
+  captureBlock(blockId: string): string {
+    const screen = this.screens.get(blockId) ?? "";
+    this.onCapture?.(blockId);
+    return screen;
+  }
   typed: { block: string; text: string }[] = [];
   /** What a pane does with a paste: it shows it in its input, and takes it when Enter is allowed. */
   async submitText(block: string, text: string, delivery: { confirmPaste: () => Promise<void> }): Promise<void> {
@@ -152,7 +158,7 @@ async function world(opts: { leased?: boolean } = {}): Promise<World> {
 test("a conversation moves to another account as a copy in a new tab, and its names go with it", async () => {
   const w = await world({ leased: true });
   const before = readFileSync(w.talk, "utf8");
-  const moved = await w.move();
+  const moved = await w.move({ close: true });
 
   // One tab, on the other account, as a copy of that conversation under an id of its own.
   assert.equal(w.fake.opened.length, 1);
@@ -164,7 +170,8 @@ test("a conversation moves to another account as a copy in a new tab, and its na
   const copy = command[at + 4]!;
   assert.match(copy, /^[0-9a-f-]{36}$/);
   assert.notEqual(copy, OLD);
-  assert.equal(name, "Billing fix");
+  // The old tab stays, so the new one says which account it is on.
+  assert.equal(name, "Billing fix (personal)");
   assert.equal(cwd, w.cwd);
   // The command really starts something on that account: env's options stand before what it sets.
   const tried = spawnSync(command[0]!, [...command.slice(1, command.indexOf(process.execPath)), "sh", "-c", 'printf %s "$CLAUDE_CONFIG_DIR"'], { encoding: "utf8", env: { PATH: process.env.PATH } });
@@ -181,23 +188,26 @@ test("a conversation moves to another account as a copy in a new tab, and its na
   const bound = readAccountBinding("block:new1", w.env);
   assert.equal(bound.state === "found" ? bound.binding.account : null, "personal");
   assert.equal(bound.state === "found" ? bound.binding.identity : null, "org-personal");
-  // The pane rex-agents had started is closed, after the new one was up. What was said is as it was.
+  // Asked to, the pane rex-agents had started is closed, after the new one was up. What was said is as it was.
   assert.equal(moved.oldPane, "closed");
   assert.deepEqual(w.fake.closedBlocks, ["block:work"]);
   assert.equal(readFileSync(w.talk, "utf8"), before);
 });
 
-test("a person's pane is never closed by a move, and --keep leaves a started one open too", async () => {
+test("the pane it came from stays open as the way back, and a person's pane is never closed", async () => {
+  // Whether the copy's first reply works is known only after it. So nothing is closed unless that was asked.
+  const started = await world({ leased: true });
+  const kept = await started.move();
+  assert.equal(kept.oldPane, "left_open");
+  assert.match(kept.oldPaneNote!, /Close it once the copy has answered: rex-agents close block:work\. Until then it is the way back/);
+  assert.deepEqual(started.fake.closedBlocks, []);
+  assert.deepEqual(kept.to.aliases, ["billing"]);
+
   const person = await world();
-  const moved = await person.move();
+  const moved = await person.move({ close: true });
   assert.equal(moved.oldPane, "left_open");
   assert.match(moved.oldPaneNote!, /A person started it/);
   assert.deepEqual(person.fake.closedBlocks, []);
-  assert.deepEqual(moved.to.aliases, ["billing"]);
-
-  const kept = await world({ leased: true });
-  assert.equal((await kept.move({ keep: true })).oldPane, "left_open");
-  assert.deepEqual(kept.fake.closedBlocks, []);
 });
 
 test("a move that can't be proven safe opens nothing", async (t) => {
@@ -373,17 +383,28 @@ test("an agent moves its own conversation only where the person allowed it, and 
     w.env.REX_BLOCK = "block:work";
     return w;
   };
-  // A stand-in for the command the waiter is started with: it writes down what it was given.
+  // A stand-in for the command the waiter is started with: it writes down what it was given, and stays a moment.
   const recorder = (dir: string) => {
     const file = join(dir, "waiter.mjs");
-    writeFileSync(file, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(join(dir, "waiter.json"))}, JSON.stringify({ argv: process.argv.slice(2), block: process.env.REX_BLOCK ?? null, home: process.env.HOME }));`);
+    writeFileSync(file, `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(join(dir, "waiter.json"))}, JSON.stringify({ argv: process.argv.slice(2), block: process.env.REX_BLOCK ?? null, home: process.env.HOME })); setTimeout(() => {}, 1200);`);
     return file;
   };
+  // The agent asks. From then on it is the waiter that acts, and the waiter is nobody's pane.
+  const ask = (w: World, extra: Record<string, unknown> = {}) => {
+    setTakesOver("personal", true, w.env);
+    const queued = queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env, ...extra });
+    delete w.env.REX_BLOCK;
+    return queued;
+  };
+  const wait = (w: World, id: string, extra: Record<string, unknown> = {}) =>
+    waitAndMove(w.rex, w.registry, { blockId: "block:work", requestId: id, pollMs: 60, settleMs: 20, bootTimeoutMs: 8000, env: w.env, ...extra });
+  const moves = (w: World) => join(w.env.REX_AGENTS_STATE_DIR!, "moves");
+  const leftovers = (w: World) => readdirSync(moves(w)).filter((name) => /request|then/.test(name));
 
   await t.test("not without the person's word", async () => {
     const w = await own();
     assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }),
-      /"personal" is not marked as an account that takes over, so an agent may not move itself there on its own\. Ask the user\. They allow it once with: rex-agents account takeover personal on\. Nothing was changed/);
+      /"personal" is not marked as an account that takes over, so an agent may not move itself there on its own\. Ask the user\. They allow it themselves, in a terminal, with: rex-agents account takeover personal on\. Nothing was changed/);
     assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "holiday", cli: recorder(w.env.HOME!), env: w.env }), /No account named "holiday"/);
     assert.equal(existsSync(join(w.env.HOME!, "waiter.json")), false);
     assert.equal(readMoveStatus("block:work", w.env), null);
@@ -394,12 +415,15 @@ test("an agent moves its own conversation only where the person allowed it, and 
     setTakesOver("personal", true, w.env);
     setTakesOver("company", true, w.env);
     assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "company", cli: recorder(w.env.HOME!), env: w.env }), /already on "company"/);
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", waitSeconds: Number("10m"), cli: recorder(w.env.HOME!), env: w.env }), /--wait is a number of seconds between 30 and 21600/);
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", waitSeconds: 5, cli: recorder(w.env.HOME!), env: w.env }), /--wait is a number of seconds/);
     writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
     assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }), /not as the one recorded\. Nothing was changed\./);
     assert.equal(existsSync(join(w.env.HOME!, "waiter.json")), false);
+    assert.deepEqual(existsSync(moves(w)) ? leftovers(w) : [], []);
   });
 
-  await t.test("allowed, it leaves a waiter behind that is nobody's pane", async () => {
+  await t.test("allowed, it leaves one waiter behind that is nobody's pane, for one request", async () => {
     const w = await own();
     setTakesOver("personal", true, w.env);
     // The agent asks while it works: that is no reason to refuse, the waiter waits.
@@ -408,23 +432,35 @@ test("an agent moves its own conversation only where the person allowed it, and 
     assert.equal(queued.blockId, "block:work");
     assert.equal(queued.waitSeconds, 600);
     assert.equal(readMoveStatus("block:work", w.env)!.state, "waiting");
+    // Asked again while that waiter runs, as after an answer that was not understood: no second waiter.
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", then: "Something else.", cli: recorder(w.env.HOME!), env: w.env }), /A move of this pane to "personal" is already waiting/);
     const record = join(w.env.HOME!, "waiter.json");
     for (let i = 0; i < 100 && !existsSync(record); i++) await new Promise((done) => setTimeout(done, 50));
     const seen = JSON.parse(readFileSync(record, "utf8")) as { argv: string[]; block: string | null; home: string };
-    assert.deepEqual(seen.argv.slice(0, 7), ["account", "move", "block:work", "personal", "--waiter", "--wait", "600"]);
-    assert.equal(seen.argv[7], "--then-file");
-    assert.equal(readFileSync(seen.argv[8]!, "utf8"), "Go on with the webhook tests.");
+    // The waiter is told which request is its own, and nothing else: not the account, not the text.
+    assert.deepEqual(seen.argv, ["account", "move", "--waiter", "block:work", "--request", queued.id]);
     assert.equal(seen.block, null, "the waiter must not take the pane for its caller");
     assert.equal(seen.home, w.env.HOME);
     assert.equal(w.fake.opened.length, 0, "asking opens nothing");
+    // What to go on with is kept for that one request, readable by its owner only.
+    const texts = readdirSync(moves(w)).filter((name) => name.endsWith(".then.txt"));
+    assert.equal(texts.length, 1);
+    assert.equal(readFileSync(join(moves(w), texts[0]!), "utf8"), "Go on with the webhook tests.");
+    assert.equal(statSync(join(moves(w), texts[0]!)).mode & 0o777, 0o600);
+    // The waiter is gone and nothing was moved: "waiting" would be a lie, and a new move may be asked for.
+    await new Promise((done) => setTimeout(done, 1600));
+    const after = readMoveStatus("block:work", w.env)!;
+    assert.equal(after.state, "failed");
+    assert.match(String(after.why), /The waiter that was to move it is gone, so nothing was moved/);
+    assert.equal(queueSelfMove(w.rex, w.registry, { account: "personal", cli: recorder(w.env.HOME!), env: w.env }).blockId, "block:work");
   });
 
   await t.test("the waiter moves it when the pane has rested, and tells the new tab what to go on with", async () => {
     const w = await own();
+    const queued = ask(w, { then: "Go on with the webhook tests." });
     w.fake.statuses.set("block:work", [{ state: "working", app: "claude-code", owner: { pid: process.pid } }] as Osc7501Record[]);
     setTimeout(() => w.fake.statuses.set("block:work", [{ state: "idle", app: "claude-code", owner: { pid: process.pid } }] as Osc7501Record[]), 400);
-    delete w.env.REX_BLOCK;
-    const moved = await waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 30, pollMs: 60, settleMs: 20, then: "Go on with the webhook tests.", env: w.env });
+    const moved = await wait(w, queued.id);
     assert.equal(moved.to.blockId, "block:new1");
     assert.equal(moved.oldPane, "left_open");
     assert.equal(moved.told, true);
@@ -433,27 +469,103 @@ test("an agent moves its own conversation only where the person allowed it, and 
     const status = readMoveStatus("block:work", w.env)!;
     assert.equal(status.state, "moved");
     assert.equal(status.to, "block:new1");
+    // The request was used up, and what the agent wrote is not kept.
+    assert.deepEqual(leftovers(w), []);
+    await assert.rejects(wait(w, queued.id), /A waiter runs only for a move that was asked for/);
+    assert.equal(w.fake.opened.length, 1);
+
+    // Where it arrived, it stays: the agent there does not move it on or back on its own.
+    setTakesOver("company", true, w.env);
+    w.env.REX_BLOCK = "block:new1";
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "company", cli: recorder(w.env.HOME!), env: w.env }),
+      /This conversation was moved here 1 minutes ago, from "company"\. It is not moved on or back on its own: tell the user that this account is running out too\. Nothing was changed/);
+  });
+
+  await t.test("a waiter without a request of its own does nothing", async () => {
+    const w = await own();
+    setTakesOver("personal", true, w.env);
+    delete w.env.REX_BLOCK;
+    await assert.rejects(wait(w, "made-up"), /A waiter runs only for a move that was asked for with: rex-agents account move --self NAME\. Nothing was changed/);
+    // Nor for a request that somebody wrote by hand for an account the person never allowed.
+    setTakesOver("personal", false, w.env);
+    mkdirSync(moves(w), { recursive: true });
+    writeFileSync(join(moves(w), "block_work.request.json"), JSON.stringify({ id: "by-hand", blockId: "block:work", account: "personal", harness: "claude", pid: process.pid, startedAt: null, conversation: OLD, folder: w.personal, identity: "org-personal", deadline: Date.now() + 60_000 }));
+    await assert.rejects(wait(w, "by-hand"), /not marked as an account that takes over/);
+    assert.equal(w.fake.opened.length, 0);
+  });
+
+  await t.test("the person takes the word back while it waits: nothing moves", async () => {
+    const w = await own();
+    const queued = ask(w);
+    setTakesOver("personal", false, w.env);
+    await assert.rejects(wait(w, queued.id), /not marked as an account that takes over/);
+    assert.equal(w.fake.opened.length, 0);
+    assert.equal(readMoveStatus("block:work", w.env)!.state, "failed");
+    assert.deepEqual(leftovers(w), []);
+  });
+
+  await t.test("the account is another sign-in than when the move was asked for: nothing moves", async () => {
+    const w = await own();
+    const queued = ask(w);
+    writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-holiday" } }));
+    adoptAccount("personal", ["claude"], w.env);
+    // Another sign-in under the name is not the one the person allowed.
+    await assert.rejects(wait(w, queued.id), /not marked as an account that takes over/);
+    // And allowed again, it is still not the account this move was asked for.
+    const again = await own();
+    const second = ask(again);
+    writeFileSync(join(again.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-holiday" } }));
+    adoptAccount("personal", ["claude"], again.env);
+    setTakesOver("personal", true, again.env);
+    await assert.rejects(wait(again, second.id), /"personal" is another folder or another sign-in than when this move was asked for/);
+    assert.equal(again.fake.opened.length + w.fake.opened.length, 0);
+  });
+
+  await t.test("another conversation or another program in that pane later is not the one to move", async () => {
+    const other = "99999999-2222-4333-8444-555555555555";
+    const w = await own();
+    const queued = ask(w, { then: "Go on with the webhook tests." });
+    // The person opens another conversation in that pane before it rests.
+    const file = join(w.talk, "..", `${other}.jsonl`);
+    writeFileSync(file, readFileSync(w.talk, "utf8"));
+    registerPaneSession({ blockId: "block:work", pid: process.pid, harness: "claude", sessionId: other, transcriptPath: file, cwd: w.cwd }, w.env);
+    await assert.rejects(wait(w, queued.id), /Another program or another conversation runs in that pane than the one this move was asked for\. Nothing was moved/);
+    assert.equal(w.fake.opened.length, 0);
+    assert.deepEqual(w.fake.typed, []);
+    assert.deepEqual(leftovers(w), []);
+
+    const restarted = await own();
+    const asked = ask(restarted);
+    const pid = restarted.stand();
+    restarted.fake.processes.set("block:work", { foreground: { pid, name: "claude", cwd: restarted.cwd } });
+    restarted.fake.statuses.set("block:work", [{ state: "idle", app: "claude-code", owner: { pid } }] as Osc7501Record[]);
+    registerPaneSession({ blockId: "block:work", pid, harness: "claude", sessionId: OLD, transcriptPath: restarted.talk, cwd: restarted.cwd }, restarted.env);
+    await assert.rejects(wait(restarted, asked.id), /Another program or another conversation/);
+    assert.equal(restarted.fake.opened.length, 0);
   });
 
   await t.test("a pane that never rests is not moved, and that is written down", async () => {
     const w = await own();
+    const queued = ask(w);
     w.fake.statuses.set("block:work", [{ state: "working", app: "claude-code", owner: { pid: process.pid } }] as Osc7501Record[]);
-    delete w.env.REX_BLOCK;
-    await assert.rejects(waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 0.4, pollMs: 60, env: w.env }), /did not come to rest/);
+    const path = join(moves(w), "block_work.request.json");
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), deadline: Date.now() + 400 }));
+    await assert.rejects(wait(w, queued.id), /did not come to rest in time, so nothing was moved/);
     assert.equal(w.fake.opened.length, 0);
     assert.equal(readMoveStatus("block:work", w.env)!.state, "gave_up");
+    assert.deepEqual(leftovers(w), []);
   });
 
   await t.test("quiet for one look is not rest: something said in between starts the wait again", async () => {
     const w = await own();
-    delete w.env.REX_BLOCK;
+    const queued = ask(w);
     let said = 0;
     const talking = setInterval(() => {
       if (said++ < 4) appendFileSync(w.talk, JSON.stringify({ type: "user", message: { role: "user", content: `more ${said}` } }) + "\n");
     }, 50);
     t.after(() => clearInterval(talking));
     const started = Date.now();
-    await waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 30, pollMs: 80, settleMs: 20, env: w.env });
+    await wait(w, queued.id, { pollMs: 80 });
     assert.ok(Date.now() - started >= 200, "it moved while the conversation was still being written");
     assert.match(readFileSync(w.talk, "utf8"), /more 4/);
     // And it opened one tab, once: not a tab at every quiet look, closed again when the next line came.
@@ -461,11 +573,60 @@ test("an agent moves its own conversation only where the person allowed it, and 
     assert.deepEqual(w.fake.closedBlocks, []);
   });
 
+  await t.test("something said in the old tab after the copy was made: the copy is not told to go on", async () => {
+    const w = await own();
+    const queued = ask(w, { then: "Go on with the webhook tests." });
+    // The last look at the old pane has passed. Then the person types one more thing there.
+    w.fake.onCapture = (block) => {
+      if (block === "block:work" && w.fake.opened.length === 1 && !readFileSync(w.talk, "utf8").includes("one more thing")) {
+        appendFileSync(w.talk, JSON.stringify({ type: "user", message: { role: "user", content: "one more thing" } }) + "\n");
+      }
+    };
+    const moved = await wait(w, queued.id);
+    assert.equal(moved.diverged, true);
+    assert.equal(moved.told, false);
+    assert.match(moved.oldPaneNote!, /Something was said there after the copy was made, and that is not in the copy/);
+    assert.deepEqual(w.fake.typed, [], "two agents would go on from two different points");
+    assert.equal(readMoveStatus("block:work", w.env)!.state, "diverged");
+  });
+
+  await t.test("what to go on with is typed only into the copy, while it waits with nothing typed", async () => {
+    for (const spoil of ["draft", "busy", "restarted", "signed-out"] as const) {
+      const w = await own();
+      const queued = ask(w, { then: "Go on with the webhook tests." });
+      const up = w.fake.onOpen!;
+      w.fake.onOpen = (block, command) => {
+        up(block, command);
+        // Somebody began to type in the new tab while it came up.
+        if (spoil === "draft") w.fake.screens.set(block, "● Done.\n❯ wait, I am typing here\n");
+        // Or: the copy is shown and handed over, and then, before the text is typed, something changes there.
+        let done = false;
+        w.fake.onCapture = (seen) => {
+          if (done || seen !== block || listPaneAliases({ blockId: block }, w.env).length === 0) return;
+          done = true;
+          if (spoil === "busy") w.fake.statuses.set(block, [{ state: "working", app: "claude-code", owner: { pid: (w.fake.processes.get(block)!.foreground as { pid: number }).pid } }] as Osc7501Record[]);
+          if (spoil === "restarted") {
+            const pid = w.stand();
+            w.fake.processes.set(block, { foreground: { pid, name: "claude", cwd: w.cwd } });
+            w.fake.statuses.set(block, [{ state: "idle", app: "claude-code", owner: { pid } }] as Osc7501Record[]);
+          }
+          if (spoil === "signed-out") writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
+        };
+      };
+      const moved = await wait(w, queued.id);
+      assert.equal(moved.verified, true, spoil);
+      assert.equal(moved.told, false, spoil);
+      assert.deepEqual(w.fake.typed, [], spoil);
+      assert.match(moved.toldNote!, { draft: /something is typed in the new tab already/, busy: /busy or waits at a question/, restarted: /another program runs in the new tab now/, "signed-out": /signed in as somebody else|no longer signed in/ }[spoil], spoil);
+      assert.equal(readMoveStatus("block:work", w.env)!.told, false);
+    }
+  });
+
   await t.test("what goes wrong for good while it waits stops the waiter, in words", async () => {
     const w = await own();
-    delete w.env.REX_BLOCK;
+    const queued = ask(w);
     writeFileSync(join(w.personal, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "org-somebody" } }));
-    await assert.rejects(waitAndMove(w.rex, w.registry, { target: "block:work", account: "personal", self: true, waitSeconds: 30, pollMs: 40, settleMs: 20, env: w.env }), /not as the one recorded/);
+    await assert.rejects(wait(w, queued.id), /not as the one recorded/);
     assert.equal(w.fake.opened.length, 0);
     const status = readMoveStatus("block:work", w.env)!;
     assert.equal(status.state, "failed");
@@ -570,4 +731,188 @@ test("what the review of the move found stays found", async (t) => {
     rmSync(join(w.personal, ".claude.json"));
     await assert.rejects(w.move(), (err: Error) => !/--as-is/.test(err.message) && /Nothing was changed/.test(err.message));
   });
+});
+
+const CHILD = "22222222-3333-4444-8555-666666666666";
+
+/** The same for Codex: a pane whose conversation is a rollout file in the usual folder's sessions. */
+async function codexWorld(): Promise<{ fake: FakeRex; env: NodeJS.ProcessEnv; cwd: string; talk: string; personal: string; day: string; move: (extra?: Record<string, unknown>) => ReturnType<typeof moveToAccount> }> {
+  const dir = mkdtempSync(join(tmpdir(), "rex-agents-move-codex-"));
+  made.push(dir);
+  const cwd = process.cwd();
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: join(dir, ".config"), XDG_DATA_HOME: join(dir, ".local", "share"), REX_AGENTS_STATE_DIR: join(dir, "state"), REX_BLOCK: "block:caller" };
+  const now = new Date();
+  const day = join(dir, ".codex", "sessions", String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0"));
+  mkdirSync(day, { recursive: true });
+  writeFileSync(join(dir, ".codex", "auth.json"), JSON.stringify({ tokens: { account_id: "acct-company" } }));
+  const talk = join(day, `rollout-2026-01-01T00-00-00-${OLD}.jsonl`);
+  writeFileSync(talk, JSON.stringify({ type: "session_meta", payload: { id: OLD, cwd } }) + "\n" + JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix the billing webhook" }] } }) + "\n");
+  addAccount("company", { usual: true, harnesses: ["codex"] }, env);
+  addAccount("personal", { harnesses: ["codex"] }, env);
+  const personal = getAccountHome("codex", "personal", env);
+  writeFileSync(join(personal, "auth.json"), JSON.stringify({ tokens: { account_id: "acct-personal" } }));
+  adoptAccount("personal", ["codex"], env);
+
+  const fake = new FakeRex();
+  fake.blocks = [
+    { block_id: "block:caller", window_id: "window:caller", creator_name: "com.superlogical.terminal" },
+    { block_id: "block:work", window_id: "window:work", creator_name: "com.superlogical.terminal" },
+  ] as RexBlockSummary[];
+  fake.processes.set("block:caller", { foreground: { pid: process.ppid, name: "zsh", cwd } });
+  // Codex on Linux shows nobody its folder.
+  fake.processes.set("block:work", { foreground: { pid: process.pid, name: "codex" } });
+  fake.statuses.set("block:work", [{ state: "idle", app: "codex", owner: { pid: process.pid } }] as Osc7501Record[]);
+  fake.screens.set("block:work", "• Done.\n› Ask Codex to do anything\n");
+  registerPaneSession({ blockId: "block:work", pid: process.pid, harness: "codex", sessionId: OLD, transcriptPath: talk, cwd }, env);
+  writeAccountBinding({ blockId: "block:work", harness: "codex", account: "company", folder: join(dir, ".codex"), usual: true, identity: "acct-company", unchecked: false, pid: process.pid }, env);
+  await setPaneAlias({ alias: "billing", blockId: "block:work", serverInstanceId: "instance-1", hostId: "host-local", harness: "codex" }, env);
+  const { leaseId } = await createPreSpawnLease({ hostId: "host-local", serverInstanceId: "instance-1", sessionId: "session:1", harness: "codex", cwd, ephemeral: false, account: "company", ownerBlockId: "block:caller" }, env);
+  await updateLease(leaseId, { status: "active", blockId: "block:work", spawnedPid: process.pid, spawnedStartSig: getProcessStartSignature(process.pid) }, env);
+  const real = new AdapterRegistry(undefined, { loadUserDeclarative: false });
+  const registry = new AdapterRegistry(real.list().map((one) => ({ ...one, resolveBinary: () => ({ executable: process.execPath, prefixArgs: [], source: "path" as const }) })));
+  const move = (extra: Record<string, unknown> = {}) => moveToAccount(fake as unknown as RexClient, registry, { target: "@billing", account: "personal", settleMs: 20, bootTimeoutMs: 8000, env, ...extra });
+  return { fake, env, cwd, talk, personal, day, move };
+}
+
+test("a Codex conversation moves by the copy that Codex itself writes down, never by what a screen says", async (t) => {
+  const up = (w: Awaited<ReturnType<typeof codexWorld>>, writes: boolean, screen = "› Ask Codex to do anything\n") => {
+    w.fake.onOpen = (block) => {
+      const child = spawn("sleep", ["120"], { stdio: "ignore" });
+      child.unref();
+      children.push(child);
+      w.fake.processes.set(block, { foreground: { pid: child.pid!, name: "codex" } });
+      w.fake.statuses.set(block, [{ state: "idle", app: "codex", owner: { pid: child.pid! } }] as Osc7501Record[]);
+      w.fake.screens.set(block, screen);
+      // Codex writes the copy down at once, under an id of its own, with what it was copied from.
+      if (writes) writeFileSync(join(w.day, `rollout-2026-01-01T00-00-05-${CHILD}.jsonl`), JSON.stringify({ type: "session_meta", payload: { id: CHILD, cwd: w.cwd, forked_from_id: OLD } }) + "\n");
+    };
+  };
+
+  await t.test("found by its alias though its folder is hidden, and proven by the copy's own file", async () => {
+    const w = await codexWorld();
+    // A long conversation: what the copy says about itself has long scrolled off its screen.
+    up(w, true, "…the last lines of a long answer…\n› Ask Codex to do anything\n");
+    const before = readFileSync(w.talk, "utf8");
+    const moved = await w.move();
+    const { command, cwd } = w.fake.opened[0]!;
+    assert.ok(command.includes(`CODEX_HOME=${w.personal}`), command.join(" "));
+    assert.equal(command[command.indexOf(process.execPath) + 1], "fork");
+    assert.equal(command.at(-1), OLD);
+    assert.equal(cwd, w.cwd);
+    assert.equal(moved.verified, true);
+    assert.equal(moved.to.conversation, CHILD, "the copy has an id of its own, and it is known");
+    assert.deepEqual(moved.to.aliases, ["billing"]);
+    assert.equal(readFileSync(w.talk, "utf8"), before);
+    // What is read for the new pane from now on is the copy, never the conversation it came from.
+    const { readPaneRegistration } = await import("../src/rex/state.js");
+    const pid = (w.fake.processes.get("block:new1")!.foreground as { pid: number }).pid;
+    assert.equal(readPaneRegistration("block:new1", pid, w.env)?.sessionId, CHILD);
+  });
+
+  await t.test("a screen that says it is a copy proves nothing", async () => {
+    const w = await codexWorld();
+    up(w, false, `• Thread forked from ${OLD}\n› Ask Codex to do anything\n`);
+    const moved = await w.move();
+    assert.equal(moved.verified, false);
+    assert.equal(moved.to.conversation, null);
+    assert.deepEqual(moved.to.aliases, []);
+    assert.equal(listPaneAliases({ blockId: "block:work" }, w.env)[0]?.alias, "billing");
+    assert.deepEqual(w.fake.closedBlocks, []);
+  });
+
+  await t.test("a copy of some other conversation, or an older copy of this one, is not it", async () => {
+    const w = await codexWorld();
+    up(w, false);
+    const other = join(w.day, `rollout-2026-01-01T00-00-05-${CHILD}.jsonl`);
+    writeFileSync(other, JSON.stringify({ type: "session_meta", payload: { id: CHILD, cwd: w.cwd, forked_from_id: "77777777-3333-4444-8555-666666666666" } }) + "\n");
+    const old = join(w.day, "rollout-2025-01-01T00-00-00-88888888-3333-4444-8555-666666666666.jsonl");
+    writeFileSync(old, JSON.stringify({ type: "session_meta", payload: { id: "88888888-3333-4444-8555-666666666666", cwd: w.cwd, forked_from_id: OLD } }) + "\n");
+    const { utimesSync } = await import("node:fs");
+    utimesSync(old, new Date(Date.now() - 3_600_000), new Date(Date.now() - 3_600_000));
+    assert.equal((await w.move()).verified, false);
+  });
+
+  await t.test("the id of what a pane was forked from is never taken for the pane's own", () => {
+    const codex = new AdapterRegistry(undefined, { loadUserDeclarative: false }).get("codex")!;
+    const screen = `• Thread forked from ${"01a2af52-5582-7721-af34-e8a776129148"}\n› Ask Codex to do anything\n`;
+    const ref = codex.resolveTranscript({ blockId: "block:x", title: "", process: { foreground: { pid: 1, name: "codex" } }, statusRecords: [], resumeRecords: [] }, { adapterId: "codex", harnessPid: 1, isForegroundItself: true }, { captureScreen: () => screen, env: { HOME: "/nonexistent" } });
+    assert.equal(ref.sessionId, undefined);
+    assert.equal(ref.confidence, "none");
+  });
+});
+
+test("what the second review of the move found stays found", async (t) => {
+  await t.test("Claude reports another conversation than the one it was started with: not moved", async () => {
+    const w = await world({ leased: true });
+    w.fake.resumes.set("block:work", [{ program: "claude", rule: "claude", command: ["claude", "--resume", "99999999-2222-4333-8444-555555555555"], owner: { pid: process.pid } }] as RexResumeRecord[]);
+    await assert.rejects(w.move(), /was started with one conversation and reports another now, so it can't be told for certain which one runs there\. Nothing was changed/);
+    assert.equal(w.fake.opened.length, 0);
+  });
+  await t.test("what another program told the terminal about the copy's id proves nothing", async () => {
+    const w = await world({ leased: true });
+    const before = w.fake.onOpen!;
+    w.fake.onOpen = (block, command) => {
+      before(block, command);
+      w.fake.resumes.set(block, [{ program: "claude", rule: "claude", command: ["claude", "--resume", command[command.indexOf("--session-id") + 1]!], owner: { pid: 1 } }] as RexResumeRecord[]);
+    };
+    assert.equal((await w.move()).verified, false);
+  });
+  await t.test("a pane that runs read-only gets a read-only copy, whoever started it", async () => {
+    const w = await world();
+    // Started by hand in plan mode: nobody's lease says so, the program's own words do.
+    w.fake.processes.set("block:work", { foreground: { pid: process.pid, name: "claude", cwd: w.cwd, cmdline: ["claude", "--permission-mode", "plan"] } as RexBlockProcess["foreground"] });
+    await w.move();
+    const command = w.fake.opened[0]!.command;
+    const peer = (await import("../src/core/discovery.js")).discoverAgents(w.rex, w.registry, { sessionId: "all", allowCrossRepo: true, includeSelf: true, env: w.env }).agents.find((one) => one.blockId === "block:work")!;
+    if (peer.privilege === "read-only") assert.deepEqual(command.slice(command.indexOf("--permission-mode"), command.indexOf("--permission-mode") + 2), ["--permission-mode", "plan"], command.join(" "));
+    else t.diagnostic(`this pane's posture reads as "${peer.privilege}" here, so the copy got the usual permissions`);
+  });
+  await t.test("a stale lease named for a pane that was restarted by hand is not the pane's", async () => {
+    const w = await world();
+    const other = w.stand();
+    const { leaseId } = await createPreSpawnLease({ hostId: "host-local", serverInstanceId: "instance-1", sessionId: "session:1", harness: "claude", cwd: w.cwd, ephemeral: false, ownerBlockId: "block:caller" }, w.env);
+    await updateLease(leaseId, { status: "active", blockId: "block:work", spawnedPid: other, spawnedStartSig: getProcessStartSignature(other) }, w.env);
+    await assert.rejects(w.move({ target: "block:work", leaseId }), /not under the lease/);
+    assert.equal(w.fake.opened.length, 0);
+  });
+  await t.test("an agent's own account is known from its own shell, also where the system shows nobody's folder", async () => {
+    const w = await world();
+    setTakesOver("personal", true, w.env);
+    // The agent runs on personal, in a pane nobody recorded: a move there would only read it all again.
+    w.env.REX_BLOCK = "block:work";
+    w.env.CLAUDE_CONFIG_DIR = w.personal;
+    const { getStateRoot } = await import("../src/rex/state.js");
+    rmSync(join(getStateRoot(w.env), "account-bindings"), { recursive: true, force: true });
+    assert.throws(() => queueSelfMove(w.rex, w.registry, { account: "personal", cli: "/nonexistent", env: w.env }), /already on "personal"\. Nothing was changed/);
+  });
+});
+
+test("the commands refuse what a waiter or an agent may not do", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rex-agents-move-cli2-"));
+  made.push(dir);
+  const env = { PATH: process.env.PATH, HOME: dir, XDG_CONFIG_HOME: join(dir, ".config"), XDG_DATA_HOME: join(dir, ".data"), REX_AGENTS_STATE_DIR: join(dir, "state") };
+  mkdirSync(join(dir, ".codex"), { recursive: true });
+  writeFileSync(join(dir, ".codex", "auth.json"), JSON.stringify({ tokens: { account_id: "acct-company" } }));
+  addAccount("company", { usual: true, harnesses: ["codex"] }, env);
+  const cli = join(process.cwd(), "dist", "src", "cli.js");
+  const run = (args: string[], extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [cli, "account", ...args], { encoding: "utf8", env: { ...env, ...extra } });
+  // A waiter runs for a request, and for nothing else.
+  for (const args of [["move", "--waiter", "block:some-pane"], ["move", "--waiter", "block:some-pane", "--request", "made-up"], ["move", "--waiter", "block:some-pane", "company"]]) {
+    const out = run(args);
+    assert.equal(out.status, 1, args.join(" "));
+    assert.match(out.stderr, /A waiter runs only for a move that was asked for with: rex-agents account move --self NAME/);
+  }
+  assert.match(run(["move", "--self", "company", "--close"]).stderr, /--close doesn't go with --self/);
+  assert.match(run(["move", "--self", "company", "--lease-id", "x"]).stderr, /--lease-id doesn't go with --self/);
+  // Allowing a take-over is a person's word. A command without a terminal, as every command an agent runs, is refused.
+  const on = run(["takeover", "company", "on"], { REX_BLOCK: "block:some-agent" });
+  assert.equal(on.status, 1);
+  assert.match(on.stderr, /Only a person at a terminal can allow that\. Type it yourself in a terminal: rex-agents account takeover company on\. Nothing was changed\. If you are an agent: ask the user, and do not look for another way/);
+  assert.doesNotMatch(readFileSync(join(dir, ".config", "rex-agents", "accounts.json"), "utf8"), /takesOver/);
+  // Taking it back needs no asking.
+  setTakesOver("company", true, env);
+  assert.match(run(["takeover", "company", "off"]).stdout, /Agents ask before moving anything to "company" again/);
+  assert.doesNotMatch(readFileSync(join(dir, ".config", "rex-agents", "accounts.json"), "utf8"), /takesOver/);
+  assert.equal(run(["takeover", "company", "maybe"]).status, 1);
+  assert.equal(run(["takeover", "company"]).status, 1);
 });

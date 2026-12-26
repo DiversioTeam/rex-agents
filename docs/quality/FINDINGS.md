@@ -364,3 +364,42 @@ Left open from that review, on purpose, and said in the README:
 - On macOS a Claude sign-in lives in the keychain. The folder's own record of who signed in is what is compared; the keychain is not asked.
 - Between the last look at the old pane and its closing, a prompt can still arrive there. Then the pane is left open and that is said, when it is seen; a reply that finishes in that moment is not seen.
 - Codex marks every conversation as belonging to the account that made it (`account_scoped`). Whether it lets one continue under another account is not known until two real sign-ins are tried.
+
+### Second hard review (two model families at their highest effort; both "would not merge")
+
+Astra at extra high found 40 things, Carbon at high (it has no extra high) 14, largely the same ones. Fixed after it, each with a test under "what the second review … found stays found" or in the self-move tests:
+
+| # | Was | Found | Fixed, checked by |
+| --- | --- | --- | --- |
+| T01 | Breaking | The waiter could be started by hand for any pane and any account, past the person's word. | It runs for one request that `--self` wrote, and asks for the word again before it acts. "a waiter without a request of its own does nothing" |
+| T02 | Breaking | A pane restarted with another conversation while the waiter waited was moved, and told the old text. | The request keeps the program and the conversation; another one stops it. |
+| T03 | Breaking | Taking the word back, or another sign-in under the name, did not stop a waiting move. | Asked again at every try; the account's folder and sign-in are held to what they were. Two tests. |
+| T04 | Breaking | An agent could give itself the word. | `takeover NAME on` is asked at a terminal by typing the name; a command without one is refused. A threshold, not a lock. |
+| T05 | Breaking | Two waiters for one pane. | One request per pane, made in one step; a second is refused while the first runs. |
+| T06 | Breaking | The text for the new tab was typed without looking: over a draft, into another program, on a changed sign-in. | Four cases in "what to go on with is typed only into the copy". |
+| T07 | Breaking | Codex was "proven" by words on its screen, which scroll away, and its copy's id stayed unknown; the screen's "forked from" id could be read as the pane's own. | Proven by the copy's own file (`forked_from_id`), registered for the new pane. The Codex move tests. |
+| T08 | Breaking | A conversation changed inside a running Claude was moved by its old registration. | Refused when Claude reports another one. |
+| T09 | Breaking | Something said in the old tab after the copy: the copy was still told to go on. | `diverged`: said, not told, never closed. |
+| T10 | Breaking | Mending could write over a file saved in that very moment; the advice told people to remove what could be the only copy. | Nothing is written over; the advice says which to keep first. |
+| T11 | Breaking | Settings behind a dead link, unreadable settings, a list over lines, `[model_providers.openai]`, a dotted key, the keyring, `gcpAuthRefresh`, custom headers got past. | The table of Codex cases; unreadable settings refuse. |
+| T12 | Breaking | A running peer was not held to its settings. | `recheckAccount` reads them at every prompt. |
+| T13 | Breaking | A key inside one word of a server's arguments, or an address that is its own key, was copied. | The seed test. |
+| T14 | Breaking | The old pane was closed before the copy had answered once. | Nothing is closed unless `--close` is given; `--self` never closes. |
+| T15 | Hurts | `--wait 10m` made a waiter that never gave up; "waiting" was said for a waiter that was gone; the text stayed on disk. | Refused; the status looks for the waiter; the text is read once and removed. |
+| T16 | Hurts | Adding a name again took the word back; a new sign-in under the name kept it. | Both the other way round. |
+| T17 | Hurts | Two tabs with one name; a read-only pane got a writable copy; a hidden-folder pane could not be moved by its alias; a stale lease id passed. | Tab named for its account; read-only stays read-only; the alias pins by its own lease. |
+| T18 | Hurts | The tests read the accounts of whoever ran them. | Every test file loads a home of its own first. |
+
+Tried for real since: a Claude conversation made on one Max account continued on another (2026-12-26). A Codex pane started as a fork writes its copy at once with `forked_from_id`.
+
+Still open after it, on purpose or for want of a way to try it:
+
+- For Claude the proof of the copy is the program's own report of the conversation it runs. That the history is in it is not shown; Claude leaves when it can't find the conversation, and that is caught.
+- A person's draft that begins with an empty line, or with the words of the placeholder, reads as an empty input (the adapters' reading of a screen, older than this work).
+- A prompt that was waiting in the queue for the old pane when its alias moved goes to the old pane.
+- On macOS nobody's folder can be seen from outside, and Claude's sign-in is in the keychain: a pane restarted by hand on another account keeps its record, and the folder's own word is what is compared.
+- The model, effort and subagent limit of the old pane are not passed on.
+- Short text in a wide Codex editor can't always be confirmed after it is pasted, so Enter is withheld (seen on main too): `--then` may stay unsent in a Codex copy, and the status says so.
+- The MCP tools don't say in their answer that Pi, or a peer started as it is, was not checked; the server's own log does.
+- What is shared is shared whole (Codex's `config.toml`, the `plugins` folder).
+- Not forced by a test: aliases given back when one can't be moved; the mend when a program saves in that very moment.

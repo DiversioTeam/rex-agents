@@ -7,13 +7,15 @@
  */
 
 import { spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, sep } from "node:path";
 import type { AdapterRegistry } from "../adapters/registry.js";
 import type { PermissionProfile } from "../adapters/types.js";
 import type { RexClient } from "../rex/client.js";
-import { getProcessStartSignature, getStateRoot, listPaneAliases, normalizeAliasName, readAccountBinding, setPaneAlias } from "../rex/state.js";
-import { ACCOUNT_HARNESSES, decideLaunch, processFolderEnv, readAccounts, shellAccount, usualFolder } from "./accounts.js";
+import { getProcessStartSignature, getStateRoot, listActiveLeases, listPaneAliases, normalizeAliasName, readAccountBinding, registerPaneSession, setPaneAlias } from "../rex/state.js";
+import { extractResumeUuidFromCommand } from "../adapters/claude.js";
+import { ACCOUNT_HARNESSES, decideLaunch, processFolderEnv, readAccounts, recheckAccount, shellAccount, usualFolder } from "./accounts.js";
 import { confirmPaste } from "./paste.js";
 import { discoverAgents, resolveTargetPeer, type DiscoveredAgentPane } from "./discovery.js";
 import { CONVERSATIONS, sharesConversations } from "./sharing.js";
@@ -25,8 +27,13 @@ export interface MoveOptions {
   target: string;
   /** The account it moves to. */
   account: string;
-  /** Leave a pane that rex-agents started open as well. A person's pane is always left open. */
-  keep?: boolean;
+  /**
+   * Close the pane it came from, when rex-agents started it. Without this every pane stays open: whether the
+   * copy's first reply works is known only after it. A person's pane is never closed.
+   */
+  close?: boolean;
+  /** The account's folder and recorded sign-in as they were when the move was asked for. Another one stops it. */
+  expect?: { folder: string; identity: string | null };
   allowCrossRepo?: boolean;
   /** For a pane whose folder the system hides: the lease it was started under. */
   leaseId?: string;
@@ -54,6 +61,8 @@ export interface MoveResult {
   oldPaneNote?: string;
   /** Whether it could be shown that the new pane holds the conversation. Without that, nothing was handed over. */
   verified: boolean;
+  /** Something was said in the pane it came from after the copy was made. The copy doesn't have it. */
+  diverged?: boolean;
 }
 
 /** Harnesses that can start as a copy of a conversation. */
@@ -159,17 +168,20 @@ function find(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions, env:
   }
   // A lease is for a block. A pane that was named by an alias is pinned by the block the alias stands for.
   const named = opts.target.trim().startsWith("@") ? listPaneAliases({ serverInstanceId: rex.whoami().instance_id }, env).find((one) => one.alias === normalizeAliasName(opts.target))?.blockId : undefined;
+  // A pane whose folder the system hides (Codex on Linux) is found only through its lease. A pane that was named
+  // by its alias and has one is pinned by it without being asked: the alias and the lease are one owner's.
+  const leaseId = opts.leaseId ?? (named ? listActiveLeases({ blockId: named }, env)[0]?.leaseId : undefined);
   const discovery = discoverAgents(rex, registry, {
     sessionId: "all",
     allowCrossRepo: opts.allowCrossRepo ?? false,
     allowSiblingWorktrees: false,
-    pinnedLease: opts.leaseId ? { blockId: named ?? opts.target, leaseId: opts.leaseId } : undefined,
+    pinnedLease: leaseId ? { blockId: named ?? opts.target, leaseId } : undefined,
     includeSelf: true,
     resolveScreenUuid: true,
     env,
   });
-  const peer = resolveTargetPeer(discovery, registry, named && opts.leaseId ? named : opts.target);
-  if (opts.leaseId && peer.lease?.leaseId !== opts.leaseId) throw new Error(`That pane is not under the lease ${opts.leaseId}. Nothing was changed.`);
+  const peer = resolveTargetPeer(discovery, registry, named && leaseId ? named : opts.target);
+  if (opts.leaseId && ownLease(peer)?.leaseId !== opts.leaseId) throw new Error(`That pane is not under the lease ${opts.leaseId}. Nothing was changed.`);
   return peer;
 }
 
@@ -177,7 +189,7 @@ function find(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions, env:
 const KNOWN_BY = new Set(["session_registry", "osc7577_resume_uuid", "resume_argv_uuid", "open_fd_rollout"]);
 
 /** What a move needs to know, and every reason it can never happen. Whether the pane is quiet is not asked here. */
-function check(peer: DiscoveredAgentPane, account: string, env: NodeJS.ProcessEnv, allowCrossRepo: boolean) {
+function check(rex: RexClient, peer: DiscoveredAgentPane, account: string, env: NodeJS.ProcessEnv, allowCrossRepo: boolean, expect?: MoveOptions["expect"]) {
   const stop = (why: string): never => {
     throw new Error(`${why} Nothing was changed.`);
   };
@@ -194,6 +206,9 @@ function check(peer: DiscoveredAgentPane, account: string, env: NodeJS.ProcessEn
   // A move spends the account that was named, so nothing less than its recorded sign-in will do.
   if (decision.kind !== "proven" || !decision.launch.checked) stop(`A conversation moves only to an account whose sign-in is the recorded one, and ${harness} for "${account}" can't be shown to be.`);
   const launch = (decision as Extract<typeof decision, { kind: "proven" }>).launch;
+  if (expect && (launch.identity !== expect.identity || real(launch.folder) !== real(expect.folder))) {
+    stop(`"${account}" is another folder or another sign-in than when this move was asked for.`);
+  }
   const before = accountOf(peer, env);
   if (before === account) stop(`That pane is already on "${account}".`);
 
@@ -210,6 +225,17 @@ function check(peer: DiscoveredAgentPane, account: string, env: NodeJS.ProcessEn
   }
   const conversation = transcript.sessionId!;
   const file = transcript.path!;
+  if (harness === "claude") {
+    // A conversation can be changed inside a running Claude. Then what was registered at its start is the old
+    // one, and what Claude tells the terminal now is the one on its screen.
+    const told = rex.getBlockResumeRecords(peer.blockId)
+      .filter((one) => !one.owner?.pid || one.owner.pid === peer.harnessPid)
+      .map((one) => extractResumeUuidFromCommand(one.command))
+      .filter((one): one is string => Boolean(one));
+    if (told.length > 0 && !told.includes(conversation)) {
+      stop("That pane was started with one conversation and reports another now, so it can't be told for certain which one runs there.");
+    }
+  }
   const hub = usualFolder(harness, env);
   const kept = real(`${hub}${sep}${CONVERSATIONS[harness]}`);
   if (!real(file).startsWith(kept + sep)) {
@@ -239,19 +265,58 @@ function check(peer: DiscoveredAgentPane, account: string, env: NodeJS.ProcessEn
   if (!cwd) stop("The folder that conversation works in can't be told.");
   // The pane was found within what the caller may reach, so a copy in the very folder it works in is too. A
   // folder that is known only from the conversation's own words needs the caller's say.
-  const reach = allowCrossRepo || (live !== null && real(live) === real(cwd!));
+  const reach = allowCrossRepo || (peer.withinCallerRepo && live !== null && real(live) === real(cwd!));
   return { harness, launch, before, conversation, file, cwd: cwd!, lease, reach };
 }
 
-/** What shows that the new pane runs a copy of that conversation, and not something else that happens to be up. */
-function isTheCopy(rex: RexClient, harness: string, blockId: string, conversation: string, copyId: string | undefined): boolean {
-  if (harness === "claude") {
-    // Claude tells the terminal itself which conversation it runs. The id it was asked to use proves nothing.
-    return Boolean(copyId) && rex.getBlockResumeRecords(blockId).some((one) => (one.command ?? []).includes(copyId!));
+/** The copy that Codex made of a conversation: Codex writes it down at once, with what it was copied from. */
+function codexCopy(hub: string, conversation: string, since: number): { id: string; path: string } | null {
+  const days = [new Date(since - 86_400_000), new Date(since), new Date(since + 86_400_000)].map((day) =>
+    join(hub, "sessions", String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, "0"), String(day.getDate()).padStart(2, "0")));
+  for (const dir of [...new Set(days)]) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.startsWith("rollout-") || !name.endsWith(".jsonl")) continue;
+      const path = join(dir, name);
+      try {
+        if (statSync(path).mtimeMs < since - 5000) continue;
+        const fd = openSync(path, "r");
+        let first: string;
+        try {
+          const buffer = Buffer.alloc(512 * 1024);
+          first = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0)).toString("utf8").split("\n", 1)[0] ?? "";
+        } finally {
+          closeSync(fd);
+        }
+        const meta = (JSON.parse(first) as { payload?: { id?: unknown; forked_from_id?: unknown } }).payload;
+        if (meta && meta.forked_from_id === conversation && typeof meta.id === "string" && meta.id !== conversation) return { id: meta.id, path };
+      } catch {
+        // Not a conversation's file, or one that is being written.
+      }
+    }
   }
-  // Codex gives a copy an id of its own that nobody knows beforehand, and says on its screen what it copied.
-  const screen = rex.captureBlock(blockId, { trim: true, maxChars: 8000 });
-  return new RegExp(`forked from\\s+${conversation.replace(/[^0-9a-f-]/gi, "")}`, "i").test(screen);
+  return null;
+}
+
+/**
+ * What shows that the new pane runs a copy of that conversation, and not something else that happens to be up.
+ * Returns the copy's own id, or `null` when nothing shows it.
+ */
+function theCopy(rex: RexClient, harness: string, pane: { blockId: string; pid: number }, conversation: string, asked: string | undefined, hub: string, since: number): { id: string; path?: string } | null {
+  if (harness === "claude") {
+    // Claude tells the terminal itself which conversation it runs, and it leaves when it can't find the one it
+    // was to copy. The id it was asked to use proves nothing until the program that runs there reports it.
+    const told = rex.getBlockResumeRecords(pane.blockId).some((one) => (!one.owner?.pid || one.owner.pid === pane.pid) && extractResumeUuidFromCommand(one.command) === asked);
+    return asked && asked !== conversation && told ? { id: asked } : null;
+  }
+  // Codex gives a copy an id nobody knows beforehand, and writes the copy down with what it was copied from.
+  // What its screen says is not asked: a screen can say anything.
+  return codexCopy(hub, conversation, since);
 }
 
 export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, opts: MoveOptions): Promise<MoveResult> {
@@ -260,20 +325,23 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
 
   // 1. Everything is checked before anything opens.
   const peer = find(rex, registry, opts, env);
-  const { harness, launch, before, conversation, file, cwd, lease, reach } = check(peer, opts.account, env, Boolean(opts.self || opts.allowCrossRepo));
+  const { harness, launch, before, conversation, file, cwd, lease, reach } = check(rex, peer, opts.account, env, Boolean(opts.self || opts.allowCrossRepo), opts.expect);
   const busy = quiet(rex, registry, peer);
   if (busy) throw new NotNow(`That pane can't be moved now: ${busy}. Move it when it waits for a prompt with nothing typed. Nothing was changed.`);
   const seenAt = stamp(file);
+  const since = Date.now();
 
   // 2. The new pane, on the other account, as a copy of the conversation. Only a pane that rex-agents started,
   // and that still runs what it started, passes its permissions on. Anything else gets the usual ones.
-  const profile: PermissionProfile = lease?.permissionProfile ?? "default";
+  // A pane that can be seen to run read-only gets a read-only copy, whoever started it and however old its lease.
+  const profile: PermissionProfile = peer.privilege === "read-only" ? "read-only" : (lease?.permissionProfile ?? "default");
   const opened = await openPeerPaneInRex(rex, registry, {
     harness,
     cwd,
     account: opts.account,
     forkOf: conversation,
-    placement: { kind: "window", name: peer.windowLabel || undefined, sessionId: peer.sessionId },
+    // The old tab stays, so the new one says which account it is on: two tabs of one name can't be told apart.
+    placement: { kind: "window", name: `${peer.windowLabel || peer.displayName} (${opts.account})`, sessionId: peer.sessionId },
     permissionProfile: profile,
     ephemeral: false,
     focus: false,
@@ -281,21 +349,31 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     bootTimeoutMs: opts.bootTimeoutMs,
     env,
   });
-  const undo = async (why: string, later = false): Promise<never> => {
-    // Somebody may have begun to type in the new tab. Then it is theirs, and it stays.
+  const undo = async (why: string, later = false, cameUp = true): Promise<never> => {
+    // Somebody may have begun to type in the new tab, or sent it something. Then it is theirs, and it stays.
     let left = ` The new tab ${opened.blockId} is closed.`;
+    let stays = false;
     try {
       const typed = registry.get(harness)!.classifyScreen(rex.captureBlock(opened.blockId, { trim: true, maxChars: 4000 }), rex.getBlockModes?.(opened.blockId)).hasUnsentDraft;
-      if (typed) left = ` Something is typed in the new tab ${opened.blockId} and not sent, so it was left open. Close it yourself.`;
-      else {
-        const closed = await closeLeasedPanes(rex, { blockIds: [opened.blockId], includeNeedsHuman: true, registry, env });
-        if (!closed.closedBlocks.includes(opened.blockId) && !closed.alreadyClosedBlocks.includes(opened.blockId)) left = ` The new tab ${opened.blockId} could not be closed: close it yourself.`;
+      if (typed) {
+        stays = true;
+        left = ` Something is typed in the new tab ${opened.blockId} and not sent, so it was left open. Close it yourself.`;
+      } else {
+        // A tab that came up may have been given work since. One that never came up, as at a question on its way
+        // up, has nothing to lose.
+        const closed = await closeLeasedPanes(rex, { blockIds: [opened.blockId], includeNeedsHuman: true, skipIfBusy: cameUp, registry, env });
+        if (!closed.closedBlocks.includes(opened.blockId) && !closed.alreadyClosedBlocks.includes(opened.blockId)) {
+          stays = true;
+          left = ` The new tab ${opened.blockId} was left open (${closed.skipped.find((one) => one.blockId === opened.blockId)?.reason ?? "it could not be closed"}). Close it yourself.`;
+        }
       }
     } catch {
+      stays = true;
       left = ` The new tab ${opened.blockId} could not be closed: close it yourself.`;
     }
     const said = `${why} The pane it was moving from was not touched.${left}`;
-    throw later ? new NotNow(said) : new Error(said);
+    // A tab that stays is a reason to stop for good: trying again would leave another one.
+    throw later && !stays ? new NotNow(said) : new Error(said);
   };
   let spawned;
   try {
@@ -303,16 +381,16 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
   } catch (err) {
     // What the start says about leaving the pane open is about a start by hand. Here it is closed again.
     const first = (err instanceof Error ? err.message : String(err)).split("\n")[0]!.replace(/ Leaving pane open.*$/, "").replace(/ To close this lease.*$/, "").replace(/:$/, ".");
-    return undo(`The conversation could not be opened on "${opts.account}": ${first}`);
+    return undo(`The conversation could not be opened on "${opts.account}": ${first}`, false, false);
   }
   const result: MoveResult = {
     harness,
     from: { blockId: peer.blockId, account: before, conversation },
-    to: { blockId: opened.blockId, account: opts.account, conversation: opened.plan.sessionUuid ?? null, leaseId: spawned.lease.leaseId, aliases: [] },
+    to: { blockId: opened.blockId, account: opts.account, conversation: null, leaseId: spawned.lease.leaseId, aliases: [] },
     oldPane: "left_open",
     verified: true,
   };
-  let moved: string[] = [];
+  const moved: string[] = [];
   const aliasesOf = (blockId: string) => listPaneAliases({ blockId, serverInstanceId: opened.serverInstanceId }, env);
   try {
     // Up is not enough: a harness that can't find or read the conversation says so and leaves a moment later.
@@ -330,13 +408,17 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     if (now.kind !== "proven" || !now.launch.checked || now.launch.identity !== launch.identity || real(now.launch.folder) !== real(launch.folder)) {
       return await undo(`The sign-in or the settings of "${opts.account}" changed while the copy was opening.`);
     }
-    if (!isTheCopy(rex, harness, opened.blockId, conversation, opened.plan.sessionUuid)) {
+    const shown = theCopy(rex, harness, { blockId: opened.blockId, pid: copy.harnessPid }, conversation, opened.plan.sessionUuid, usualFolder(harness, env), since);
+    if (!shown) {
       // It is up, and nothing shows that it holds the conversation. Then nothing is handed over to it: the pane
       // it came from keeps its names and stays open, and a person looks.
       result.verified = false;
       result.oldPaneNote = `The new tab is up, but nothing shows that it holds the conversation, so nothing was handed over to it. Look at ${opened.blockId}: keep it or close it.`;
       return result;
     }
+    result.to.conversation = shown.id;
+    // From here on, what is read for the new pane is the copy's own conversation, never the one it came from.
+    if (shown.path) registerPaneSession({ blockId: opened.blockId, pid: copy.harnessPid, harness, sessionId: shown.id, transcriptPath: shown.path, cwd }, env);
     // 4. The pane it came from, once more: what was copied must still be all of it.
     const again = byBlock(rex, registry, peer.blockId, env);
     if (!again) return await undo("The pane it was moving from can't be found any more.");
@@ -355,52 +437,109 @@ export async function moveToAccount(rex: RexClient, registry: AdapterRegistry, o
     }
   } catch (err) {
     if (err instanceof NotNow || (err instanceof Error && err.message.includes("was not touched"))) throw err;
+    const back: string[] = [];
+    const lost: string[] = [];
     for (const alias of moved) {
       try {
-        await setPaneAlias({ alias, blockId: peer.blockId, serverInstanceId: opened.serverInstanceId, hostId: opened.hostId, harness }, env);
+        // Only a name that still stands for the new tab is given back: somebody may have given it away since.
+        if (aliasesOf(opened.blockId).some((one) => one.alias === alias)) {
+          await setPaneAlias({ alias, blockId: peer.blockId, serverInstanceId: opened.serverInstanceId, hostId: opened.hostId, harness }, env);
+          back.push(alias);
+        }
       } catch {
-        // Said below: the name is named, so it can be set by hand.
+        lost.push(alias);
       }
     }
-    const back = moved.length ? ` Its names (${moved.map((one) => `@${one}`).join(", ")}) were given back to it; check with: rex-agents alias list.` : "";
-    moved = [];
-    return undo(`The move stopped half way: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}.${back}`);
+    const names = (list: string[]) => list.map((one) => `@${one}`).join(", ");
+    const said = (back.length ? ` Given back to it: ${names(back)}.` : "") + (lost.length ? ` Could not be given back, and still stands for the new tab: ${names(lost)}. Set it by hand: rex-agents alias set NAME ${peer.blockId}.` : "");
+    return undo(`The move stopped half way: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}.${said}`);
   }
   result.to.aliases = moved;
 
-  // 6. A pane that rex-agents started is closed, unless something was said there since the copy was made.
+  // 6. What was said in the pane it came from since the copy was made is not in the copy. That is said, and such
+  // a pane is never closed.
+  if (stamp(file) !== seenAt) {
+    result.diverged = true;
+    result.oldPaneNote = "Something was said there after the copy was made, and that is not in the copy. Say it again in the new tab.";
+    return result;
+  }
   if (!lease) {
     result.oldPaneNote = "A person started it, so it is theirs to close.";
     return result;
   }
-  if (opts.keep) return result;
-  if (stamp(file) !== seenAt) {
-    result.oldPaneNote = "Something was said there after the copy was made, and that is not in the copy. It was left open.";
+  if (!opts.close) {
+    result.oldPaneNote = `Close it once the copy has answered: rex-agents close ${peer.blockId}. Until then it is the way back.`;
     return result;
   }
   try {
     const closed = await closeLeasedPanes(rex, { blockIds: [peer.blockId], skipIfBusy: true, registry, env });
-    if (closed.closedBlocks.includes(peer.blockId) || closed.alreadyClosedBlocks.includes(peer.blockId)) result.oldPane = "closed";
-    else result.oldPaneNote = closed.skipped.find((one) => one.blockId === peer.blockId)?.reason ?? "It could not be closed.";
+    if (closed.closedBlocks.includes(peer.blockId) || closed.alreadyClosedBlocks.includes(peer.blockId)) {
+      result.oldPane = "closed";
+      delete result.oldPaneNote;
+    } else result.oldPaneNote = closed.skipped.find((one) => one.blockId === peer.blockId)?.reason ?? "It could not be closed.";
   } catch (err) {
     result.oldPaneNote = err instanceof Error ? err.message : String(err);
   }
   return result;
 }
 
-/** Types a prompt into a pane as a person would, and presses Enter only when all of it is seen there. */
-export async function tellPane(rex: RexClient, registry: AdapterRegistry, pane: { blockId: string; sessionId: string; harness: string }, text: string): Promise<void> {
+/**
+ * Types a prompt into the new tab as a person would. Only into the very program that was shown to hold the copy,
+ * while it waits for a prompt with nothing typed, on the sign-in it was started with; and Enter is pressed only
+ * when all of the text is seen there and the same program still waits.
+ */
+export async function tellPane(
+  rex: RexClient,
+  registry: AdapterRegistry,
+  pane: { blockId: string; harness: string; pid: number; startedAt?: string | null },
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
   const adapter = registry.get(pane.harness)!;
   const limit = Math.min(262_144, Math.max(6000, text.length * 2 + 4096));
   const capture = () => rex.captureBlock(pane.blockId, { trim: true, maxChars: limit });
+  const look = (pasted: boolean): DiscoveredAgentPane => {
+    const screen = capture();
+    const now = byBlock(rex, registry, pane.blockId, env);
+    if (!now || !sameProgram(now, pane.pid, pane.startedAt)) throw new Error("another program runs in the new tab now");
+    const bound = readAccountBinding(pane.blockId, env);
+    if (bound.state !== "found") throw new Error("the record of the account the new tab was started on is gone");
+    recheckAccount(pane.harness, bound.binding, env);
+    if (now.state === "working" || now.state === "blocked" || now.blockedKind) throw new Error("the new tab is busy or waits at a question");
+    const seen = adapter.classifyScreen(screen, rex.getBlockModes?.(pane.blockId));
+    if (seen.state !== "ready") throw new Error("the new tab does not wait for a prompt");
+    if (!pasted && seen.hasUnsentDraft) throw new Error("something is typed in the new tab already");
+    return now;
+  };
+  const target = look(false);
   const before = capture();
   await rex.submitText(pane.blockId, text, {
-    sessionId: pane.sessionId,
-    confirmPaste: () => confirmPaste({ harness: pane.harness, parseComposer: adapter.readComposer?.bind(adapter), text, before, capture, recheck: capture }),
+    sessionId: target.sessionId,
+    confirmPaste: () => confirmPaste({ harness: pane.harness, parseComposer: adapter.readComposer?.bind(adapter), text, before, capture, recheck: () => (look(true), capture()) }),
   });
 }
 
+/** A move an agent asked for, of its own conversation. Written when it is asked for, used once by its waiter. */
+export interface MoveRequest {
+  id: string;
+  blockId: string;
+  account: string;
+  harness: string;
+  /** The program and the conversation the move was asked for. Another one in that pane later is not moved. */
+  pid: number;
+  startedAt: string | null;
+  conversation: string;
+  /** The account's folder and recorded sign-in then. */
+  folder: string;
+  identity: string | null;
+  thenFile?: string;
+  /** After this moment nothing is moved any more. */
+  deadline: number;
+  waiter?: { pid: number; startedAt: string | null };
+}
+
 export interface QueuedMove {
+  id: string;
   blockId: string;
   account: string;
   /** Where the waiter says what became of it. */
@@ -414,26 +553,76 @@ function movesDir(env: NodeJS.ProcessEnv): string {
   return dir;
 }
 
-function statusPath(blockId: string, env: NodeJS.ProcessEnv): string {
-  return join(movesDir(env), `${blockId.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+const safe = (blockId: string) => blockId.replace(/[^A-Za-z0-9._-]/g, "_");
+const statusPath = (blockId: string, env: NodeJS.ProcessEnv) => join(movesDir(env), `${safe(blockId)}.json`);
+const requestPath = (blockId: string, env: NodeJS.ProcessEnv) => join(movesDir(env), `${safe(blockId)}.request.json`);
+const arrivedPath = (blockId: string, env: NodeJS.ProcessEnv) => join(movesDir(env), `${safe(blockId)}.arrived.json`);
+
+function writeWhole(path: string, value: unknown): void {
+  const temp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(temp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+  renameSync(temp, path);
 }
 
-export function writeMoveStatus(blockId: string, status: Record<string, unknown>, env: NodeJS.ProcessEnv): void {
-  writeFileSync(statusPath(blockId, env), JSON.stringify({ blockId, ...status, at: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
-}
-
-export function readMoveStatus(blockId: string, env: NodeJS.ProcessEnv = process.env): Record<string, unknown> | null {
+function readWhole<T>(path: string): T | null {
   try {
-    return JSON.parse(readFileSync(statusPath(blockId, env), "utf8")) as Record<string, unknown>;
+    return JSON.parse(readFileSync(path, "utf8")) as T;
   } catch {
     return null;
   }
 }
 
+const running = (who: { pid: number; startedAt: string | null } | undefined): boolean => {
+  if (!who) return false;
+  const now = getProcessStartSignature(who.pid);
+  return now !== null && (!who.startedAt || who.startedAt === "alive" || now === "alive" || now === who.startedAt);
+};
+
+export function writeMoveStatus(blockId: string, status: Record<string, unknown>, env: NodeJS.ProcessEnv): void {
+  writeWhole(statusPath(blockId, env), { blockId, ...status, at: new Date().toISOString() });
+}
+
+/** What became of this pane's last move of its own. A move that still says "waiting" with no waiter left has failed. */
+export function readMoveStatus(blockId: string, env: NodeJS.ProcessEnv = process.env): Record<string, unknown> | null {
+  const status = readWhole<Record<string, unknown>>(statusPath(blockId, env));
+  if (status?.state !== "waiting") return status;
+  const request = readWhole<MoveRequest>(requestPath(blockId, env));
+  if (request && request.id === status.id && running(request.waiter) && Date.now() < request.deadline) return status;
+  return { ...status, state: "failed", why: "The waiter that was to move it is gone, so nothing was moved. Ask for the move again." };
+}
+
+function forget(request: MoveRequest, env: NodeJS.ProcessEnv): void {
+  for (const path of [request.thenFile, requestPath(request.blockId, env)]) {
+    if (!path) continue;
+    try {
+      // Only what belongs to this very request: a later one may stand there by now.
+      if (path === request.thenFile || readWhole<MoveRequest>(path)?.id === request.id) rmSync(path);
+    } catch {
+      // Gone already.
+    }
+  }
+}
+
+/** May agents move their own work to this account? Asked at every step, so taking the word back stops a move. */
+function allowed(account: string, env: NodeJS.ProcessEnv): void {
+  const note = readAccounts(env);
+  if (!note.accounts[account]) throw new Error(`No account named "${account}". Nothing was changed.`);
+  if (note.accounts[account]!.takesOver !== true) {
+    throw new Error(
+      `"${account}" is not marked as an account that takes over, so an agent may not move itself there on its own. Ask the user. ` +
+        `They allow it themselves, in a terminal, with: rex-agents account takeover ${account} on. Nothing was changed.`,
+    );
+  }
+}
+
+/** How long a conversation that was moved here by its agent stays where it is: no moving on, and no moving back. */
+const ONE_HOP_MS = 6 * 3600 * 1000;
+
 /**
  * An agent moving its own conversation. It can't move while it works, and it works while it asks. So this checks
  * what can be checked now, then leaves a waiter behind that moves the conversation once the pane waits for a
- * prompt with nothing typed. Only to an account the person marked as one that takes over.
+ * prompt with nothing typed. Only to an account the person marked as one that takes over, one move at a time,
+ * and never a conversation that an agent moved here a moment ago.
  */
 export function queueSelfMove(
   rex: RexClient,
@@ -444,82 +633,190 @@ export function queueSelfMove(
   if (rex.server) throw new Error("account move works on this machine only. Accounts are folders on this machine. Nothing was changed.");
   const blockId = env.REX_BLOCK?.trim() || rex.whoami().block_id;
   if (!blockId) throw new Error("This is not a Rex pane, so there is no conversation of its own to move. Nothing was changed.");
-  if (readAccounts(env).accounts[opts.account]?.takesOver !== true) {
-    const known = Boolean(readAccounts(env).accounts[opts.account]);
+  allowed(opts.account, env);
+  const waitSeconds = opts.waitSeconds ?? 1800;
+  if (!Number.isFinite(waitSeconds) || waitSeconds < 30 || waitSeconds > 6 * 3600) {
+    throw new Error("--wait is a number of seconds between 30 and 21600. Nothing was changed.");
+  }
+  const arrived = readWhole<{ at: number; from: string }>(arrivedPath(blockId, env));
+  if (arrived && Date.now() - arrived.at < ONE_HOP_MS) {
     throw new Error(
-      known
-        ? `"${opts.account}" is not marked as an account that takes over, so an agent may not move itself there on its own. Ask the user. They allow it once with: rex-agents account takeover ${opts.account} on. Nothing was changed.`
-        : `No account named "${opts.account}". Nothing was changed.`,
+      `This conversation was moved here ${Math.max(1, Math.round((Date.now() - arrived.at) / 60000))} minutes ago, from "${arrived.from}". ` +
+        `It is not moved on or back on its own: tell the user that this account is running out too. Nothing was changed.`,
     );
   }
   // Everything that does not depend on the pane being quiet is checked now, so a move that can never happen is
   // refused in words here and not an hour later in a file.
   const peer = find(rex, registry, { target: blockId, account: opts.account, self: true }, env);
-  check(peer, opts.account, env, true);
-  const waitSeconds = Math.max(30, Math.min(opts.waitSeconds ?? 1800, 6 * 3600));
-  const dir = movesDir(env);
-  const safe = blockId.replace(/[^A-Za-z0-9._-]/g, "_");
-  const args = [opts.cli, "account", "move", blockId, opts.account, "--waiter", "--wait", String(waitSeconds)];
-  if (opts.then?.trim()) {
-    const file = join(dir, `${safe}.then.txt`);
-    writeFileSync(file, opts.then, { mode: 0o600 });
-    args.push("--then-file", file);
+  const { harness, launch, conversation } = check(rex, peer, opts.account, env, true);
+  // This command runs inside the agent's own pane, so its shell is on the agent's account. That holds also
+  // where the system shows nobody's folder, and a move onto the account it is on would only read it all again.
+  let here: string | undefined;
+  try {
+    here = shellAccount(harness, env);
+  } catch {
+    here = undefined;
   }
-  writeMoveStatus(blockId, { state: "waiting", account: opts.account }, env);
-  // The waiter is nobody's pane: it must not take this pane for its caller, and it outlives this command.
-  const waiterEnv = { ...env };
-  for (const name of ["REX_BLOCK", "REX_WINDOW", "REX_AGENTS_DEPTH", "REX_AGENTS_CHAIN"]) delete waiterEnv[name];
-  const log = openSync(join(dir, `${safe}.log`), "a", 0o600);
-  const child = spawn(process.execPath, args, { detached: true, stdio: ["ignore", log, log], env: waiterEnv, cwd: "/" });
-  child.unref();
-  closeSync(log);
-  return { blockId, account: opts.account, status: statusPath(blockId, env), waitSeconds };
+  const told = env[ACCOUNT_HARNESSES[harness]!.variable]?.trim();
+  if (here === opts.account || (told && real(told) === real(launch.folder))) {
+    throw new Error(`This pane is already on "${opts.account}". Nothing was changed.`);
+  }
+  const request: MoveRequest = {
+    id: randomBytes(8).toString("hex"),
+    blockId,
+    account: opts.account,
+    harness,
+    pid: peer.harnessPid,
+    startedAt: getProcessStartSignature(peer.harnessPid),
+    conversation,
+    folder: launch.folder,
+    identity: launch.identity,
+    deadline: Date.now() + waitSeconds * 1000,
+  };
+  // One move of a pane at a time. A request whose waiter is gone or whose time is up is nobody's any more.
+  const path = requestPath(blockId, env);
+  const before = readWhole<MoveRequest>(path);
+  if (before && running(before.waiter) && Date.now() < before.deadline) {
+    throw new Error(`A move of this pane to "${before.account}" is already waiting. How it goes: rex-agents account move --status. Nothing was changed.`);
+  }
+  if (before || readWhole<unknown>(path) !== null) {
+    try {
+      rmSync(path);
+    } catch {
+      // Gone already.
+    }
+  }
+  try {
+    writeFileSync(path, JSON.stringify(request), { mode: 0o600, flag: "wx" });
+  } catch {
+    throw new Error("A move of this pane was asked for at this very moment. How it goes: rex-agents account move --status. Nothing was changed.");
+  }
+  const dir = movesDir(env);
+  try {
+    if (opts.then?.trim()) {
+      request.thenFile = join(dir, `${safe(blockId)}.${request.id}.then.txt`);
+      writeFileSync(request.thenFile, opts.then, { mode: 0o600, flag: "wx" });
+    }
+    // The waiter is nobody's pane: it must not take this pane for its caller, and it outlives this command.
+    const waiterEnv = { ...env };
+    for (const name of ["REX_BLOCK", "REX_WINDOW", "REX_AGENTS_DEPTH", "REX_AGENTS_CHAIN"]) delete waiterEnv[name];
+    const log = openSync(join(dir, `${safe(blockId)}.log`), "a", 0o600);
+    let child;
+    try {
+      child = spawn(process.execPath, [opts.cli, "account", "move", "--waiter", blockId, "--request", request.id], { detached: true, stdio: ["ignore", log, log], env: waiterEnv });
+    } finally {
+      closeSync(log);
+    }
+    if (!child.pid) throw new Error("The waiter could not be started.");
+    child.unref();
+    request.waiter = { pid: child.pid, startedAt: getProcessStartSignature(child.pid) };
+    writeWhole(path, request);
+    writeMoveStatus(blockId, { id: request.id, state: "waiting", account: opts.account }, env);
+  } catch (err) {
+    forget(request, env);
+    throw new Error(`${err instanceof Error ? err.message : String(err)} Nothing was moved.`);
+  }
+  return { id: request.id, blockId, account: opts.account, status: statusPath(blockId, env), waitSeconds };
 }
 
 /**
- * The waiter's work: try the move until the pane is quiet, twice in a row with nothing said in between, or until
- * the time is up. Then, if asked, tell the new pane what to go on with.
+ * The waiter's work, for one request that `queueSelfMove` wrote: wait until the pane was quiet twice in a row
+ * with nothing said in between, move, and tell the new tab what to go on with. Before every try it asks again
+ * whether the person still allows it, whether the time is up, and whether the pane still runs the program and
+ * the conversation the move was asked for.
  */
 export async function waitAndMove(
   rex: RexClient,
   registry: AdapterRegistry,
-  opts: MoveOptions & { waitSeconds: number; then?: string; pollMs?: number },
+  opts: { blockId: string; requestId: string; pollMs?: number; settleMs?: number; bootTimeoutMs?: number; env?: NodeJS.ProcessEnv },
 ): Promise<MoveResult & { told?: boolean; toldNote?: string }> {
   const env = opts.env ?? process.env;
-  const deadline = Date.now() + opts.waitSeconds * 1000;
+  const request = readWhole<MoveRequest>(requestPath(opts.blockId, env));
+  if (!request || request.id !== opts.requestId || request.blockId !== opts.blockId) {
+    throw new Error("A waiter runs only for a move that was asked for with: rex-agents account move --self NAME. Nothing was changed.");
+  }
+  let then: string | undefined;
+  if (request.thenFile) {
+    try {
+      then = readFileSync(request.thenFile, "utf8");
+    } catch {
+      then = undefined;
+    }
+    // What the agent wrote is read once and not kept.
+    try {
+      rmSync(request.thenFile);
+    } catch {
+      // Gone already.
+    }
+  }
+  const status = (state: string, more: Record<string, unknown> = {}) => {
+    try {
+      writeMoveStatus(request.blockId, { id: request.id, state, account: request.account, ...more }, env);
+    } catch {
+      // Saying how it went never changes how it went.
+    }
+  };
+  const fail = (state: string, why: string): never => {
+    status(state, { why });
+    forget(request, env);
+    throw new Error(why);
+  };
   const poll = opts.pollMs ?? 2000;
   let last = "";
   for (;;) {
+    if (Date.now() > request.deadline) fail("gave_up", "The pane did not come to rest in time, so nothing was moved.");
+    let outcome: (MoveResult & { told?: boolean; toldNote?: string }) | undefined;
     try {
+      allowed(request.account, env);
+      const peer = byBlock(rex, registry, request.blockId, env);
+      if (!peer || peer.harness !== request.harness || !sameProgram(peer, request.pid, request.startedAt) || peer.transcript.sessionId !== request.conversation) {
+        throw new Error("Another program or another conversation runs in that pane than the one this move was asked for. Nothing was moved.");
+      }
       // Quiet once is the end of a step, not of a turn: it has to be quiet twice with nothing said in between.
-      const peer = find(rex, registry, { ...opts, self: true }, env);
       const calm = quiet(rex, registry, peer) === null ? `${peer.harnessPid}:${stamp(peer.transcript.path ?? "")}` : "";
       if (calm && calm === last) {
-        const moved: MoveResult & { told?: boolean; toldNote?: string } = await moveToAccount(rex, registry, { ...opts, self: true });
-        if (opts.then?.trim() && moved.verified) {
-          try {
-            await tellPane(rex, registry, { blockId: moved.to.blockId, sessionId: peer.sessionId, harness: moved.harness }, opts.then);
-            moved.told = true;
-          } catch (err) {
-            moved.told = false;
-            moved.toldNote = err instanceof Error ? err.message : String(err);
-          }
-        }
-        writeMoveStatus(opts.target, { state: moved.verified ? "moved" : "unverified", account: opts.account, to: moved.to.blockId, told: moved.told ?? null, note: moved.toldNote ?? moved.oldPaneNote ?? null }, env);
-        return moved;
+        outcome = await moveToAccount(rex, registry, {
+          target: request.blockId,
+          account: request.account,
+          self: true,
+          expect: { folder: request.folder, identity: request.identity },
+          settleMs: opts.settleMs,
+          bootTimeoutMs: opts.bootTimeoutMs,
+          env,
+        });
       }
       last = calm;
     } catch (err) {
-      if (!(err instanceof NotNow)) {
-        writeMoveStatus(opts.target, { state: "failed", account: opts.account, why: err instanceof Error ? err.message : String(err) }, env);
-        throw err;
-      }
+      if (!(err instanceof NotNow)) fail("failed", err instanceof Error ? err.message : String(err));
       last = "";
     }
-    if (Date.now() + poll > deadline) {
-      const why = `The pane did not come to rest within ${Math.round(opts.waitSeconds / 60)} minutes, so nothing was moved.`;
-      writeMoveStatus(opts.target, { state: "gave_up", account: opts.account, why }, env);
-      throw new Error(why);
+    if (outcome) {
+      const moved = outcome;
+      // The copy is where this conversation is now. It is not moved on or back by an agent for a while.
+      if (moved.verified) {
+        try {
+          writeWhole(arrivedPath(moved.to.blockId, env), { at: Date.now(), from: moved.from.account ?? "another account" });
+        } catch {
+          // Without the note it could move once more. That is no reason to undo a move.
+        }
+      }
+      if (then?.trim() && moved.verified && !moved.diverged) {
+        try {
+          const copy = byBlock(rex, registry, moved.to.blockId, env);
+          if (!copy) throw new Error("the new tab can't be found");
+          await tellPane(rex, registry, { blockId: moved.to.blockId, harness: moved.harness, pid: copy.harnessPid, startedAt: getProcessStartSignature(copy.harnessPid) }, then, env);
+          moved.told = true;
+        } catch (err) {
+          moved.told = false;
+          moved.toldNote = err instanceof Error ? err.message.split("\n")[0] : String(err);
+        }
+      } else if (then?.trim()) {
+        moved.told = false;
+        moved.toldNote = moved.diverged ? "something was said in the old tab after the copy was made" : "the copy could not be shown to hold the conversation";
+      }
+      status(!moved.verified ? "unverified" : moved.diverged ? "diverged" : "moved", { to: moved.to.blockId, told: moved.told ?? null, note: moved.toldNote ?? moved.oldPaneNote ?? null });
+      forget(request, env);
+      return moved;
     }
     await new Promise((done) => setTimeout(done, poll));
   }
