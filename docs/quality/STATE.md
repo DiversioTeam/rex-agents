@@ -1,10 +1,10 @@
 # Issue verification
 
-## Now (2026-12-26)
+## Now (2026-12-29)
 
-- **Being released:** 0.7.1. It holds what was merged after 0.7.0: #42 (the ten faults listed in #40), #43 (#37), #45 (#34, #44), #46 (a long `--then` text that was left unsent in Claude Code's box), #47 (the new [README recordings](gates.md#readme-recordings)) and #48 (Codex left running when `hosts --full` was told to end as it started it, which is what made `HOSTS-19` fail now and then).
+- **Released:** 0.7.1, on 2026-12-26, to npm, GitHub and the Homebrew tap. It holds what was merged after 0.7.0: #42 (the ten faults listed in #40), #43 (#37), #45 (#34, #44), #46 (a long `--then` text that was left unsent in Claude Code's box), #47 (the new [README recordings](gates.md#readme-recordings)) and #48 (Codex left running when `hosts --full` was told to end as it started it, which is what made `HOSTS-19` fail now and then).
 - **Before it:** 0.7.0 with accounts (names for sign-ins, sharing, the move, the self-move).
-- **How:** by [the runbook](../runbooks/release.md). The tap is updated by hand: the release workflow has no token for it.
+- **How:** by [the runbook](../runbooks/release.md). The tap was updated by hand: the release workflow has no token for it.
 - **Left in #40:** three ideas, not faults: what is left of each plan in `account options`, a check at the end of a turn, an order of accounts per project.
 
 The sections below are the record of how each piece of work went. The one on accounts was written before 0.7.0 was released.

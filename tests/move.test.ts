@@ -893,9 +893,11 @@ test("a Codex conversation moves by the copy that Codex itself writes down, neve
   });
 
   await t.test("the id of what a pane was forked from is never taken for the pane's own", () => {
+    // The test's own process number: number 1 is the parent of every Codex on the machine, and one of them
+    // having its conversation open was taken for this pane's.
     const codex = new AdapterRegistry(undefined, { loadUserDeclarative: false }).get("codex")!;
     const screen = `• Thread forked from ${"01a2af52-5582-7721-af34-e8a776129148"}\n› Ask Codex to do anything\n`;
-    const ref = codex.resolveTranscript({ blockId: "block:x", title: "", process: { foreground: { pid: 1, name: "codex" } }, statusRecords: [], resumeRecords: [] }, { adapterId: "codex", harnessPid: 1, isForegroundItself: true }, { captureScreen: () => screen, env: { HOME: "/nonexistent" } });
+    const ref = codex.resolveTranscript({ blockId: "block:x", title: "", process: { foreground: { pid: process.pid, name: "codex" } }, statusRecords: [], resumeRecords: [] }, { adapterId: "codex", harnessPid: process.pid, isForegroundItself: true }, { captureScreen: () => screen, env: { HOME: "/nonexistent" } });
     assert.equal(ref.sessionId, undefined);
     assert.equal(ref.confidence, "none");
   });
